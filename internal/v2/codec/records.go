@@ -1043,6 +1043,20 @@ type SpaceSpec struct {
 	Quantization  string
 }
 
+func (s SpaceSpec) IsDimensionStub() bool {
+	return s.Dim > 0 &&
+		s.Provider == "" &&
+		s.EndpointID == "" &&
+		s.Model == "" &&
+		s.ModelRev == "" &&
+		s.Pooling == "" &&
+		s.QueryPrefix == "" &&
+		s.PassagePrefix == "" &&
+		s.Truncation == "" &&
+		s.Normalization == "" &&
+		s.Quantization == ""
+}
+
 func (s SpaceSpec) SpaceID() [32]byte {
 	w := newBinWriter(128)
 	w.str(s.Provider)
@@ -1653,6 +1667,7 @@ func DecodeReplicationChainProof(raw []byte) (ReplicationChainProof, error) {
 
 type ReplicationMeta struct {
 	Term          uint64
+	LeaderID      string
 	VotedFor      string
 	AppliedSeq    uint64
 	AppliedDigest [32]byte
@@ -1663,8 +1678,9 @@ type ReplicationMeta struct {
 }
 
 func EncodeReplicationMeta(m ReplicationMeta) ([]byte, error) {
-	w := newBinWriter(128 + len(m.VotedFor))
+	w := newBinWriter(132 + len(m.LeaderID) + len(m.VotedFor))
 	w.u64(m.Term)
+	w.str(m.LeaderID)
 	w.str(m.VotedFor)
 	w.u64(m.AppliedSeq)
 	w.fixed32(m.AppliedDigest)
@@ -1683,6 +1699,9 @@ func DecodeReplicationMeta(raw []byte) (ReplicationMeta, error) {
 	r := newBinReader(payload)
 	var m ReplicationMeta
 	if m.Term, err = r.u64(); err != nil {
+		return ReplicationMeta{}, err
+	}
+	if m.LeaderID, err = r.str(); err != nil {
 		return ReplicationMeta{}, err
 	}
 	if m.VotedFor, err = r.str(); err != nil {

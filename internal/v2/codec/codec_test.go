@@ -11,6 +11,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
 func TestEnvelopeCRC32CTamperAndLimits(t *testing.T) {
@@ -445,7 +446,7 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 		t.Fatalf("ReplicationEntry mismatch: %+v (%v)", got, err)
 	}
 
-	rm := codec.ReplicationMeta{Term: 3, VotedFor: "node-a", AppliedSeq: 10, AppliedDigest: [32]byte{1}, HeadSeq: 12, HeadDigest: [32]byte{2}, PruneFloor: 4, HandoffID: [16]byte{9}}
+	rm := codec.ReplicationMeta{Term: 3, LeaderID: "cortex-1", VotedFor: "node-a", AppliedSeq: 10, AppliedDigest: [32]byte{1}, HeadSeq: 12, HeadDigest: [32]byte{2}, PruneFloor: 4, HandoffID: [16]byte{9}}
 	b, err = codec.EncodeReplicationMeta(rm)
 	if err != nil {
 		t.Fatal(err)
@@ -490,7 +491,7 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 		t.Fatalf("ProvenanceRecord mismatch: %+v (%v)", got, err)
 	}
 
-	job := codec.WorkJob{Stage: 2, SpaceID: [32]byte{5}, EngramID: [16]byte{6}, InputRev: 3, ClaimToken: "tok-1", ProviderGen: 2, LeaderTerm: 4, ClaimedAtNs: 1234}
+	job := codec.WorkJob{Stage: 2, SpaceID: [32]byte{5}, EngramID: [16]byte{6}, InputRev: 3, ClaimToken: "tok-1", ProviderGen: 2, LeaderTerm: 4, ClaimedAtNs: 1234, DueAtNs: 5678}
 	b, err = codec.EncodeWorkJob(job)
 	if err != nil {
 		t.Fatal(err)
@@ -528,5 +529,40 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 	}
 	if overflowLease.ExpiresAtNs() != math.MaxInt64 {
 		t.Fatalf("ExpiresAtNs overflow must saturate to MaxInt64, got %d", overflowLease.ExpiresAtNs())
+	}
+
+	if !(codec.SpaceSpec{Dim: 4}).IsDimensionStub() {
+		t.Fatalf("dimension-only SpaceSpec must report IsDimensionStub=true")
+	}
+	if sp1.IsDimensionStub() {
+		t.Fatalf("full SpaceSpec must report IsDimensionStub=false")
+	}
+
+	scope := prefix.Scope{DatasetID: prefix.ID16{1}, VaultID: prefix.ID16{2}, IncarnationID: prefix.ID16{3}}
+	id1 := prefix.ID16{0x11}
+	id2 := prefix.ID16{0x22}
+	hdr := &codec.HeaderV2{ID: [16]byte(id1), RecordRev: 1, BodyRev: 1, InputRev: 1, State: codec.StateActive}
+	hdrEnc, err := codec.EncodeHeaderV2(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.HeaderV2Key(scope, id1), hdrEnc); err != nil {
+		t.Fatalf("valid HeaderV2 key+envelope rejected: %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.HeaderV2Key(scope, id1), codec.EncodeMarker()); !errors.Is(err, codec.ErrPrefixKindMismatch) {
+		t.Fatalf("marker at HeaderV2 key must fail ErrPrefixKindMismatch, got %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.HeaderV2Key(scope, id2), hdrEnc); !errors.Is(err, codec.ErrMalformedPayload) {
+		t.Fatalf("HeaderV2 ID mismatch must fail ErrMalformedPayload, got %v", err)
+	}
+	metaEnc, err := codec.EncodeReplicationMeta(rm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(prefix.ReplicationMetaKey(), metaEnc); err != nil {
+		t.Fatalf("snapshot ReplicationMeta validation failed: %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.ReplicationMetaKey(), metaEnc); !errors.Is(err, prefix.ErrInvalidTopLevel) {
+		t.Fatalf("ReplicationMeta must be rejected as ReplOpSet key, got %v", err)
 	}
 }

@@ -375,17 +375,324 @@ func ValidateReplicatedKey(key []byte) error {
 		if _, ok := LookupSubKind(DatasetGlobal, key[1]); !ok {
 			return ErrInvalidKey
 		}
-		return nil
-	case VaultAuthoritative, VaultDerivedIndex, VaultPrivateState:
+		return validateGlobalKeySyntax(key[1], key[18:])
+	case VaultAuthoritative:
 		if len(key) < 1+ScopeLen+1 {
 			return ErrInvalidKey
 		}
-		if _, ok := LookupSubKind(key[0], key[49]); !ok {
+		if _, ok := LookupSubKind(VaultAuthoritative, key[49]); !ok {
+			return ErrInvalidKey
+		}
+		return validateAuthKeySyntax(key[49], key[50:])
+	case VaultDerivedIndex:
+		if len(key) < 1+ScopeLen+1 {
+			return ErrInvalidKey
+		}
+		if _, ok := LookupSubKind(VaultDerivedIndex, key[49]); !ok {
+			return ErrInvalidKey
+		}
+		return validateIdxKeySyntax(key[49], key[50:])
+	case VaultPrivateState:
+		if len(key) < 1+ScopeLen+1 {
+			return ErrInvalidKey
+		}
+		if _, ok := LookupSubKind(VaultPrivateState, key[49]); !ok {
+			return ErrInvalidKey
+		}
+		return validatePrivKeySyntax(key[49], key[50:])
+	default:
+		return ErrInvalidTopLevel
+	}
+}
+
+func validateGlobalKeySyntax(kind byte, tail []byte) error {
+	switch kind {
+	case KindGlobalVaultByName, KindGlobalAdminUser:
+		s, rest, err := DecodeEscapedString(tail)
+		if err != nil || len(rest) != 0 || s == "" {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindGlobalVaultNameByID, KindGlobalVaultConfig:
+		if len(tail) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindGlobalAPIKey, KindGlobalCapability, KindGlobalLegacyOpReceiptLocator:
+		if len(tail) != Hash32Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindGlobalAPIKeyVaultIdx, KindGlobalCapabilityVaultIdx:
+		if len(tail) < ID16Len+2 {
+			return ErrInvalidKey
+		}
+		s, rest, err := DecodeEscapedString(tail[ID16Len:])
+		if err != nil || len(rest) != 0 || s == "" {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindGlobalLegacyTruncatedVerifier:
+		if len(tail) != 1+Hash32Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindGlobalSealedLegacyArchive:
+		if len(tail) != Hash32Len && len(tail) != Hash32Len+4 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindGlobalBulkStagingJob:
+		if len(tail) != ID16Len+ID16Len {
 			return ErrInvalidKey
 		}
 		return nil
 	default:
-		return ErrInvalidTopLevel
+		return ErrInvalidKey
+	}
+}
+
+func validateAuthKeySyntax(kind byte, tail []byte) error {
+	switch kind {
+	case KindAuthHeaderV2, KindAuthBodyV2, KindAuthHardDeleteFence,
+		KindAuthLineageMember, KindAuthLineageHead, KindAuthLineageConflict,
+		KindAuthEpisode:
+		if len(tail) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthContentOwner, KindAuthUpsertOwner, KindAuthSpaceSpec:
+		if len(tail) != Hash32Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthDigestState:
+		if len(tail) != ID16Len+1+Hash32Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthProvenance, KindAuthContradiction, KindAuthPASTransition,
+		KindAuthOrdinal, KindAuthSupersedeDecl:
+		if len(tail) != ID16Len+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthAssocEdge, KindAuthArchiveAssoc:
+		if len(tail) != ID16Len+2+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthEntity:
+		ent, rest, err := DecodeEscapedString(tail)
+		if err != nil || len(rest) != 0 || ent == "" {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthEntityMention:
+		if len(tail) < ID16Len+2 {
+			return ErrInvalidKey
+		}
+		ent, rest, err := DecodeEscapedString(tail[ID16Len:])
+		if err != nil || len(rest) != 0 || ent == "" {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthRelationship:
+		if len(tail) < ID16Len+6 {
+			return ErrInvalidKey
+		}
+		from, rest, err := DecodeEscapedString(tail[ID16Len:])
+		if err != nil || from == "" {
+			return ErrInvalidKey
+		}
+		pred, rest, err := DecodeEscapedString(rest)
+		if err != nil || pred == "" {
+			return ErrInvalidKey
+		}
+		to, rest, err := DecodeEscapedString(rest)
+		if err != nil || to == "" || len(rest) != 0 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthCoOccurrence:
+		a, rest, err := DecodeEscapedString(tail)
+		if err != nil || a == "" {
+			return ErrInvalidKey
+		}
+		b, rest, err := DecodeEscapedString(rest)
+		if err != nil || b == "" || len(rest) != 0 || !(a < b) {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthEpisodeFrame:
+		if len(tail) != ID16Len+8 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthCoherence, KindAuthVaultWeights, KindAuthActiveSpacePtr:
+		if len(tail) != 0 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindAuthVector:
+		if len(tail) != Hash32Len+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	default:
+		return ErrInvalidKey
+	}
+}
+
+func validateIdxKeySyntax(kind byte, tail []byte) error {
+	switch kind {
+	case KindIdxVaultStats, KindIdxFTSStats:
+		if len(tail) != 0 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxState, KindIdxRelevanceBucket:
+		if len(tail) != 1+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxCreated, KindIdxLastAccess:
+		if len(tail) != 8+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxTagExact:
+		_, rest, err := DecodeEscapedString(tail)
+		if err != nil || len(rest) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxRawTagRange:
+		k, rest, err := DecodeEscapedString(tail)
+		if err != nil || k == "" {
+			return ErrInvalidKey
+		}
+		_, rest, err = DecodeEscapedString(rest)
+		if err != nil || len(rest) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxCreator:
+		creator, rest, err := DecodeEscapedString(tail)
+		if err != nil || creator == "" || len(rest) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxDenseOrdinal, KindIdxFTSDocLedger:
+		if len(tail) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxRetiredBitmapPage:
+		if len(tail) != 8 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxAssocFwdSorted, KindIdxAssocRevSorted:
+		if len(tail) != ID16Len+4+2+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxLineagePath:
+		if len(tail) != ID16Len+8+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxEntityTimelineRev:
+		ent, rest, err := DecodeEscapedString(tail)
+		if err != nil || ent == "" || len(rest) != 8+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxRelEntityRev:
+		ent, rest, err := DecodeEscapedString(tail)
+		if err != nil || ent == "" || len(rest) != ID16Len+Hash32Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxFTSPosting:
+		term, rest, err := DecodeEscapedString(tail)
+		if err != nil || term == "" || len(rest) != 1+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxFTSTrigram:
+		tri, rest, err := DecodeEscapedString(tail)
+		if err != nil || tri == "" || len(rest) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxFTSTermDF:
+		term, rest, err := DecodeEscapedString(tail)
+		if err != nil || term == "" || len(rest) != 0 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxChangedVectorDelta:
+		if len(tail) != Hash32Len+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindIdxOrderedVectorDelta:
+		if len(tail) != Hash32Len+8+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	default:
+		return ErrInvalidKey
+	}
+}
+
+func validatePrivKeySyntax(kind byte, tail []byte) error {
+	switch kind {
+	case KindPrivIdempotencyReceipt, KindPrivCalibrationSnapshot, KindPrivSpaceTransitionCursor:
+		if len(tail) != Hash32Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivAdvisoryLease, KindPrivRecallEvent, KindPrivRecallReadOnlyHeader, KindPrivPendingEffectBundle:
+		if len(tail) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivDreamState:
+		if len(tail) != 0 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivRecallLabel, KindPrivRecallDayMarker:
+		if len(tail) != ID16Len+ID16Len+8 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivProspectiveIntent:
+		cue, rest, err := DecodeEscapedString(tail)
+		if err != nil || cue == "" || len(rest) != ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivSpaceObligation:
+		if len(tail) != Hash32Len+ID16Len {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivWorkJob:
+		if len(tail) != ID16Len+1+Hash32Len+8 {
+			return ErrInvalidKey
+		}
+		return nil
+	case KindPrivWorkDueIdx:
+		if len(tail) != 8+1+Hash32Len+ID16Len+8 {
+			return ErrInvalidKey
+		}
+		return nil
+	default:
+		return ErrInvalidKey
 	}
 }
 

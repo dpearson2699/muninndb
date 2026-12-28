@@ -356,4 +356,32 @@ func TestKeyBuildersParsersAndPolicies(t *testing.T) {
 	if err := prefix.ValidateSnapshotKey([]byte{prefix.Replication, prefix.KindReplMeta, 0x01}); err == nil {
 		t.Fatalf("snapshot must reject malformed ReplicationMeta key with trailing bytes")
 	}
+	if err := prefix.ValidateReplicatedKey(hk[:len(hk)-1]); err == nil {
+		t.Fatalf("truncated HeaderV2 key must be rejected")
+	}
+	if err := prefix.ValidateReplicatedKey(append(append([]byte(nil), hk...), 0x00)); err == nil {
+		t.Fatalf("HeaderV2 key with trailing byte must be rejected")
+	}
+	encScope := prefix.EncodeScope(scope)
+	nonCanonCo := append(prefix.EncodeEscapedString(append(append([]byte{prefix.VaultAuthoritative}, encScope[:]...), prefix.KindAuthCoOccurrence), "zeta"), prefix.EncodeEscapedString(nil, "alpha")...)
+	if err := prefix.ValidateReplicatedKey(nonCanonCo); err == nil {
+		t.Fatalf("non-canonical CoOccurrence key (zeta, alpha) must be rejected")
+	}
+
+	wj := prefix.WorkJobKey(scope, idA, 2, space, 7)
+	ws, wid, wst, wsp, wrev, err := prefix.ParseWorkJobKey(wj)
+	if err != nil || ws != scope || wid != idA || wst != 2 || wsp != space || wrev != 7 {
+		t.Fatalf("ParseWorkJobKey round-trip failed: (%v, %x, %d, %x, %d, %v)", ws, wid, wst, wsp, wrev, err)
+	}
+	if err := prefix.ValidateReplicatedKey(wj); err != nil {
+		t.Fatalf("valid WorkJobKey rejected: %v", err)
+	}
+	wd := prefix.WorkDueIdxKey(scope, 123456, 2, space, idA, 7)
+	ds, dts, dstage, dsp, did, drev, err := prefix.ParseWorkDueIdxKey(wd)
+	if err != nil || ds != scope || dts != 123456 || dstage != 2 || dsp != space || did != idA || drev != 7 {
+		t.Fatalf("ParseWorkDueIdxKey round-trip failed: (%v, %d, %d, %x, %x, %d, %v)", ds, dts, dstage, dsp, did, drev, err)
+	}
+	if err := prefix.ValidateReplicatedKey(wd); err != nil {
+		t.Fatalf("valid WorkDueIdxKey rejected: %v", err)
+	}
 }

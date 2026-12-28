@@ -390,6 +390,9 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 		if req.NewLineageID == zeroID {
 			return Plan{}, ErrInvalidRequest
 		}
+		if err := ensureFreshLineageID(r, req.NewLineageID); err != nil {
+			return Plan{}, err
+		}
 		targetLineageID = req.NewLineageID
 	}
 
@@ -1181,6 +1184,7 @@ func rebuildCleanComponents(
 
 	origUsed := false
 	extraIdx := 0
+	usedIDs := map[[16]byte]bool{origLineageID: true}
 
 	for _, comp := range components {
 		if len(comp) == 1 {
@@ -1209,6 +1213,13 @@ func rebuildCleanComponents(
 			}
 			lid = extraLineageIDs[extraIdx]
 			extraIdx++
+			if usedIDs[lid] {
+				return Plan{}, ErrIdentityConflict
+			}
+			if err := ensureFreshLineageID(r, lid); err != nil {
+				return Plan{}, err
+			}
+			usedIDs[lid] = true
 		}
 
 		compSet := make(map[[16]byte]bool, len(ordered))
@@ -1319,6 +1330,25 @@ func sortIDs(ids [][16]byte) {
 	sort.Slice(ids, func(i, j int) bool {
 		return bytes.Compare(ids[i][:], ids[j][:]) < 0
 	})
+}
+
+func ensureFreshLineageID(r StoreReader, lineageID [16]byte) error {
+	if head, exists, err := r.GetLineageHead(lineageID); err != nil {
+		return err
+	} else if exists && head != nil {
+		return ErrIdentityConflict
+	}
+	if conflict, exists, err := r.GetLineageConflict(lineageID); err != nil {
+		return err
+	} else if exists && conflict != nil {
+		return ErrIdentityConflict
+	}
+	if paths, err := r.ScanLineagePath(lineageID); err != nil {
+		return err
+	} else if len(paths) > 0 {
+		return ErrIdentityConflict
+	}
+	return nil
 }
 
 func sortDeclKeys(keys []DeclKey) {

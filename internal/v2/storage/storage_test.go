@@ -999,10 +999,11 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -1032,7 +1033,7 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		t.Fatalf("follower must reject client write with ErrNotLeader, got %v", err)
 	}
 
-	peerGrant, err := policy.IssuePeerGrant("cortex-1", 1, historyID)
+	peerGrant, err := policy.IssuePeerGrant("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1079,26 +1080,68 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kv := range snap.Entries {
+	defer snap.Close()
+	snapIter, err := snap.OpenIterator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapEntries []KV
+	for {
+		kv, ok, err := snapIter.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
 		if len(kv.Key) >= 2 && kv.Key[0] == prefix.Replication && kv.Key[1] == prefix.KindReplHalt {
 			t.Fatalf("STO-27 violation: ExportSnapshot shipped repl_halt")
 		}
+		snapEntries = append(snapEntries, kv)
 	}
+	_ = snapIter.Close()
 
-	olderSnap := snap
-	olderSnap.Position.Seq = 1
+	snapManifest := snap.Manifest()
+
+	olderPos := ReplicationPosition{Seq: 1, Digest: snapManifest.PrefixProofs[0].EntryDigest}
+	olderManifest := BuildSnapshotManifest(datasetID, historyID, olderPos, snapManifest.PrefixProofs[:1], snapEntries)
+	olderSnap, err := StageSnapshot(ctx, olderManifest, NewSliceSnapshotIterator(snapEntries), vfs.NewMem(), "older")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer olderSnap.Close()
 	if err := follower.InstallSnapshot(ctx, peerGrant, olderSnap); !errors.Is(err, ErrReplicationSequence) {
-		t.Fatalf("P1-4: older snapshot without AuthorizedRecovery must fail ErrReplicationSequence, got %v", err)
+		t.Fatalf("P1-4: older snapshot without RecoveryGrant must fail ErrReplicationSequence, got %v", err)
 	}
 
-	wrongDSSnap := snap
-	wrongDSSnap.DatasetID = NewULIDAt(clock.NowUnixNano() + 99)
+	wrongDS := NewULIDAt(clock.NowUnixNano() + 99)
+	wrongDSEntries := make([]KV, 0, len(snapEntries))
+	for _, kv := range snapEntries {
+		kCopy := append([]byte(nil), kv.Key...)
+		switch kCopy[0] {
+		case prefix.DatasetGlobal:
+			copy(kCopy[2:18], wrongDS[:])
+		default:
+			copy(kCopy[1:17], wrongDS[:])
+		}
+		wrongDSEntries = append(wrongDSEntries, KV{Key: kCopy, Value: kv.Value})
+	}
+	wrongDSManifest := BuildSnapshotManifest(wrongDS, historyID, snapManifest.Position, snapManifest.PrefixProofs, wrongDSEntries)
+	wrongDSSnap, err := StageSnapshot(ctx, wrongDSManifest, NewSliceSnapshotIterator(wrongDSEntries), vfs.NewMem(), "wrong-ds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrongDSSnap.Close()
 	if err := follower.InstallSnapshot(ctx, peerGrant, wrongDSSnap); !errors.Is(err, ErrReplicationDigest) {
-		t.Fatalf("P1-4: wrong dataset snapshot without AuthorizedRecovery must fail ErrReplicationDigest, got %v", err)
+		t.Fatalf("P1-4: wrong dataset snapshot without RecoveryGrant must fail ErrReplicationDigest, got %v", err)
 	}
 
-	unprovenSnap := snap
-	unprovenSnap.PrefixProofs = nil
+	unprovenManifest := BuildSnapshotManifest(datasetID, historyID, snapManifest.Position, nil, snapEntries)
+	unprovenSnap, err := StageSnapshot(ctx, unprovenManifest, NewSliceSnapshotIterator(snapEntries), vfs.NewMem(), "unproven")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unprovenSnap.Close()
 	if err := follower.InstallSnapshot(ctx, peerGrant, unprovenSnap); !errors.Is(err, ErrReplicationDigest) {
 		t.Fatalf("P1-4: snapshot without prefix continuity proof must fail ErrReplicationDigest, got %v", err)
 	}
@@ -1110,13 +1153,24 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		t.Fatalf("P1-4: normal InstallSnapshot must preserve repl_halt, got %v", err)
 	}
 
-	recoverySnap := snap
-	recoverySnap.AuthorizedRecovery = true
-	if err := follower.InstallSnapshot(ctx, peerGrant, recoverySnap); err != nil {
-		t.Fatalf("authorized recovery InstallSnapshot: %v", err)
+	recoveryGrant, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
+		Operator:         "local-operator",
+		HistoryID:        historyID,
+		TargetDatasetID:  snapManifest.DatasetID,
+		TargetSeq:        snapManifest.Position.Seq,
+		TargetDigest:     snapManifest.Position.Digest,
+		ContentDigest:    snapManifest.ContentDigest,
+		ClearHalt:        true,
+		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.InstallRecoverySnapshot(ctx, peerGrant, recoveryGrant, snap); err != nil {
+		t.Fatalf("authorized recovery InstallRecoverySnapshot: %v", err)
 	}
 	if _, err := follower.Apply(ctx, peerGrant, entry3); err != nil {
-		t.Fatalf("P1-4/P2-2: Apply after authorized recovery InstallSnapshot (idempotent seq 3) failed: %v", err)
+		t.Fatalf("P1-4/P2-2: Apply after authorized recovery InstallRecoverySnapshot (idempotent seq 3) failed: %v", err)
 	}
 
 	leaseAlive.Store(false)

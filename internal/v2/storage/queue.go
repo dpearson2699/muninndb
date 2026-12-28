@@ -13,27 +13,29 @@ import (
 type envelopeKind uint8
 
 const (
-	envClientCommand envelopeKind = 1
-	envReplicaApply  envelopeKind = 2
-	envInstallSnap   envelopeKind = 3
-	envUpdateRole    envelopeKind = 4
-	envSetHalt       envelopeKind = 5
+	envClientCommand       envelopeKind = 1
+	envReplicaApply        envelopeKind = 2
+	envInstallSnap         envelopeKind = 3
+	envInstallRecoverySnap envelopeKind = 4
+	envUpdateRole          envelopeKind = 5
+	envSetHalt             envelopeKind = 6
 )
 
 type writeEnvelope struct {
-	kind      envelopeKind
-	vaultID   [16]byte
-	priority  PriorityClass
-	bytes     int64
-	grant     policy.Grant
-	prepared  Prepared
-	ticket    work.Ticket
-	peerGrant policy.PeerGrant
-	replEntry codec.ReplicationEntry
-	snapshot  VerifiedSnapshot
-	roleFence RoleFence
-	replHalt  codec.ReplHalt
-	done      chan envelopeResult
+	kind          envelopeKind
+	vaultID       [16]byte
+	priority      PriorityClass
+	bytes         int64
+	grant         policy.Grant
+	prepared      Prepared
+	ticket        work.Ticket
+	peerGrant     policy.PeerGrant
+	recoveryGrant policy.RecoveryGrant
+	replEntry     codec.ReplicationEntry
+	snapshot      *VerifiedSnapshot
+	roleFence     RoleFence
+	replHalt      codec.ReplHalt
+	done          chan envelopeResult
 }
 
 type envelopeResult struct {

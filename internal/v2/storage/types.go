@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/oklog/ulid/v2"
@@ -93,6 +94,7 @@ type RoleFence struct {
 	LeaseValidUntilNs int64
 	LeaseCheck        func(nowMonoNs int64) bool
 	ProvenHeadSeq     uint64
+	ProvenHeadDigest  [32]byte
 }
 
 func (f RoleFence) LeaderActive(nowMonoNs int64) bool {
@@ -109,21 +111,28 @@ func (f RoleFence) LeaderActive(nowMonoNs int64) bool {
 	return true
 }
 
-func (f RoleFence) FollowerAllows(peer policy.PeerGrant, nowMonoNs int64) bool {
+func (f RoleFence) FollowerActive(nowMonoNs int64) bool {
 	var zeroID [16]byte
 	if f.Role != RoleFollower || f.LeaderID == "" || f.Term == 0 || f.HistoryID == zeroID {
+		return false
+	}
+	if f.LeaseValidUntilNs <= 0 || nowMonoNs >= f.LeaseValidUntilNs {
+		return false
+	}
+	if f.LeaseCheck != nil && !f.LeaseCheck(nowMonoNs) {
+		return false
+	}
+	return true
+}
+
+func (f RoleFence) FollowerAllows(peer policy.PeerGrant, nowMonoNs int64) bool {
+	if !f.FollowerActive(nowMonoNs) {
 		return false
 	}
 	if !peer.LiveAt(nowMonoNs) {
 		return false
 	}
 	if peer.PeerID() != f.LeaderID || peer.Term() != f.Term || peer.HistoryID() != f.HistoryID {
-		return false
-	}
-	if f.LeaseValidUntilNs > 0 && nowMonoNs >= f.LeaseValidUntilNs {
-		return false
-	}
-	if f.LeaseCheck != nil && !f.LeaseCheck(nowMonoNs) {
 		return false
 	}
 	return true
@@ -134,20 +143,6 @@ type ReplicationPosition struct {
 	Digest [32]byte
 }
 
-type SnapshotProof struct {
-	Seq    uint64
-	Digest [32]byte
-}
-
-type VerifiedSnapshot struct {
-	DatasetID          [16]byte
-	HistoryID          [16]byte
-	Position           ReplicationPosition
-	PrefixProofs       []SnapshotProof
-	AuthorizedRecovery bool
-	Entries            []KV
-}
-
 type Publisher interface {
 	Pin(ctx context.Context, g policy.Grant) (View, error)
 	Submit(ctx context.Context, g policy.Grant, req Prepared) (Commit, error)
@@ -155,7 +150,8 @@ type Publisher interface {
 
 type ReplicaSink interface {
 	Apply(ctx context.Context, peer policy.PeerGrant, entry codec.ReplicationEntry) (ReplicationPosition, error)
-	InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap VerifiedSnapshot) error
+	InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap *VerifiedSnapshot) error
+	InstallRecoverySnapshot(ctx context.Context, peer policy.PeerGrant, recovery policy.RecoveryGrant, snap *VerifiedSnapshot) error
 	UpdateRole(ctx context.Context, fence RoleFence) error
 }
 
@@ -474,7 +470,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 		Relationships:  normalizeRelationships(in.Relationships),
 		Associations:   append([]InlineAssocInput(nil), in.Associations...),
 		FTSLedger:      ledger,
-		ViewPolicy:     in.ViewPolicy,
+		ViewPolicy:     cloneViewPolicy(in.ViewPolicy),
 		NewLineageID:   in.NewLineageID,
 	}
 	if p.NewLineageID == zeroID {
@@ -515,8 +511,8 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 		p.SpaceID = in.SpaceID
 		p.Vector = vec
 	}
-	est := int64(256)
-	est = addSaturatingBytes(est, int64(len(encodedBody)))
+	est := int64(unsafe.Sizeof(PreparedRemember{}))
+	est = addSaturatingBytes(est, int64(cap(encodedBody)))
 	est = addSaturatingBytes(est, int64(len(in.Concept)))
 	est = addSaturatingBytes(est, int64(len(in.Content)))
 	est = addSaturatingBytes(est, int64(len(in.CreatedBy)))
@@ -528,13 +524,10 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 	est = addSaturatingBytes(est, stringSliceBytes(p.KeyPoints))
 	est = addSaturatingBytes(est, entitySliceBytes(p.Entities))
 	est = addSaturatingBytes(est, relationshipSliceBytes(p.Relationships))
-	for _, a := range p.Associations {
-		est = addSaturatingBytes(est, int64(32+len(a.Reason)))
-	}
-	est = addSaturatingBytes(est, int64(len(in.Embedding))*4)
-	for _, te := range ledger.Terms {
-		est = addSaturatingBytes(est, int64(24+len(te.Term)))
-	}
+	est = addSaturatingBytes(est, assocSliceBytes(p.Associations))
+	est = addSaturatingBytes(est, int64(cap(p.Vector.Float32))*4)
+	est = addSaturatingBytes(est, ftsLedgerBytes(ledger))
+	est = addSaturatingBytes(est, viewPolicyBytes(p.ViewPolicy))
 	p.estBytes = est
 	return p, nil
 }
@@ -587,13 +580,11 @@ func PrepareUpdateTags(id [16]byte, tags []string) (*PreparedUpdateTags, error) 
 	if err := validateTags(tags); err != nil {
 		return nil, err
 	}
-	size := int64(128)
-	for _, t := range tags {
-		size += int64(len(t) + 8)
-	}
+	tagsCopy := cloneStrings(tags)
+	size := addSaturatingBytes(int64(unsafe.Sizeof(PreparedUpdateTags{})), stringSliceBytes(tagsCopy))
 	return &PreparedUpdateTags{
 		ID:       id,
-		Tags:     cloneStrings(tags),
+		Tags:     tagsCopy,
 		estBytes: size,
 	}, nil
 }
@@ -729,13 +720,15 @@ func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) 
 	}
 	tags := cloneStrings(in.NewTags)
 	entities := normalizeEntities(in.NewEntities)
-	est := int64(256)
-	est = addSaturatingBytes(est, int64(len(encodedBody)))
+	vp := cloneViewPolicy(in.ViewPolicy)
+	est := int64(unsafe.Sizeof(PreparedEvolve{}))
+	est = addSaturatingBytes(est, int64(cap(encodedBody)))
 	est = addSaturatingBytes(est, int64(len(in.NewConcept)))
 	est = addSaturatingBytes(est, int64(len(in.NewContent)))
 	est = addSaturatingBytes(est, int64(len(in.Reason)))
 	est = addSaturatingBytes(est, stringSliceBytes(tags))
 	est = addSaturatingBytes(est, entitySliceBytes(entities))
+	est = addSaturatingBytes(est, viewPolicyBytes(vp))
 	return &PreparedEvolve{
 		TargetID:        in.TargetID,
 		SuccessorID:     succID,
@@ -750,7 +743,7 @@ func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) 
 		Reason:          in.Reason,
 		ExpectedHeadID:  in.ExpectedHeadID,
 		ExpectedRev:     in.ExpectedRev,
-		ViewPolicy:      in.ViewPolicy,
+		ViewPolicy:      vp,
 		NewLineageID:    newLineageID,
 		CreatedAtNs:     in.CreatedAtNs,
 		estBytes:        est,
@@ -821,18 +814,19 @@ func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConso
 		Tags:    in.Tags,
 	})
 	tags := cloneStrings(in.Tags)
-	est := int64(256)
-	est = addSaturatingBytes(est, int64(len(encodedBody)))
+	srcIDs := append([][16]byte(nil), in.SourceIDs...)
+	vp := cloneViewPolicy(in.ViewPolicy)
+	est := int64(unsafe.Sizeof(PreparedConsolidate{}))
+	est = addSaturatingBytes(est, int64(cap(encodedBody)))
 	est = addSaturatingBytes(est, int64(len(in.Concept)))
 	est = addSaturatingBytes(est, int64(len(in.Content)))
 	est = addSaturatingBytes(est, int64(len(in.Reason)))
-	est = addSaturatingBytes(est, int64(len(in.SourceIDs))*32)
+	est = addSaturatingBytes(est, int64(cap(srcIDs))*16)
 	est = addSaturatingBytes(est, stringSliceBytes(tags))
-	for _, te := range ledger.Terms {
-		est = addSaturatingBytes(est, int64(24+len(te.Term)))
-	}
+	est = addSaturatingBytes(est, ftsLedgerBytes(ledger))
+	est = addSaturatingBytes(est, viewPolicyBytes(vp))
 	return &PreparedConsolidate{
-		SourceIDs:    append([][16]byte(nil), in.SourceIDs...),
+		SourceIDs:    srcIDs,
 		MergedID:     mergedID,
 		Concept:      in.Concept,
 		Content:      in.Content,
@@ -841,7 +835,7 @@ func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConso
 		Tags:         tags,
 		FTSLedger:    ledger,
 		Reason:       in.Reason,
-		ViewPolicy:   in.ViewPolicy,
+		ViewPolicy:   vp,
 		NewLineageID: newLineageID,
 		estBytes:     est,
 	}, nil
@@ -896,6 +890,10 @@ func PrepareLink(in LinkInput, clock policy.Clock) (*PreparedLink, error) {
 	if c <= 0 {
 		c = 1.0
 	}
+	vp := cloneViewPolicy(in.ViewPolicy)
+	est := int64(unsafe.Sizeof(PreparedLink{}))
+	est = addSaturatingBytes(est, int64(len(in.Reason)))
+	est = addSaturatingBytes(est, viewPolicyBytes(vp))
 	return &PreparedLink{
 		SourceID:     in.SourceID,
 		TargetID:     in.TargetID,
@@ -903,9 +901,9 @@ func PrepareLink(in LinkInput, clock policy.Clock) (*PreparedLink, error) {
 		Weight:       w,
 		Confidence:   c,
 		Reason:       in.Reason,
-		ViewPolicy:   in.ViewPolicy,
+		ViewPolicy:   vp,
 		NewLineageID: nlid,
-		estBytes:     addSaturatingBytes(192, int64(len(in.Reason))),
+		estBytes:     est,
 	}, nil
 }
 
@@ -931,17 +929,25 @@ func PrepareResolveFork(req lineage.ResolveForkRequest, clock policy.Clock) (*Pr
 	if req.ResolvedAtNs == 0 {
 		req.ResolvedAtNs = ts
 	}
+	if len(req.WithdrawDecls) > 0 {
+		req.WithdrawDecls = append([]lineage.DeclKey(nil), req.WithdrawDecls...)
+	}
+	if len(req.RetireBranchIDs) > 0 {
+		req.RetireBranchIDs = append([][16]byte(nil), req.RetireBranchIDs...)
+	}
 	if len(req.NewLineageIDs) == 0 {
 		req.NewLineageIDs = make([][16]byte, 8)
 		for i := range req.NewLineageIDs {
 			req.NewLineageIDs[i] = NewULIDAt(ts + int64(i))
 		}
+	} else {
+		req.NewLineageIDs = append([][16]byte(nil), req.NewLineageIDs...)
 	}
-	est := int64(256)
+	est := int64(unsafe.Sizeof(PreparedResolveFork{}))
 	est = addSaturatingBytes(est, int64(len(req.Action)))
-	est = addSaturatingBytes(est, int64(len(req.WithdrawDecls))*32)
-	est = addSaturatingBytes(est, int64(len(req.RetireBranchIDs))*16)
-	est = addSaturatingBytes(est, int64(len(req.NewLineageIDs))*16)
+	est = addSaturatingBytes(est, int64(cap(req.WithdrawDecls))*int64(unsafe.Sizeof(lineage.DeclKey{})))
+	est = addSaturatingBytes(est, int64(cap(req.RetireBranchIDs))*16)
+	est = addSaturatingBytes(est, int64(cap(req.NewLineageIDs))*16)
 	return &PreparedResolveFork{Request: req, estBytes: est}, nil
 }
 
@@ -992,13 +998,13 @@ func PrepareApplyEnrichment(in EnrichmentInput) (*PreparedApplyEnrichment, error
 	in.Relationships = normalizeRelationships(in.Relationships)
 	in.Tags = cloneStrings(in.Tags)
 	in.KeyPoints = cloneStrings(in.KeyPoints)
-	est := int64(256)
+	est := int64(unsafe.Sizeof(PreparedApplyEnrichment{}))
 	est = addSaturatingBytes(est, int64(len(in.ClaimToken)))
 	if in.Summary != nil {
-		est = addSaturatingBytes(est, int64(len(*in.Summary)))
+		est = addSaturatingBytes(est, int64(unsafe.Sizeof(""))+int64(len(*in.Summary)))
 	}
 	if in.TypeLabel != nil {
-		est = addSaturatingBytes(est, int64(len(*in.TypeLabel)))
+		est = addSaturatingBytes(est, int64(unsafe.Sizeof(""))+int64(len(*in.TypeLabel)))
 	}
 	est = addSaturatingBytes(est, stringSliceBytes(in.KeyPoints))
 	est = addSaturatingBytes(est, stringSliceBytes(in.Tags))
@@ -1015,6 +1021,7 @@ type ClaimEnrichmentInput struct {
 	ClaimToken       string
 	ProviderGen      uint64
 	ExpectedTerm     uint64
+	DueAtNs          int64
 	Priority         PriorityClass
 }
 
@@ -1086,13 +1093,19 @@ func PreparePutVector(id [16]byte, spaceID [32]byte, vec codec.Vector, prio Prio
 	if err := vec.Validate(); err != nil {
 		return nil, err
 	}
-	vecBytes := int64(len(vec.Float32))*4 + int64(len(vec.Int8))
+	if len(vec.Float32) > 0 {
+		vec.Float32 = append([]float32(nil), vec.Float32...)
+	}
+	if len(vec.Int8) > 0 {
+		vec.Int8 = append([]int8(nil), vec.Int8...)
+	}
+	vecBytes := addSaturatingBytes(mulSaturatingBytes(int64(cap(vec.Float32)), 4), int64(cap(vec.Int8)))
 	return &PreparedPutVector{
 		ID:       id,
 		SpaceID:  spaceID,
 		Vector:   vec,
 		Priority: prio,
-		estBytes: addSaturatingBytes(128, vecBytes),
+		estBytes: addSaturatingBytes(int64(unsafe.Sizeof(PreparedPutVector{})), vecBytes),
 	}, nil
 }
 
@@ -1173,17 +1186,20 @@ func PrepareSeedLegacyConflict(lineageID [16]byte, conflict codec.LineageConflic
 		return nil, ErrInvalidRequest
 	}
 	conflict.LineageID = lineageID
-	est := int64(256)
-	est = addSaturatingBytes(est, int64(len(conflict.BranchIDs))*16)
-	est = addSaturatingBytes(est, int64(len(memberOrder))*32)
-	for _, d := range decls {
-		est = addSaturatingBytes(est, int64(80+len(d.Reason)))
+	declsCopy := append([]codec.SupersedeDecl(nil), decls...)
+	membersCopy := append([][16]byte(nil), memberOrder...)
+	est := int64(unsafe.Sizeof(PreparedSeedLegacyConflict{}))
+	est = addSaturatingBytes(est, int64(cap(conflict.BranchIDs))*16)
+	est = addSaturatingBytes(est, int64(cap(membersCopy))*16)
+	est = addSaturatingBytes(est, int64(cap(declsCopy))*int64(unsafe.Sizeof(codec.SupersedeDecl{})))
+	for _, d := range declsCopy {
+		est = addSaturatingBytes(est, int64(len(d.Reason)))
 	}
 	return &PreparedSeedLegacyConflict{
 		LineageID:   lineageID,
 		Conflict:    conflict,
-		Decls:       append([]codec.SupersedeDecl(nil), decls...),
-		MemberOrder: append([][16]byte(nil), memberOrder...),
+		Decls:       declsCopy,
+		MemberOrder: membersCopy,
 		estBytes:    est,
 	}, nil
 }
@@ -1309,27 +1325,68 @@ func addSaturatingBytes(a, b int64) int64 {
 }
 
 func stringSliceBytes(xs []string) int64 {
-	var total int64
+	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof("")))
 	for _, s := range xs {
-		total = addSaturatingBytes(total, int64(8+len(s)))
+		total = addSaturatingBytes(total, int64(len(s)))
 	}
 	return total
 }
 
 func entitySliceBytes(xs []InlineEntityInput) int64 {
-	var total int64
+	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof(InlineEntityInput{})))
 	for _, e := range xs {
-		total = addSaturatingBytes(total, int64(24+len(e.Name)+len(e.EntityType)))
+		total = addSaturatingBytes(total, int64(len(e.Name)+len(e.EntityType)))
 	}
 	return total
 }
 
 func relationshipSliceBytes(xs []InlineRelationshipInput) int64 {
-	var total int64
+	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof(InlineRelationshipInput{})))
 	for _, r := range xs {
-		total = addSaturatingBytes(total, int64(24+len(r.From)+len(r.Predicate)+len(r.To)))
+		total = addSaturatingBytes(total, int64(len(r.From)+len(r.Predicate)+len(r.To)))
 	}
 	return total
+}
+
+func assocSliceBytes(xs []InlineAssocInput) int64 {
+	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof(InlineAssocInput{})))
+	for _, a := range xs {
+		total = addSaturatingBytes(total, int64(len(a.Reason)))
+	}
+	return total
+}
+
+func ftsLedgerBytes(l codec.FTSDocLedger) int64 {
+	total := mulSaturatingBytes(int64(cap(l.Terms)), int64(unsafe.Sizeof(codec.FTSTermEntry{})))
+	for _, te := range l.Terms {
+		total = addSaturatingBytes(total, int64(len(te.Term)))
+	}
+	return total
+}
+
+func viewPolicyBytes(vp *lineage.ViewPolicy) int64 {
+	if vp == nil {
+		return 0
+	}
+	return addSaturatingBytes(int64(unsafe.Sizeof(lineage.ViewPolicy{})), int64(len(vp.CallerOwner)))
+}
+
+func cloneViewPolicy(vp *lineage.ViewPolicy) *lineage.ViewPolicy {
+	if vp == nil {
+		return nil
+	}
+	cp := *vp
+	return &cp
+}
+
+func mulSaturatingBytes(count, size int64) int64 {
+	if count <= 0 || size <= 0 {
+		return 0
+	}
+	if count > math.MaxInt64/size {
+		return math.MaxInt64
+	}
+	return count * size
 }
 
 func NewULIDAt(unixNano int64) [16]byte {

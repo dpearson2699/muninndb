@@ -24,11 +24,14 @@ func TestZeroGrantAndPeerGrantAlwaysDeny(t *testing.T) {
 	if zeroPeer.Valid() {
 		t.Fatalf("zero PeerGrant must not be valid")
 	}
-	if _, err := policy.IssuePeerGrant("", 1, [16]byte{1}); !errors.Is(err, policy.ErrInvalidPeerGrant) {
+	if _, err := policy.IssuePeerGrant("", 1, [16]byte{1}, 500); !errors.Is(err, policy.ErrInvalidPeerGrant) {
 		t.Fatalf("empty peer ID must fail: %v", err)
 	}
-	pg, err := policy.IssuePeerGrant("peer-1", 2, [16]byte{1})
-	if err != nil || !pg.Valid() || pg.PeerID() != "peer-1" || pg.Term() != 2 || !pg.LiveAt(100) {
+	if _, err := policy.IssuePeerGrant("peer-1", 2, [16]byte{1}, 0); !errors.Is(err, policy.ErrInvalidPeerGrant) {
+		t.Fatalf("zero monotonic deadline must fail: %v", err)
+	}
+	pg, err := policy.IssuePeerGrant("peer-1", 2, [16]byte{1}, 500)
+	if err != nil || !pg.Valid() || pg.PeerID() != "peer-1" || pg.Term() != 2 || !pg.LiveAt(100) || pg.LiveAt(500) {
 		t.Fatalf("valid PeerGrant failed: %+v (%v)", pg, err)
 	}
 	alive := true
@@ -39,6 +42,43 @@ func TestZeroGrantAndPeerGrantAlwaysDeny(t *testing.T) {
 	alive = false
 	if pgAuth.LiveAt(100) {
 		t.Fatalf("PeerGrant liveCheck=false must deny")
+	}
+
+	var zeroRecovery policy.RecoveryGrant
+	if zeroRecovery.Valid() || zeroRecovery.LiveAt(100) {
+		t.Fatalf("zero RecoveryGrant must always deny")
+	}
+	if _, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
+		Operator:         "op",
+		HistoryID:        [16]byte{1},
+		TargetDatasetID:  [16]byte{2},
+		TargetSeq:        3,
+		TargetDigest:     [32]byte{3},
+		ContentDigest:    [32]byte{4},
+		ClearHalt:        true,
+		ValidUntilMonoNs: 0,
+	}); !errors.Is(err, policy.ErrInvalidRecoveryGrant) {
+		t.Fatalf("RecoveryGrant without finite deadline must fail: %v", err)
+	}
+	recLive := true
+	rg, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
+		Operator:         "op",
+		HistoryID:        [16]byte{1},
+		TargetDatasetID:  [16]byte{2},
+		TargetSeq:        3,
+		TargetDigest:     [32]byte{3},
+		ContentDigest:    [32]byte{4},
+		ClearHalt:        true,
+		AllowRollback:    true,
+		ValidUntilMonoNs: 500,
+		LiveCheck:        func(int64) bool { return recLive },
+	})
+	if err != nil || !rg.Valid() || !rg.LiveAt(499) || rg.LiveAt(500) {
+		t.Fatalf("valid RecoveryGrant failed: %+v (%v)", rg, err)
+	}
+	recLive = false
+	if rg.LiveAt(100) {
+		t.Fatalf("revoked RecoveryGrant must deny")
 	}
 }
 

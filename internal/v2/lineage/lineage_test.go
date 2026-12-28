@@ -538,3 +538,73 @@ func TestLegacyForkCOG28NonGuessingAndResolveFork(t *testing.T) {
 		t.Fatalf("after retire_other, A must resolve to kept B, got %+v (%v)", resA2, err)
 	}
 }
+
+func TestFreshLineageIDCheckedCentrallyInDeclareAndResolveFork(t *testing.T) {
+	st := newMemLineageStore()
+	gate := lineage.NewVisibilityGate(lineage.ViewPolicy{NowNs: 1000}, st)
+
+	lid := makeID(700)
+	a := st.addHeader(makeID(1), 100)
+	b := newHeader(makeID(2), 200)
+	p1, err := lineage.Declare(st, gate, lineage.DeclareRequest{
+		Kind:            codec.SupersedeKindEvolve,
+		SuccessorID:     b.ID,
+		SuccessorHeader: b,
+		PredecessorIDs:  [][16]byte{a.ID},
+		DeclaredAtNs:    200,
+		NewLineageID:    lid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.LineageID = p1.LineageID
+	st.headers[b.ID] = b
+	st.applyPlan(p1)
+
+	x := st.addHeader(makeID(10), 300)
+	y := newHeader(makeID(11), 400)
+	if _, err := lineage.Declare(st, gate, lineage.DeclareRequest{
+		Kind:            codec.SupersedeKindEvolve,
+		SuccessorID:     y.ID,
+		SuccessorHeader: y,
+		PredecessorIDs:  [][16]byte{x.ID},
+		DeclaredAtNs:    400,
+		NewLineageID:    lid,
+	}); !errors.Is(err, lineage.ErrIdentityConflict) {
+		t.Fatalf("P1-8: Declare reusing existing lineage ID must fail ErrIdentityConflict, got %v", err)
+	}
+	resA, err := lineage.Resolve(st, gate, a.ID)
+	if err != nil || resA.Status != lineage.ResolveSubstituted || resA.ResolvedID != b.ID {
+		t.Fatalf("existing lineage L corrupted after rejected Declare: %+v (%v)", resA, err)
+	}
+
+	forkLID := makeID(800)
+	fA := st.addHeader(makeID(20), 100)
+	fB := st.addHeader(makeID(21), 200)
+	fC := st.addHeader(makeID(22), 300)
+	fD := st.addHeader(makeID(23), 400)
+	fA.LineageID, fB.LineageID, fC.LineageID, fD.LineageID = forkLID, forkLID, forkLID, forkLID
+	st.heads[forkLID] = codec.LineageHead{LineageID: forkLID, CanonicalHead: fA.ID, HeadRev: 1, State: codec.LineageStateConflicted, MemberCount: 4, NextOrder: 4}
+	st.conflicts[forkLID] = codec.LineageConflict{LineageID: forkLID, Kind: codec.ConflictMultiSuccessorFork, ForkPointID: fA.ID, BranchIDs: [][16]byte{fB.ID, fC.ID}, Rev: 1}
+	st.members[fA.ID] = codec.LineageMember{LineageID: forkLID, Order: 0, MemberRev: 1}
+	st.members[fB.ID] = codec.LineageMember{LineageID: forkLID, Order: 1, MemberRev: 1}
+	st.members[fC.ID] = codec.LineageMember{LineageID: forkLID, Order: 2, MemberRev: 1}
+	st.members[fD.ID] = codec.LineageMember{LineageID: forkLID, Order: 3, MemberRev: 1}
+	st.decls[lineage.DeclKey{PredID: fA.ID, SuccID: fB.ID}] = codec.SupersedeDecl{PredID: fA.ID, SuccID: fB.ID, LineageID: forkLID, Kind: codec.SupersedeKindEvolve}
+	st.decls[lineage.DeclKey{PredID: fA.ID, SuccID: fC.ID}] = codec.SupersedeDecl{PredID: fA.ID, SuccID: fC.ID, LineageID: forkLID, Kind: codec.SupersedeKindEvolve}
+	st.decls[lineage.DeclKey{PredID: fC.ID, SuccID: fD.ID}] = codec.SupersedeDecl{PredID: fC.ID, SuccID: fD.ID, LineageID: forkLID, Kind: codec.SupersedeKindEvolve}
+	st.paths[lineage.PathKey{LineageID: forkLID, Order: 0, MemberID: fA.ID}] = codec.LineagePath{HasValidFrom: true, ValidFromNs: 100, State: codec.StateActive}
+	st.paths[lineage.PathKey{LineageID: forkLID, Order: 1, MemberID: fB.ID}] = codec.LineagePath{ParentIDs: [][16]byte{fA.ID}, HasValidFrom: true, ValidFromNs: 200, State: codec.StateActive}
+	st.paths[lineage.PathKey{LineageID: forkLID, Order: 2, MemberID: fC.ID}] = codec.LineagePath{ParentIDs: [][16]byte{fA.ID}, HasValidFrom: true, ValidFromNs: 300, State: codec.StateActive}
+	st.paths[lineage.PathKey{LineageID: forkLID, Order: 3, MemberID: fD.ID}] = codec.LineagePath{ParentIDs: [][16]byte{fC.ID}, HasValidFrom: true, ValidFromNs: 400, State: codec.StateActive}
+
+	if _, err := lineage.ResolveFork(st, lineage.ResolveForkRequest{
+		LineageID:     forkLID,
+		ExpectedRev:   1,
+		Action:        lineage.ResolveForkUnlink,
+		WithdrawDecls: []lineage.DeclKey{{PredID: fA.ID, SuccID: fC.ID}},
+		NewLineageIDs: [][16]byte{lid},
+	}); !errors.Is(err, lineage.ErrIdentityConflict) {
+		t.Fatalf("P1-8: ResolveFork reusing existing lineage ID in NewLineageIDs must fail ErrIdentityConflict, got %v", err)
+	}
+}

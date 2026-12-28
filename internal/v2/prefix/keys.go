@@ -189,6 +189,16 @@ func GlobalVaultNameByIDKey(datasetID, vaultID ID16) []byte {
 	return buf
 }
 
+func ParseGlobalVaultNameByIDKey(key []byte) (ID16, ID16, error) {
+	if len(key) != 2+ID16Len+ID16Len || key[0] != DatasetGlobal || key[1] != KindGlobalVaultNameByID {
+		return ID16{}, ID16{}, ErrInvalidKey
+	}
+	var datasetID, vaultID ID16
+	copy(datasetID[:], key[2:18])
+	copy(vaultID[:], key[18:34])
+	return datasetID, vaultID, nil
+}
+
 func GlobalVaultConfigKey(datasetID, vaultID ID16) []byte {
 	buf := make([]byte, 2+ID16Len+ID16Len)
 	buf[0] = DatasetGlobal
@@ -354,6 +364,22 @@ func DigestStateEngramPrefix(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthDigestState), id[:]...)
 }
 
+func ParseDigestStateKey(key []byte) (Scope, ID16, byte, Hash32, error) {
+	if len(key) != 50+ID16Len+1+Hash32Len || key[0] != VaultAuthoritative || key[49] != KindAuthDigestState {
+		return Scope{}, ID16{}, 0, Hash32{}, ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, ID16{}, 0, Hash32{}, err
+	}
+	var id ID16
+	var spaceID Hash32
+	copy(id[:], key[50:66])
+	stage := key[66]
+	copy(spaceID[:], key[67:99])
+	return scope, id, stage, spaceID, nil
+}
+
 func ProvenanceKey(scope Scope, id ID16, tsNs int64, seq uint64) []byte {
 	buf := make([]byte, 0, 50+ID16Len+8+8)
 	buf = append(buf, vaultKindPrefix(VaultAuthoritative, scope, KindAuthProvenance)...)
@@ -423,6 +449,10 @@ func LineageHeadKey(scope Scope, lineageID ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthLineageHead), lineageID[:]...)
 }
 
+func ParseLineageHeadKey(key []byte) (Scope, ID16, error) {
+	return parseVaultIDKey(key, VaultAuthoritative, KindAuthLineageHead)
+}
+
 func SupersedeDeclKey(scope Scope, predID, succID ID16) []byte {
 	buf := make([]byte, 0, 50+ID16Len+ID16Len)
 	buf = append(buf, vaultKindPrefix(VaultAuthoritative, scope, KindAuthSupersedeDecl)...)
@@ -450,6 +480,10 @@ func ParseSupersedeDeclKey(key []byte) (Scope, ID16, ID16, error) {
 
 func LineageConflictKey(scope Scope, lineageID ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthLineageConflict), lineageID[:]...)
+}
+
+func ParseLineageConflictKey(key []byte) (Scope, ID16, error) {
+	return parseVaultIDKey(key, VaultAuthoritative, KindAuthLineageConflict)
 }
 
 func EntityKey(scope Scope, entity string) []byte {
@@ -870,15 +904,85 @@ func SpaceObligationKey(scope Scope, spaceID Hash32, id ID16) []byte {
 	return append(buf, id[:]...)
 }
 
-func WorkJobKey(scope Scope, stage byte, spaceID Hash32, id ID16, inputRev uint64) []byte {
-	buf := make([]byte, 0, 50+1+Hash32Len+ID16Len+8)
+func WorkJobKey(scope Scope, id ID16, stage byte, spaceID Hash32, inputRev uint64) []byte {
+	buf := make([]byte, 0, 50+ID16Len+1+Hash32Len+8)
 	buf = append(buf, vaultKindPrefix(VaultPrivateState, scope, KindPrivWorkJob)...)
+	buf = append(buf, id[:]...)
+	buf = append(buf, stage)
+	buf = append(buf, spaceID[:]...)
+	var revBuf [8]byte
+	binary.BigEndian.PutUint64(revBuf[:], inputRev)
+	return append(buf, revBuf[:]...)
+}
+
+func WorkJobEngramPrefix(scope Scope, id ID16) []byte {
+	return append(vaultKindPrefix(VaultPrivateState, scope, KindPrivWorkJob), id[:]...)
+}
+
+func WorkJobEngramStagePrefix(scope Scope, id ID16, stage byte) []byte {
+	buf := make([]byte, 0, 50+ID16Len+1)
+	buf = append(buf, vaultKindPrefix(VaultPrivateState, scope, KindPrivWorkJob)...)
+	buf = append(buf, id[:]...)
+	return append(buf, stage)
+}
+
+func WorkJobEngramStageSpacePrefix(scope Scope, id ID16, stage byte, spaceID Hash32) []byte {
+	buf := make([]byte, 0, 50+ID16Len+1+Hash32Len)
+	buf = append(buf, vaultKindPrefix(VaultPrivateState, scope, KindPrivWorkJob)...)
+	buf = append(buf, id[:]...)
+	buf = append(buf, stage)
+	return append(buf, spaceID[:]...)
+}
+
+func ParseWorkJobKey(key []byte) (Scope, ID16, byte, Hash32, uint64, error) {
+	if len(key) != 50+ID16Len+1+Hash32Len+8 || key[0] != VaultPrivateState || key[49] != KindPrivWorkJob {
+		return Scope{}, ID16{}, 0, Hash32{}, 0, ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, ID16{}, 0, Hash32{}, 0, err
+	}
+	var id ID16
+	var spaceID Hash32
+	copy(id[:], key[50:66])
+	stage := key[66]
+	copy(spaceID[:], key[67:99])
+	inputRev := binary.BigEndian.Uint64(key[99:107])
+	return scope, id, stage, spaceID, inputRev, nil
+}
+
+func WorkDueIdxKey(scope Scope, dueAtNs int64, stage byte, spaceID Hash32, id ID16, inputRev uint64) []byte {
+	buf := make([]byte, 0, 50+8+1+Hash32Len+ID16Len+8)
+	buf = append(buf, vaultKindPrefix(VaultPrivateState, scope, KindPrivWorkDueIdx)...)
+	ts := EncodeSignedTime(dueAtNs)
+	buf = append(buf, ts[:]...)
 	buf = append(buf, stage)
 	buf = append(buf, spaceID[:]...)
 	buf = append(buf, id[:]...)
 	var revBuf [8]byte
 	binary.BigEndian.PutUint64(revBuf[:], inputRev)
 	return append(buf, revBuf[:]...)
+}
+
+func ParseWorkDueIdxKey(key []byte) (Scope, int64, byte, Hash32, ID16, uint64, error) {
+	if len(key) != 50+8+1+Hash32Len+ID16Len+8 || key[0] != VaultPrivateState || key[49] != KindPrivWorkDueIdx {
+		return Scope{}, 0, 0, Hash32{}, ID16{}, 0, ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, 0, 0, Hash32{}, ID16{}, 0, err
+	}
+	dueAtNs, err := DecodeSignedTime(key[50:58])
+	if err != nil {
+		return Scope{}, 0, 0, Hash32{}, ID16{}, 0, err
+	}
+	stage := key[58]
+	var spaceID Hash32
+	var id ID16
+	copy(spaceID[:], key[59:91])
+	copy(id[:], key[91:107])
+	inputRev := binary.BigEndian.Uint64(key[107:115])
+	return scope, dueAtNs, stage, spaceID, id, inputRev, nil
 }
 
 func HNSWGraphChunkKey(scope Scope, spaceID Hash32, gen uint64, chunk uint32) []byte {

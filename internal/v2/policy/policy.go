@@ -29,10 +29,11 @@ const (
 )
 
 var (
-	ErrInvalidGrant     = errors.New("policy: invalid grant")
-	ErrPermissionDenied = errors.New("policy: permission denied")
-	ErrGrantExpired     = errors.New("policy: grant expired")
-	ErrInvalidPeerGrant = errors.New("policy: invalid peer grant")
+	ErrInvalidGrant         = errors.New("policy: invalid grant")
+	ErrPermissionDenied     = errors.New("policy: permission denied")
+	ErrGrantExpired         = errors.New("policy: grant expired")
+	ErrInvalidPeerGrant     = errors.New("policy: invalid peer grant")
+	ErrInvalidRecoveryGrant = errors.New("policy: invalid recovery grant")
 )
 
 type Grant struct {
@@ -165,13 +166,13 @@ type PeerGrant struct {
 	liveCheck        func(nowMonoNs int64) bool
 }
 
-func IssuePeerGrant(peerID string, term uint64, historyID [16]byte) (PeerGrant, error) {
-	return IssuePeerGrantWithAuthority(peerID, term, historyID, 0, nil)
+func IssuePeerGrant(peerID string, term uint64, historyID [16]byte, validUntilMonoNs int64) (PeerGrant, error) {
+	return IssuePeerGrantWithAuthority(peerID, term, historyID, validUntilMonoNs, nil)
 }
 
 func IssuePeerGrantWithAuthority(peerID string, term uint64, historyID [16]byte, validUntilMonoNs int64, liveCheck func(nowMonoNs int64) bool) (PeerGrant, error) {
 	var zero [16]byte
-	if peerID == "" || term == 0 || historyID == zero || validUntilMonoNs < 0 {
+	if peerID == "" || term == 0 || historyID == zero || validUntilMonoNs <= 0 {
 		return PeerGrant{}, ErrInvalidPeerGrant
 	}
 	return PeerGrant{
@@ -188,14 +189,84 @@ func (p PeerGrant) Valid() bool         { return p.valid }
 func (p PeerGrant) PeerID() string      { return p.peerID }
 func (p PeerGrant) Term() uint64        { return p.term }
 func (p PeerGrant) HistoryID() [16]byte { return p.historyID }
+func (p PeerGrant) ValidUntilMonoNs() int64 {
+	return p.validUntilMonoNs
+}
 func (p PeerGrant) LiveAt(nowMonoNs int64) bool {
-	if !p.valid {
-		return false
-	}
-	if p.validUntilMonoNs > 0 && nowMonoNs >= p.validUntilMonoNs {
+	if !p.valid || p.validUntilMonoNs <= 0 || nowMonoNs >= p.validUntilMonoNs {
 		return false
 	}
 	if p.liveCheck != nil && !p.liveCheck(nowMonoNs) {
+		return false
+	}
+	return true
+}
+
+type RecoveryGrantSpec struct {
+	Operator         string
+	HistoryID        [16]byte
+	TargetDatasetID  [16]byte
+	TargetSeq        uint64
+	TargetDigest     [32]byte
+	ContentDigest    [32]byte
+	ClearHalt        bool
+	AllowRollback    bool
+	ValidUntilMonoNs int64
+	LiveCheck        func(nowMonoNs int64) bool
+}
+
+type RecoveryGrant struct {
+	valid            bool
+	operator         string
+	historyID        [16]byte
+	targetDatasetID  [16]byte
+	targetSeq        uint64
+	targetDigest     [32]byte
+	contentDigest    [32]byte
+	clearHalt        bool
+	allowRollback    bool
+	validUntilMonoNs int64
+	liveCheck        func(nowMonoNs int64) bool
+}
+
+func IssueRecoveryGrant(spec RecoveryGrantSpec) (RecoveryGrant, error) {
+	var zero16 [16]byte
+	var zero32 [32]byte
+	if spec.Operator == "" || spec.HistoryID == zero16 || spec.TargetDatasetID == zero16 || spec.ContentDigest == zero32 || spec.ValidUntilMonoNs <= 0 {
+		return RecoveryGrant{}, ErrInvalidRecoveryGrant
+	}
+	if spec.TargetSeq > 0 && spec.TargetDigest == zero32 {
+		return RecoveryGrant{}, ErrInvalidRecoveryGrant
+	}
+	return RecoveryGrant{
+		valid:            true,
+		operator:         spec.Operator,
+		historyID:        spec.HistoryID,
+		targetDatasetID:  spec.TargetDatasetID,
+		targetSeq:        spec.TargetSeq,
+		targetDigest:     spec.TargetDigest,
+		contentDigest:    spec.ContentDigest,
+		clearHalt:        spec.ClearHalt,
+		allowRollback:    spec.AllowRollback,
+		validUntilMonoNs: spec.ValidUntilMonoNs,
+		liveCheck:        spec.LiveCheck,
+	}, nil
+}
+
+func (r RecoveryGrant) Valid() bool               { return r.valid }
+func (r RecoveryGrant) Operator() string          { return r.operator }
+func (r RecoveryGrant) HistoryID() [16]byte       { return r.historyID }
+func (r RecoveryGrant) TargetDatasetID() [16]byte { return r.targetDatasetID }
+func (r RecoveryGrant) TargetSeq() uint64         { return r.targetSeq }
+func (r RecoveryGrant) TargetDigest() [32]byte    { return r.targetDigest }
+func (r RecoveryGrant) ContentDigest() [32]byte   { return r.contentDigest }
+func (r RecoveryGrant) ClearHalt() bool           { return r.clearHalt }
+func (r RecoveryGrant) AllowRollback() bool       { return r.allowRollback }
+func (r RecoveryGrant) LiveAt(nowMonoNs int64) bool {
+	if !r.valid || r.validUntilMonoNs <= 0 || nowMonoNs >= r.validUntilMonoNs {
+		return false
+	}
+	if r.liveCheck != nil && !r.liveCheck(nowMonoNs) {
 		return false
 	}
 	return true

@@ -29,7 +29,7 @@ func checkCommandGrant(grant policy.Grant, req Prepared, nowNs int64) error {
 	return nil
 }
 
-func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prepared, nowNs int64, incarnations map[[16]byte][16]byte) (any, error) {
+func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prepared, nowNs int64, datasetID [16]byte, incarnations map[[16]byte][16]byte) (any, error) {
 	if err := checkCommandGrant(grant, req, nowNs); err != nil {
 		return nil, err
 	}
@@ -37,6 +37,9 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		if err := s.grantVerifier(grant, nowNs); err != nil {
 			return nil, err
 		}
+	}
+	if grant.DatasetID() != datasetID {
+		return nil, policy.ErrPermissionDenied
 	}
 	if req.preparedKind() == cmdCreateVault {
 		return s.execCreateVault(scratch, grant, req.(*PreparedCreateVault))
@@ -265,10 +268,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	if trust == codec.TrustUnset {
 		trust = codec.TrustInferred
 	}
-	confidence := cmd.Confidence
-	if confidence == 0 {
-		confidence = 1.0
-	}
+	confidence := normalizeConfidence(cmd.Confidence)
 
 	hdr := &codec.HeaderV2{
 		ID:             cmd.ID,
@@ -481,10 +481,7 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 	if trust == codec.TrustUnset {
 		trust = codec.TrustInferred
 	}
-	confidence := cmd.Confidence
-	if confidence == 0 {
-		confidence = 1.0
-	}
+	confidence := normalizeConfidence(cmd.Confidence)
 	importance := cmd.Importance
 	if importance == 0 {
 		importance = existing.Importance
@@ -776,6 +773,10 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		}
 	}
 
+	if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID); err != nil {
+		return SoftDeleteResult{}, err
+	}
+
 	if err := syncLineagePathHeaderScratch(scratch, scope, hdr); err != nil {
 		return SoftDeleteResult{}, err
 	}
@@ -937,6 +938,9 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return HardDeleteResult{}, err
 	}
 	if err := removeDigestStatesForHardDeleteScratch(scratch, scope, hdr.ID); err != nil {
+		return HardDeleteResult{}, err
+	}
+	if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID); err != nil {
 		return HardDeleteResult{}, err
 	}
 	if err := removeVectorsForHardDeleteScratch(scratch, scope, hdr.ID, s.nextVectorSeq); err != nil {
@@ -1358,7 +1362,8 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		}
 	}
 
-	jobKey := prefix.WorkJobKey(scope, cmd.Stage, cmd.SpaceID, cmd.ID, hdr.InputRev)
+	jobKey := prefix.WorkJobKey(scope, cmd.ID, cmd.Stage, cmd.SpaceID, hdr.InputRev)
+	var prevDueKey []byte
 	if raw, ok, err := scratch.Get(jobKey); err != nil {
 		return ClaimEnrichmentResult{}, err
 	} else if ok {
@@ -1372,8 +1377,13 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		if cmd.ExpectedTerm < prevJob.LeaderTerm {
 			return ClaimEnrichmentResult{}, ErrConflict
 		}
+		prevDueKey = prefix.WorkDueIdxKey(scope, prevJob.DueAtNs, prevJob.Stage, prevJob.SpaceID, prevJob.EngramID, prevJob.InputRev)
 	}
 
+	dueAtNs := cmd.DueAtNs
+	if dueAtNs == 0 {
+		dueAtNs = nowNs
+	}
 	job := codec.WorkJob{
 		Stage:       cmd.Stage,
 		SpaceID:     cmd.SpaceID,
@@ -1383,12 +1393,17 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		ProviderGen: cmd.ProviderGen,
 		LeaderTerm:  cmd.ExpectedTerm,
 		ClaimedAtNs: nowNs,
+		DueAtNs:     dueAtNs,
 	}
 	enc, err := codec.EncodeWorkJob(job)
 	if err != nil {
 		return ClaimEnrichmentResult{}, err
 	}
+	if prevDueKey != nil {
+		scratch.Delete(prevDueKey)
+	}
 	scratch.Set(jobKey, enc)
+	scratch.Set(prefix.WorkDueIdxKey(scope, job.DueAtNs, job.Stage, job.SpaceID, job.EngramID, job.InputRev), codec.EncodeMarker())
 	return ClaimEnrichmentResult{
 		ID:          cmd.ID,
 		Stage:       cmd.Stage,
@@ -1400,6 +1415,11 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 }
 
 func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedApplyEnrichment, nowNs int64) (ApplyEnrichmentResult, error) {
+	hasWorkerMeta := cmd.ProviderGen > 0 || cmd.ClaimToken != "" || cmd.ExpectedTerm > 0
+	if !cmd.IsWorker && hasWorkerMeta {
+		return ApplyEnrichmentResult{}, ErrInvalidRequest
+	}
+
 	hdr, found, err := readHeaderScratch(scratch, scope, cmd.ID)
 	if err != nil {
 		return ApplyEnrichmentResult{}, err
@@ -1434,7 +1454,7 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		return ApplyEnrichmentResult{}, ErrConflict
 	}
 
-	jobKey := prefix.WorkJobKey(scope, cmd.Stage, cmd.SpaceID, cmd.ID, hdr.InputRev)
+	jobKey := prefix.WorkJobKey(scope, cmd.ID, cmd.Stage, cmd.SpaceID, hdr.InputRev)
 	var activeJob codec.WorkJob
 	var hasJob bool
 	if raw, ok, err := scratch.Get(jobKey); err != nil {
@@ -1447,8 +1467,7 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		hasJob = true
 	}
 
-	workerFenced := cmd.IsWorker || cmd.ProviderGen > 0 || cmd.ClaimToken != "" || cmd.ExpectedTerm > 0
-	if workerFenced {
+	if cmd.IsWorker {
 		if cmd.ExpectedInputRev == nil {
 			return ApplyEnrichmentResult{}, ErrInvalidRequest
 		}
@@ -1462,17 +1481,11 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		} else if cmd.ExpectedTerm != 0 && cmd.ExpectedTerm != s.roleFence.Term {
 			return ApplyEnrichmentResult{}, ErrConflict
 		}
-		if cmd.IsWorker {
-			if !hasJob {
-				return ApplyEnrichmentResult{}, ErrConflict
-			}
-			if activeJob.ClaimToken != cmd.ClaimToken || activeJob.ProviderGen != cmd.ProviderGen || activeJob.LeaderTerm != cmd.ExpectedTerm {
-				return ApplyEnrichmentResult{}, ErrConflict
-			}
-		} else if hasJob {
-			if activeJob.ClaimToken != cmd.ClaimToken || cmd.ProviderGen < activeJob.ProviderGen || cmd.ExpectedTerm != activeJob.LeaderTerm {
-				return ApplyEnrichmentResult{}, ErrConflict
-			}
+		if !hasJob {
+			return ApplyEnrichmentResult{}, ErrConflict
+		}
+		if activeJob.ClaimToken != cmd.ClaimToken || activeJob.ProviderGen != cmd.ProviderGen || activeJob.LeaderTerm != cmd.ExpectedTerm {
+			return ApplyEnrichmentResult{}, ErrConflict
 		}
 		if prevDSFound && prevDS.InputRev == hdr.InputRev {
 			if cmd.ProviderGen < prevDS.ProviderGen {
@@ -1510,22 +1523,35 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 	}
 
 	nextStageRev := prevDS.StageRev + 1
+	providerGen := cmd.ProviderGen
+	leaderTerm := cmd.ExpectedTerm
+	if !cmd.IsWorker && prevDSFound && prevDS.InputRev == hdr.InputRev {
+		providerGen = prevDS.ProviderGen
+		leaderTerm = prevDS.LeaderTerm
+	}
 	encDigest, err := codec.EncodeDigestState(codec.DigestState{
 		Stage:       cmd.Stage,
 		InputRev:    hdr.InputRev,
 		StageRev:    nextStageRev,
 		Status:      1,
 		UpdatedAtNs: nowNs,
-		ProviderGen: cmd.ProviderGen,
+		ProviderGen: providerGen,
 		ClaimToken:  cmd.ClaimToken,
-		LeaderTerm:  cmd.ExpectedTerm,
+		LeaderTerm:  leaderTerm,
 	})
 	if err != nil {
 		return ApplyEnrichmentResult{}, err
 	}
 	scratch.Set(digestKey, encDigest)
-	if hasJob && workerFenced {
-		scratch.Delete(jobKey)
+	var zeroSpace [32]byte
+	if cmd.IsWorker || cmd.SpaceID != zeroSpace {
+		if err := retireWorkJobsForEngramStageSpaceScratch(scratch, scope, cmd.ID, cmd.Stage, cmd.SpaceID); err != nil {
+			return ApplyEnrichmentResult{}, err
+		}
+	} else {
+		if err := retireWorkJobsForEngramStageScratch(scratch, scope, cmd.ID, cmd.Stage); err != nil {
+			return ApplyEnrichmentResult{}, err
+		}
 	}
 
 	if tagsChanged {
@@ -1577,6 +1603,9 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 }
 
 func (s *Store) execRegisterSpace(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedRegisterSpace) (RegisterSpaceResult, error) {
+	if cmd.Spec.Dim == 0 || cmd.SpaceID != cmd.Spec.SpaceID() {
+		return RegisterSpaceResult{}, ErrInvalidRequest
+	}
 	specKey := prefix.SpaceSpecKey(scope, cmd.SpaceID)
 	if raw, found, err := scratch.Get(specKey); err != nil {
 		return RegisterSpaceResult{}, err
@@ -1588,7 +1617,12 @@ func (s *Store) execRegisterSpace(scratch *cmdScratch, scope prefix.Scope, cmd *
 		if existing.Dim != cmd.Spec.Dim {
 			return RegisterSpaceResult{}, ErrDimensionMismatch
 		}
-		return RegisterSpaceResult{SpaceID: cmd.SpaceID, Dim: existing.Dim}, nil
+		if existing == cmd.Spec {
+			return RegisterSpaceResult{SpaceID: cmd.SpaceID, Dim: existing.Dim}, nil
+		}
+		if !existing.IsDimensionStub() {
+			return RegisterSpaceResult{}, ErrConflict
+		}
 	}
 	enc, err := codec.EncodeSpaceSpec(cmd.Spec)
 	if err != nil {
@@ -1705,6 +1739,64 @@ func (s *Store) execClearLease(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 }
 
 func (s *Store) execSeedLegacyConflict(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedSeedLegacyConflict, nowNs int64) (ResolveForkResult, error) {
+	var zeroID [16]byte
+	if cmd.LineageID == zeroID || len(cmd.Decls) == 0 || len(cmd.MemberOrder) == 0 {
+		return ResolveForkResult{}, ErrInvalidRequest
+	}
+	if _, exists, err := scratch.Get(prefix.LineageHeadKey(scope, cmd.LineageID)); err != nil {
+		return ResolveForkResult{}, err
+	} else if exists {
+		return ResolveForkResult{}, ErrConflict
+	}
+	if _, exists, err := scratch.Get(prefix.LineageConflictKey(scope, cmd.LineageID)); err != nil {
+		return ResolveForkResult{}, err
+	} else if exists {
+		return ResolveForkResult{}, ErrConflict
+	}
+
+	memberHeaders := make(map[[16]byte]*codec.HeaderV2, len(cmd.MemberOrder))
+	for _, mid := range cmd.MemberOrder {
+		if mid == zeroID {
+			return ResolveForkResult{}, ErrInvalidRequest
+		}
+		if _, dup := memberHeaders[mid]; dup {
+			return ResolveForkResult{}, ErrInvalidRequest
+		}
+		hdr, found, err := readHeaderScratch(scratch, scope, mid)
+		if err != nil {
+			return ResolveForkResult{}, err
+		}
+		if !found {
+			return ResolveForkResult{}, ErrNotFound
+		}
+		if hdr.LineageID != zeroID && hdr.LineageID != cmd.LineageID {
+			return ResolveForkResult{}, ErrConflict
+		}
+		memberHeaders[mid] = hdr
+	}
+
+	for _, d := range cmd.Decls {
+		if d.PredID == zeroID || d.SuccID == zeroID || d.PredID == d.SuccID {
+			return ResolveForkResult{}, ErrInvalidRequest
+		}
+		if _, ok := memberHeaders[d.PredID]; !ok {
+			return ResolveForkResult{}, ErrDanglingEndpoint
+		}
+		if _, ok := memberHeaders[d.SuccID]; !ok {
+			return ResolveForkResult{}, ErrDanglingEndpoint
+		}
+	}
+	if cmd.Conflict.ForkPointID != zeroID {
+		if _, ok := memberHeaders[cmd.Conflict.ForkPointID]; !ok {
+			return ResolveForkResult{}, ErrDanglingEndpoint
+		}
+	}
+	for _, bid := range cmd.Conflict.BranchIDs {
+		if _, ok := memberHeaders[bid]; !ok {
+			return ResolveForkResult{}, ErrDanglingEndpoint
+		}
+	}
+
 	parentsByNode := make(map[[16]byte][][16]byte)
 	for _, d := range cmd.Decls {
 		d.LineageID = cmd.LineageID
@@ -1727,13 +1819,7 @@ func (s *Store) execSeedLegacyConflict(scratch *cmdScratch, scope prefix.Scope, 
 	}
 
 	for i, mid := range cmd.MemberOrder {
-		hdr, found, err := readHeaderScratch(scratch, scope, mid)
-		if err != nil {
-			return ResolveForkResult{}, err
-		}
-		if !found {
-			return ResolveForkResult{}, ErrNotFound
-		}
+		hdr := memberHeaders[mid]
 		hdr.LineageID = cmd.LineageID
 		hdr.RecordRev++
 		if err := writeHeaderScratch(scratch, scope, hdr); err != nil {
@@ -1850,6 +1936,11 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		if !wasRetired && hdr.State.IsRetired() {
 			stats.Retired++
 			if err := setRetiredBitScratch(scratch, scope, hdr.DenseOrdinal, true); err != nil {
+				return err
+			}
+		}
+		if patch.SoftDelete {
+			if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID); err != nil {
 				return err
 			}
 		}
@@ -2430,6 +2521,48 @@ func removeDigestStatesForHardDeleteScratch(scratch *cmdScratch, scope prefix.Sc
 		scratch.Delete(kv.Key)
 	}
 	return nil
+}
+
+func retireWorkJobsForEngramScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte) error {
+	lo := prefix.WorkJobEngramPrefix(scope, id)
+	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo))
+}
+
+func retireWorkJobsForEngramStageScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, stage uint8) error {
+	lo := prefix.WorkJobEngramStagePrefix(scope, id, stage)
+	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo))
+}
+
+func retireWorkJobsForEngramStageSpaceScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, stage uint8, spaceID [32]byte) error {
+	lo := prefix.WorkJobEngramStageSpacePrefix(scope, id, stage, spaceID)
+	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo))
+}
+
+func retireWorkJobsInRangeScratch(scratch *cmdScratch, scope prefix.Scope, lo, hi []byte) error {
+	kvs, err := scratch.ScanRange(lo, hi)
+	if err != nil {
+		return err
+	}
+	for _, kv := range kvs {
+		job, err := codec.DecodeWorkJob(kv.Value)
+		if err != nil {
+			return err
+		}
+		scratch.Delete(prefix.WorkDueIdxKey(scope, job.DueAtNs, job.Stage, job.SpaceID, job.EngramID, job.InputRev))
+		scratch.Delete(kv.Key)
+	}
+	return nil
+}
+
+func normalizeConfidence(c float32) float32 {
+	f := float64(c)
+	if math.IsNaN(f) || math.IsInf(f, 0) || c <= 0 {
+		return 1.0
+	}
+	if c > 1.0 {
+		return 1.0
+	}
+	return c
 }
 
 func removeVectorsForHardDeleteScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, nextSeq func() uint64) error {

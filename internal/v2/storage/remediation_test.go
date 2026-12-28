@@ -178,10 +178,11 @@ func TestP1_2_PeerApplyAndSnapshotFencing(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -202,8 +203,9 @@ func TestP1_2_PeerApplyAndSnapshotFencing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer snap1.Close()
 
-	wrongPeer, _ := policy.IssuePeerGrant("rogue-peer", 1, historyID)
+	wrongPeer, _ := policy.IssuePeerGrant("rogue-peer", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 	if _, err := nodeB.Apply(ctx, wrongPeer, entry1); !errors.Is(err, policy.ErrInvalidPeerGrant) {
 		t.Fatalf("wrong peer ID Apply must fail ErrInvalidPeerGrant, got %v", err)
 	}
@@ -213,7 +215,7 @@ func TestP1_2_PeerApplyAndSnapshotFencing(t *testing.T) {
 
 	var peerAlive atomic.Bool
 	peerAlive.Store(false)
-	revokedPeer, _ := policy.IssuePeerGrantWithAuthority("cortex-1", 1, historyID, 0, func(int64) bool { return peerAlive.Load() })
+	revokedPeer, _ := policy.IssuePeerGrantWithAuthority("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour), func(int64) bool { return peerAlive.Load() })
 	if _, err := nodeB.Apply(ctx, revokedPeer, entry1); !errors.Is(err, policy.ErrInvalidPeerGrant) {
 		t.Fatalf("revoked peer Apply must fail, got %v", err)
 	}
@@ -228,7 +230,7 @@ func TestP1_2_PeerApplyAndSnapshotFencing(t *testing.T) {
 		t.Fatalf("promote nodeB to term 2 leader: %v", err)
 	}
 
-	stalePeer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID)
+	stalePeer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 	if _, err := nodeB.Apply(ctx, stalePeer, entry1); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("term-1 peer Apply must not mutate term-2 leader, got %v", err)
 	}
@@ -271,10 +273,11 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-a",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-a",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -292,7 +295,7 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vcRes.VaultID, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
 
 	e1, _, _ := leaderA.ReplicationEntry(1)
-	peerA1, _ := policy.IssuePeerGrant("cortex-a", 1, historyID)
+	peerA1, _ := policy.IssuePeerGrant("cortex-a", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 	if _, err := nodeB.Apply(ctx, peerA1, e1); err != nil {
 		t.Fatalf("nodeB apply seq 1: %v", err)
 	}
@@ -303,6 +306,8 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 		Term:              2,
 		HistoryID:         historyID,
 		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+		ProvenHeadSeq:     1,
+		ProvenHeadDigest:  e1.EntryDigest,
 	}); err != nil {
 		t.Fatalf("promote nodeB to term 2: %v", err)
 	}
@@ -323,6 +328,8 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 		Term:              3,
 		HistoryID:         historyID,
 		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+		ProvenHeadSeq:     1,
+		ProvenHeadDigest:  e1.EntryDigest,
 	}); err != nil {
 		t.Fatalf("promote leaderA to term 3: %v", err)
 	}
@@ -333,15 +340,16 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 	divSlot2, _, _ := leaderA.ReplicationEntry(2)
 
 	if err := nodeB.UpdateRole(ctx, RoleFence{
-		Role:      RoleFollower,
-		LeaderID:  "cortex-a",
-		Term:      3,
-		HistoryID: historyID,
+		Role:              RoleFollower,
+		LeaderID:          "cortex-a",
+		Term:              3,
+		HistoryID:         historyID,
+		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 	}); err != nil {
 		t.Fatalf("demote nodeB to term 3 follower: %v", err)
 	}
 
-	peerA3, _ := policy.IssuePeerGrant("cortex-a", 3, historyID)
+	peerA3, _ := policy.IssuePeerGrant("cortex-a", 3, historyID, clock.MonotonicNano()+int64(time.Hour))
 	if _, err := nodeB.Apply(ctx, peerA3, divSlot2); !errors.Is(err, ErrReplicationHalted) {
 		t.Fatalf("conflicting seq 2 against authored tail must halt with ErrReplicationHalted, got %v", err)
 	}
@@ -372,10 +380,11 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-a",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-a",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -391,6 +400,8 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 		Term:              2,
 		HistoryID:         historyID,
 		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+		ProvenHeadSeq:     1,
+		ProvenHeadDigest:  e1.EntryDigest,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -399,10 +410,11 @@ func TestP1_3_AuthoredTailProtectionOnRejoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := nodeC.UpdateRole(ctx, RoleFence{
-		Role:      RoleFollower,
-		LeaderID:  "cortex-a",
-		Term:      3,
-		HistoryID: historyID,
+		Role:              RoleFollower,
+		LeaderID:          "cortex-a",
+		Term:              3,
+		HistoryID:         historyID,
+		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -433,10 +445,11 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -449,7 +462,7 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID)
+	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 
 	badRangeEntry := codec.ReplicationEntry{
 		Seq:         1,
@@ -508,14 +521,32 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 		t.Fatalf("non-M2 ReplOpSet must fail ErrBadMagic, got %v", err)
 	}
 
-	badSnap := VerifiedSnapshot{
-		DatasetID: datasetID,
-		HistoryID: historyID,
-		Position:  ReplicationPosition{Seq: 1, Digest: [32]byte{1}},
-		Entries:   []KV{{Key: validKey, Value: []byte("not-an-m2-envelope")}},
+	badEntries := []KV{{Key: validKey, Value: []byte("not-an-m2-envelope")}}
+	badManifest := BuildSnapshotManifest(datasetID, historyID, ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: historyID, EntryDigest: [32]byte{1}}}, badEntries)
+	if _, err := StageSnapshot(ctx, badManifest, NewSliceSnapshotIterator(badEntries), vfs.NewMem(), "bad-m2"); !errors.Is(err, codec.ErrBadMagic) {
+		t.Fatalf("non-M2 snapshot row must fail ErrBadMagic during staging, got %v", err)
 	}
-	if err := follower.InstallSnapshot(ctx, peer, badSnap); !errors.Is(err, codec.ErrBadMagic) {
-		t.Fatalf("non-M2 snapshot row must fail ErrBadMagic, got %v", err)
+
+	markerAtHeaderEntry := codec.ReplicationEntry{
+		Seq:         1,
+		Term:        1,
+		HistoryID:   historyID,
+		TimestampNs: clock.NowUnixNano(),
+		Ops: []codec.ReplicationOp{{
+			Kind:  codec.ReplOpSet,
+			Key:   validKey,
+			Value: codec.EncodeMarker(),
+		}},
+	}
+	markerAtHeaderEntry.EntryDigest = markerAtHeaderEntry.ComputeEntryDigest()
+	if _, err := follower.Apply(ctx, peer, markerAtHeaderEntry); !errors.Is(err, codec.ErrPrefixKindMismatch) {
+		t.Fatalf("P1-5: marker envelope at HeaderV2 key in Apply must fail ErrPrefixKindMismatch, got %v", err)
+	}
+
+	markerSnapEntries := []KV{{Key: validKey, Value: codec.EncodeMarker()}}
+	markerSnapManifest := BuildSnapshotManifest(datasetID, historyID, ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: historyID, EntryDigest: [32]byte{1}}}, markerSnapEntries)
+	if _, err := StageSnapshot(ctx, markerSnapManifest, NewSliceSnapshotIterator(markerSnapEntries), vfs.NewMem(), "bad-kind"); !errors.Is(err, codec.ErrPrefixKindMismatch) {
+		t.Fatalf("P1-5: marker envelope at HeaderV2 key in StageSnapshot must fail ErrPrefixKindMismatch, got %v", err)
 	}
 }
 
@@ -523,12 +554,20 @@ func TestP1_6_FenceCheckOnHaltAndInitialRootWrite(t *testing.T) {
 	clock := policy.NewManualClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC).UnixNano())
 	ctx := context.Background()
 
-	var failOpenSync atomic.Bool
-	openFaultFS := &failWriteFS{FS: vfs.NewMem(), fail: &failOpenSync}
-	failOpenSync.Store(true)
-	if st, err := Open(Options{Path: "early-fault", FS: openFaultFS, Clock: clock, GroupCommitDelay: -1}); err == nil {
-		_ = st.Close()
-		t.Fatalf("Open must fail when initial NodeRoot sync faults")
+	var failWALSync atomic.Bool
+	var walSyncFaulted atomic.Bool
+	openFaultFS := &walSyncFaultFS{FS: vfs.NewMem(), failWALSync: &failWALSync, faulted: &walSyncFaulted}
+	failWALSync.Store(true)
+	stOpen, openErr := Open(Options{Path: "early-fault", FS: openFaultFS, Clock: clock, GroupCommitDelay: -1})
+	if stOpen != nil {
+		_ = stOpen.Close()
+		t.Fatalf("Open must fail when initial NodeRoot WAL sync faults")
+	}
+	if !walSyncFaulted.Load() {
+		t.Fatalf("P3-1: fault must fire specifically on the initial NodeRoot WAL sync after Pebble opens")
+	}
+	if !errors.Is(openErr, ErrStoreFenced) {
+		t.Fatalf("P3-1: initial NodeRoot WAL sync fault must return ErrStoreFenced, got %v", openErr)
 	}
 
 	var failHalt atomic.Bool
@@ -546,6 +585,73 @@ func TestP1_6_FenceCheckOnHaltAndInitialRootWrite(t *testing.T) {
 	if !st.Fenced() {
 		t.Fatalf("store must be fenced after failed halt write")
 	}
+}
+
+type walSyncFaultFS struct {
+	vfs.FS
+	failWALSync *atomic.Bool
+	faulted     *atomic.Bool
+}
+
+func (f *walSyncFaultFS) Create(name string) (vfs.File, error) {
+	file, err := f.FS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(name, ".log") {
+		return &walSyncFaultFile{File: file, fail: f.failWALSync, faulted: f.faulted}, nil
+	}
+	return file, nil
+}
+
+func (f *walSyncFaultFS) ReuseForWrite(oldname, newname string) (vfs.File, error) {
+	file, err := f.FS.ReuseForWrite(oldname, newname)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(newname, ".log") {
+		return &walSyncFaultFile{File: file, fail: f.failWALSync, faulted: f.faulted}, nil
+	}
+	return file, nil
+}
+
+type walSyncFaultFile struct {
+	vfs.File
+	fail       *atomic.Bool
+	faulted    *atomic.Bool
+	wroteBytes atomic.Int64
+}
+
+func (f *walSyncFaultFile) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	if n > 0 {
+		f.wroteBytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (f *walSyncFaultFile) Sync() error {
+	if f.fail.Load() && f.wroteBytes.Load() > 0 {
+		f.faulted.Store(true)
+		return errors.New("injected wal sync fault")
+	}
+	return f.File.Sync()
+}
+
+func (f *walSyncFaultFile) SyncData() error {
+	if f.fail.Load() && f.wroteBytes.Load() > 0 {
+		f.faulted.Store(true)
+		return errors.New("injected wal syncdata fault")
+	}
+	return f.File.SyncData()
+}
+
+func (f *walSyncFaultFile) SyncTo(length int64) (bool, error) {
+	if f.fail.Load() && f.wroteBytes.Load() > 0 {
+		f.faulted.Store(true)
+		return false, errors.New("injected wal syncto fault")
+	}
+	return f.File.SyncTo(length)
 }
 
 func TestP1_7_StoreCloseWithPinnedViewsAcrossGenerations(t *testing.T) {
@@ -947,10 +1053,11 @@ func TestP2_2_IdempotentDuplicateReplicaEntryACK(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -964,7 +1071,7 @@ func TestP2_2_IdempotentDuplicateReplicaEntryACK(t *testing.T) {
 		t.Fatal(err)
 	}
 	e1, _, _ := leader.ReplicationEntry(1)
-	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID)
+	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 
 	pos1, err := follower.Apply(ctx, peer, e1)
 	if err != nil || pos1.Seq != 1 || pos1.Digest != e1.EntryDigest {
@@ -1021,18 +1128,10 @@ func TestP2_3_StrictAdmissionByteBoundsAllQueues(t *testing.T) {
 		t.Fatalf("P2-3: 17 MiB KeyPoint Remember must fail ErrTooLarge, got %v", err)
 	}
 
-	bigSnap := VerifiedSnapshot{
-		DatasetID: env.store.DatasetID(),
-		HistoryID: env.store.HistoryID(),
-		Position:  ReplicationPosition{Seq: 1},
-		Entries:   []KV{{Key: []byte("k"), Value: make([]byte, 17*1024*1024)}},
-	}
-	if estimateSnapshotBytes(bigSnap) <= DefaultMaxSingleCommandBytes {
-		t.Fatalf("17 MiB snapshot must be estimated > 16 MiB")
-	}
-	peer, _ := policy.IssuePeerGrant("cortex-1", 1, env.store.HistoryID())
-	if err := env.store.InstallSnapshot(context.Background(), peer, bigSnap); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("P2-3: 17 MiB snapshot must fail ErrTooLarge, got %v", err)
+	oversizedRow := []KV{{Key: prefix.BodyV2Key(prefix.Scope{DatasetID: env.store.DatasetID(), VaultID: env.vaultID, IncarnationID: env.incID}, [16]byte{1}), Value: make([]byte, 17*1024*1024)}}
+	bigManifest := BuildSnapshotManifest(env.store.DatasetID(), env.store.HistoryID(), ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: env.store.HistoryID(), EntryDigest: [32]byte{1}}}, oversizedRow)
+	if _, err := StageSnapshot(context.Background(), bigManifest, NewSliceSnapshotIterator(oversizedRow), vfs.NewMem(), "big-row"); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("P2-3: 17 MiB single snapshot row must fail ErrTooLarge during staging, got %v", err)
 	}
 }
 
@@ -1070,10 +1169,11 @@ func TestP2_4_TargetedDeleteAndIncrementalReplicaPublish(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -1115,7 +1215,7 @@ func TestP2_4_TargetedDeleteAndIncrementalReplicaPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID)
+	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 	meta, _ := leader.ReplicationMeta()
 	for seq := uint64(1); seq <= meta.HeadSeq; seq++ {
 		e, ok, err := leader.ReplicationEntry(seq)
@@ -1515,10 +1615,11 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -1534,10 +1635,11 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleFollower,
-			LeaderID:  "cortex-1",
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleFollower,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		},
 	})
 	if err != nil {
@@ -1558,7 +1660,7 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 		}
 	}
 
-	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID)
+	peer, _ := policy.IssuePeerGrant("cortex-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
 	meta, _ := leader.ReplicationMeta()
 	for seq := uint64(1); seq <= meta.HeadSeq; seq++ {
 		e, _, _ := leader.ReplicationEntry(seq)
@@ -1571,6 +1673,7 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer snap.Close()
 	if err := followerSnap.InstallSnapshot(ctx, peer, snap); err != nil {
 		t.Fatalf("followerSnap InstallSnapshot: %v", err)
 	}
@@ -1582,6 +1685,8 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 			Term:              2,
 			HistoryID:         historyID,
 			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+			ProvenHeadSeq:     meta.HeadSeq,
+			ProvenHeadDigest:  meta.HeadDigest,
 		}); err != nil {
 			t.Fatalf("promote %s: %v", name, err)
 		}

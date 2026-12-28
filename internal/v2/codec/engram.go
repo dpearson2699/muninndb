@@ -673,10 +673,11 @@ type WorkJob struct {
 	ProviderGen uint64
 	LeaderTerm  uint64
 	ClaimedAtNs int64
+	DueAtNs     int64
 }
 
 func EncodeWorkJob(j WorkJob) ([]byte, error) {
-	w := newBinWriter(96 + len(j.ClaimToken))
+	w := newBinWriter(104 + len(j.ClaimToken))
 	w.u8(j.Stage)
 	w.fixed32(j.SpaceID)
 	w.fixed16(j.EngramID)
@@ -685,6 +686,7 @@ func EncodeWorkJob(j WorkJob) ([]byte, error) {
 	w.u64(j.ProviderGen)
 	w.u64(j.LeaderTerm)
 	w.i64(j.ClaimedAtNs)
+	w.i64(j.DueAtNs)
 	return EncodeEnvelope(KindWorkJob, CurrentVersion, w.buf)
 }
 
@@ -717,6 +719,9 @@ func DecodeWorkJob(raw []byte) (WorkJob, error) {
 		return WorkJob{}, err
 	}
 	if j.ClaimedAtNs, err = r.i64(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.DueAtNs, err = r.i64(); err != nil {
 		return WorkJob{}, err
 	}
 	if err = r.finish(); err != nil {

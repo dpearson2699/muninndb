@@ -6,6 +6,7 @@ import (
 )
 
 type bodyCacheKey struct {
+	CacheGen      uint64
 	DatasetID     [16]byte
 	IncarnationID [16]byte
 	EngramID      [16]byte

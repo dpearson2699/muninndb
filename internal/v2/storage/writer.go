@@ -1,12 +1,17 @@
 package storage
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -17,6 +22,7 @@ import (
 
 type snapshotRoot struct {
 	snap              *pebble.Snapshot
+	cacheGen          uint64
 	datasetID         [16]byte
 	seq               uint64
 	policyRev         uint64
@@ -29,6 +35,7 @@ type snapshotRoot struct {
 
 type Store struct {
 	db            *pebble.DB
+	customFS      bool
 	clock         policy.Clock
 	tracker       *work.Tracker
 	datasetID     [16]byte
@@ -51,7 +58,9 @@ type Store struct {
 
 	roleFence     RoleFence
 	replMeta      codec.ReplicationMeta
+	cacheGen      uint64
 	vecSeqCounter atomic.Uint64
+	snapStageSeq  atomic.Uint64
 
 	writerCancel context.CancelFunc
 	writerDone   chan struct{}
@@ -95,6 +104,9 @@ func Open(opts Options) (*Store, error) {
 	rootRec, err := loadOrInitNodeRoot(db, datasetID, historyID)
 	if err != nil {
 		_ = db.Close()
+		if fErr := fenceState.err(); fErr != nil {
+			return nil, joinFenceErr(err, fErr)
+		}
 		return nil, err
 	}
 	if fErr := fenceState.err(); fErr != nil {
@@ -107,81 +119,21 @@ func Open(opts Options) (*Store, error) {
 		return nil, err
 	}
 
-	role := opts.InitialRole
-	switch role.Role {
-	case RoleStandalone, RoleUnknown:
-		if role.HistoryID == zeroID {
-			role.HistoryID = rootRec.HistoryID
-		}
-	case RoleFollower:
-		if role.HistoryID == zeroID {
-			role.HistoryID = rootRec.HistoryID
-		} else if role.HistoryID != rootRec.HistoryID {
-			_ = db.Close()
-			return nil, ErrReplicationDigest
-		}
-		if role.Term > 0 && role.Term < replMeta.Term {
-			_ = db.Close()
-			return nil, ErrNotLeader
-		}
-		if role.Term > replMeta.Term {
-			nextMeta := replMeta
-			nextMeta.Term = role.Term
-			encMeta, encErr := codec.EncodeReplicationMeta(nextMeta)
-			if encErr != nil {
-				_ = db.Close()
-				return nil, encErr
-			}
-			if setErr := db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); setErr != nil || fenceState.err() != nil {
-				_ = db.Close()
-				return nil, joinFenceErr(setErr, fenceState.err())
-			}
-			replMeta = nextMeta
-		}
-	case RoleLeader:
-		if halted, hErr := dbHasReplicationHalt(db); hErr != nil || halted {
-			_ = db.Close()
-			return nil, ErrReplicationHalted
-		}
-		if role.HistoryID == zeroID {
-			role.HistoryID = rootRec.HistoryID
-		} else if role.HistoryID != rootRec.HistoryID {
-			_ = db.Close()
-			return nil, ErrReplicationDigest
-		}
-		if role.LeaderID == "" || role.Term == 0 || role.Term < replMeta.Term || !role.LeaderActive(opts.Clock.MonotonicNano()) {
-			_ = db.Close()
-			return nil, ErrNotLeader
-		}
-		minHead := max(replMeta.AppliedSeq, replMeta.HeadSeq)
-		if role.ProvenHeadSeq != 0 && role.ProvenHeadSeq != minHead {
-			_ = db.Close()
-			return nil, ErrReplicationSequence
-		}
-		nextMeta := replMeta
-		nextMeta.Term = role.Term
-		if nextMeta.HeadSeq < nextMeta.AppliedSeq {
-			nextMeta.HeadSeq = nextMeta.AppliedSeq
-			nextMeta.HeadDigest = nextMeta.AppliedDigest
-		}
-		encMeta, encErr := codec.EncodeReplicationMeta(nextMeta)
-		if encErr != nil {
-			_ = db.Close()
-			return nil, encErr
-		}
-		if setErr := db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); setErr != nil || fenceState.err() != nil {
-			_ = db.Close()
-			return nil, joinFenceErr(setErr, fenceState.err())
-		}
-		if !role.LeaderActive(opts.Clock.MonotonicNano()) {
-			_ = db.Close()
-			return nil, ErrNotLeader
-		}
-		replMeta = nextMeta
-	default:
+	role, nextMeta, _, err := applyRoleTransition(
+		db,
+		opts.Clock,
+		rootRec.HistoryID,
+		RoleUnknown,
+		replMeta,
+		opts.InitialRole,
+		true,
+		fenceState.err,
+	)
+	if err != nil {
 		_ = db.Close()
-		return nil, ErrInvalidRequest
+		return nil, err
 	}
+	replMeta = nextMeta
 
 	snap := db.NewSnapshot()
 	incarnations, names, err := scanVaultRegistrations(snap, rootRec.ActiveDataset)
@@ -211,6 +163,7 @@ func Open(opts Options) (*Store, error) {
 	writerCtx, writerCancel := context.WithCancel(context.Background())
 	s := &Store{
 		db:            db,
+		customFS:      opts.FS != nil,
 		clock:         opts.Clock,
 		tracker:       tracker,
 		datasetID:     rootRec.ActiveDataset,
@@ -220,6 +173,7 @@ func Open(opts Options) (*Store, error) {
 		queue:         newAdmissionQueue(opts),
 		currentRoot: &snapshotRoot{
 			snap:              snap,
+			cacheGen:          1,
 			datasetID:         rootRec.ActiveDataset,
 			seq:               rootRec.ActiveSeq,
 			vaultIncarnations: incarnations,
@@ -231,6 +185,7 @@ func Open(opts Options) (*Store, error) {
 		dbClosedCh:   make(chan struct{}),
 		roleFence:    role,
 		replMeta:     replMeta,
+		cacheGen:     1,
 		writerCancel: writerCancel,
 		writerDone:   make(chan struct{}),
 	}
@@ -265,17 +220,16 @@ func (s *Store) Close() error {
 		root.refs--
 		if root.refs == 0 {
 			shouldCloseSnap = root.snap
-			s.activeRoots--
 		}
 	}
-	if s.activeRoots == 0 && !s.dbClosing {
+	if shouldCloseSnap == nil && s.activeRoots == 0 && !s.dbClosing {
 		s.dbClosing = true
 		shouldCloseDB = true
 	}
 	s.pubMu.Unlock()
 
 	if shouldCloseSnap != nil {
-		_ = shouldCloseSnap.Close()
+		return s.closeSnapshotAndRelease(shouldCloseSnap)
 	}
 	if shouldCloseDB {
 		err := s.db.Close()
@@ -340,17 +294,17 @@ func (s *Store) Pin(ctx context.Context, g policy.Grant) (View, error) {
 			return nil, err
 		}
 	}
-	if g.DatasetID() != s.DatasetID() {
-		return nil, policy.ErrPermissionDenied
-	}
-
 	root := s.pinCurrentRoot()
 	if root == nil {
 		return nil, ErrStoreClosed
 	}
+	if g.DatasetID() != root.datasetID {
+		_ = s.releaseRoot(root)
+		return nil, policy.ErrPermissionDenied
+	}
 	incID, ok := root.vaultIncarnations[g.VaultID()]
 	if !ok {
-		s.releaseRoot(root)
+		_ = s.releaseRoot(root)
 		return nil, ErrVaultNotFound
 	}
 	var zeroID [16]byte
@@ -395,12 +349,15 @@ func (s *Store) Submit(ctx context.Context, g policy.Grant, req Prepared) (Commi
 		return Commit{}, ErrIncarnationMismatch
 	}
 
+	envBytes := addSaturatingBytes(int64(unsafe.Sizeof(writeEnvelope{})), req.estimatedBytes())
+	envBytes = addSaturatingBytes(envBytes, int64(len(g.Principal())))
+
 	ticket := s.tracker.Admit()
 	env := &writeEnvelope{
 		kind:     envClientCommand,
 		vaultID:  g.VaultID(),
 		priority: req.priority(),
-		bytes:    req.estimatedBytes(),
+		bytes:    envBytes,
 		grant:    g,
 		prepared: req,
 		ticket:   ticket,
@@ -426,10 +383,11 @@ func (s *Store) UpdateRole(ctx context.Context, fence RoleFence) error {
 	if s.fenced.Load() {
 		return ErrStoreFenced
 	}
+	envBytes := addSaturatingBytes(int64(unsafe.Sizeof(writeEnvelope{})), int64(len(fence.LeaderID)))
 	env := &writeEnvelope{
 		kind:      envUpdateRole,
 		roleFence: fence,
-		bytes:     addSaturatingBytes(96, int64(len(fence.LeaderID))),
+		bytes:     envBytes,
 		done:      make(chan envelopeResult, 1),
 	}
 	if err := s.queue.Enqueue(env); err != nil {
@@ -453,11 +411,13 @@ func (s *Store) Apply(ctx context.Context, peer policy.PeerGrant, entry codec.Re
 	if s.fenced.Load() {
 		return ReplicationPosition{}, ErrStoreFenced
 	}
+	envBytes := addSaturatingBytes(int64(unsafe.Sizeof(writeEnvelope{})), estimateReplicationBytes(entry))
+	envBytes = addSaturatingBytes(envBytes, int64(len(peer.PeerID())))
 	env := &writeEnvelope{
 		kind:      envReplicaApply,
 		peerGrant: peer,
 		replEntry: entry,
-		bytes:     estimateReplicationBytes(entry),
+		bytes:     envBytes,
 		done:      make(chan envelopeResult, 1),
 	}
 	if err := s.queue.Enqueue(env); err != nil {
@@ -471,7 +431,7 @@ func (s *Store) Apply(ctx context.Context, peer policy.PeerGrant, entry codec.Re
 	}
 }
 
-func (s *Store) InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap VerifiedSnapshot) error {
+func (s *Store) InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap *VerifiedSnapshot) error {
 	if !peer.Valid() {
 		return policy.ErrInvalidPeerGrant
 	}
@@ -481,12 +441,55 @@ func (s *Store) InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap
 	if s.fenced.Load() {
 		return ErrStoreFenced
 	}
+	if snap == nil || !snap.verified {
+		return ErrReplicationDigest
+	}
+	envBytes := addSaturatingBytes(int64(unsafe.Sizeof(writeEnvelope{})), estimateSnapshotHandleBytes(snap))
+	envBytes = addSaturatingBytes(envBytes, int64(len(peer.PeerID())))
 	env := &writeEnvelope{
 		kind:      envInstallSnap,
 		peerGrant: peer,
 		snapshot:  snap,
-		bytes:     estimateSnapshotBytes(snap),
+		bytes:     envBytes,
 		done:      make(chan envelopeResult, 1),
+	}
+	if err := s.queue.Enqueue(env); err != nil {
+		return err
+	}
+	select {
+	case res := <-env.done:
+		return res.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Store) InstallRecoverySnapshot(ctx context.Context, peer policy.PeerGrant, recovery policy.RecoveryGrant, snap *VerifiedSnapshot) error {
+	if !peer.Valid() {
+		return policy.ErrInvalidPeerGrant
+	}
+	if !recovery.Valid() {
+		return policy.ErrInvalidRecoveryGrant
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+	if s.fenced.Load() {
+		return ErrStoreFenced
+	}
+	if snap == nil || !snap.verified {
+		return ErrReplicationDigest
+	}
+	envBytes := addSaturatingBytes(int64(unsafe.Sizeof(writeEnvelope{})), estimateSnapshotHandleBytes(snap))
+	envBytes = addSaturatingBytes(envBytes, int64(len(peer.PeerID())))
+	envBytes = addSaturatingBytes(envBytes, int64(len(recovery.Operator())))
+	env := &writeEnvelope{
+		kind:          envInstallRecoverySnap,
+		peerGrant:     peer,
+		recoveryGrant: recovery,
+		snapshot:      snap,
+		bytes:         envBytes,
+		done:          make(chan envelopeResult, 1),
 	}
 	if err := s.queue.Enqueue(env); err != nil {
 		return err
@@ -526,58 +529,143 @@ func (s *Store) ReplicationMeta() (codec.ReplicationMeta, error) {
 	return loadReplicationMetaReader(root.snap)
 }
 
-func (s *Store) ExportSnapshot(ctx context.Context) (VerifiedSnapshot, error) {
+func (s *Store) ExportSnapshot(ctx context.Context) (*VerifiedSnapshot, error) {
 	root := s.pinCurrentRoot()
 	if root == nil {
-		return VerifiedSnapshot{}, ErrStoreClosed
+		return nil, ErrStoreClosed
 	}
 	defer s.releaseRoot(root)
 
 	meta, err := loadReplicationMetaReader(root.snap)
 	if err != nil {
-		return VerifiedSnapshot{}, err
+		return nil, err
 	}
+	headSeq, headDigest := durableHeadPosition(meta)
+
+	fs, path, f, err := s.stageExportFile()
+	if err != nil {
+		return nil, err
+	}
+	cleanupFile := func() {
+		_ = f.Close()
+		_ = fs.Remove(path)
+	}
+
+	bw := bufio.NewWriterSize(f, snapshotBufferBytes)
+	if _, err := bw.Write(snapshotStageMagic[:]); err != nil {
+		cleanupFile()
+		return nil, err
+	}
+
 	it, err := root.snap.NewIter(nil)
 	if err != nil {
-		return VerifiedSnapshot{}, err
+		cleanupFile()
+		return nil, err
 	}
-	var entries []KV
+
+	kvHasher := sha256.New()
+	var entryCount uint64
+	var totalBytes uint64
+	var lenBuf [8]byte
+
 	for it.First(); it.Valid(); it.Next() {
 		if err := ctx.Err(); err != nil {
-			it.Close()
-			return VerifiedSnapshot{}, err
+			_ = it.Close()
+			cleanupFile()
+			return nil, err
 		}
 		k := it.Key()
-		if !prefix.SnapshotIncludesKey(k) {
+		if !prefix.ReplicatedKey(k) {
 			continue
 		}
-		kCopy := make([]byte, len(k))
-		copy(kCopy, k)
-		vCopy := make([]byte, len(it.Value()))
-		copy(vCopy, it.Value())
-		entries = append(entries, KV{Key: kCopy, Value: vCopy})
+		val := it.Value()
+		if int64(len(k))+int64(len(val)) > DefaultMaxSingleCommandBytes {
+			_ = it.Close()
+			cleanupFile()
+			return nil, ErrTooLarge
+		}
+		writeKVToHash(kvHasher, k, val)
+		binary.BigEndian.PutUint32(lenBuf[0:4], uint32(len(k)))
+		binary.BigEndian.PutUint32(lenBuf[4:8], uint32(len(val)))
+		if _, err := bw.Write(lenBuf[:]); err != nil {
+			_ = it.Close()
+			cleanupFile()
+			return nil, err
+		}
+		if _, err := bw.Write(k); err != nil {
+			_ = it.Close()
+			cleanupFile()
+			return nil, err
+		}
+		if _, err := bw.Write(val); err != nil {
+			_ = it.Close()
+			cleanupFile()
+			return nil, err
+		}
+		entryCount++
+		totalBytes += uint64(len(k)) + uint64(len(val))
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return VerifiedSnapshot{}, iterErr
+		cleanupFile()
+		return nil, iterErr
 	}
 	if closeErr != nil {
-		return VerifiedSnapshot{}, closeErr
+		cleanupFile()
+		return nil, closeErr
 	}
+
+	var kvSum [32]byte
+	kvHasher.Sum(kvSum[:0])
+
+	binary.BigEndian.PutUint32(lenBuf[0:4], snapshotStageFooter)
+	if _, err := bw.Write(lenBuf[0:4]); err != nil {
+		cleanupFile()
+		return nil, err
+	}
+	if _, err := bw.Write(kvSum[:]); err != nil {
+		cleanupFile()
+		return nil, err
+	}
+	if err := bw.Flush(); err != nil {
+		cleanupFile()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		cleanupFile()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = fs.Remove(path)
+		return nil, err
+	}
+
 	proofs, err := collectSnapshotProofs(root.snap, meta)
 	if err != nil {
-		return VerifiedSnapshot{}, err
+		_ = fs.Remove(path)
+		return nil, err
 	}
-	return VerifiedSnapshot{
-		DatasetID: root.datasetID,
-		HistoryID: s.historyID,
-		Position: ReplicationPosition{
-			Seq:    meta.HeadSeq,
-			Digest: meta.HeadDigest,
-		},
-		PrefixProofs: proofs,
-		Entries:      entries,
+	pos := ReplicationPosition{
+		Seq:    headSeq,
+		Digest: headDigest,
+	}
+	manifest := SnapshotManifest{
+		DatasetID:     root.datasetID,
+		HistoryID:     s.historyID,
+		Position:      pos,
+		PrefixProofs:  proofs,
+		EntryCount:    entryCount,
+		TotalBytes:    totalBytes,
+		ContentDigest: computeSnapshotContentDigest(root.datasetID, s.historyID, pos, entryCount, totalBytes, kvSum),
+	}
+	manifest.ManifestDigest = manifest.ComputeManifestDigest()
+	return &VerifiedSnapshot{
+		verified: true,
+		manifest: manifest,
+		fs:       fs,
+		path:     path,
+		cleanup:  true,
 	}, nil
 }
 
@@ -588,7 +676,7 @@ func (s *Store) SetReplicationHalt(ctx context.Context, halt codec.ReplHalt) err
 	if s.fenced.Load() {
 		return ErrStoreFenced
 	}
-	haltBytes := int64(128)
+	haltBytes := int64(unsafe.Sizeof(writeEnvelope{}))
 	haltBytes = addSaturatingBytes(haltBytes, int64(len(halt.Reason)))
 	haltBytes = addSaturatingBytes(haltBytes, int64(len(halt.PositionKind)))
 	haltBytes = addSaturatingBytes(haltBytes, int64(len(halt.LeaderID)))
@@ -643,7 +731,10 @@ func (s *Store) handleSystemEnvelope(env *writeEnvelope) {
 		pos, err := s.applyReplicaEntry(env.peerGrant, env.replEntry)
 		env.done <- envelopeResult{pos: pos, err: err}
 	case envInstallSnap:
-		err := s.installVerifiedSnapshot(env.peerGrant, env.snapshot)
+		err := s.installVerifiedSnapshot(env.peerGrant, policy.RecoveryGrant{}, false, env.snapshot)
+		env.done <- envelopeResult{err: err}
+	case envInstallRecoverySnap:
+		err := s.installVerifiedSnapshot(env.peerGrant, env.recoveryGrant, true, env.snapshot)
 		env.done <- envelopeResult{err: err}
 	case envSetHalt:
 		err := s.persistReplicationHalt(env.replHalt)
@@ -666,79 +757,172 @@ func (s *Store) persistReplicationHalt(halt codec.ReplHalt) error {
 	return nil
 }
 
-func (s *Store) updateRole(fence RoleFence) error {
+func durableHeadPosition(meta codec.ReplicationMeta) (uint64, [32]byte) {
+	if meta.AppliedSeq > meta.HeadSeq {
+		return meta.AppliedSeq, meta.AppliedDigest
+	}
+	return meta.HeadSeq, meta.HeadDigest
+}
+
+func applyRoleTransition(
+	db *pebble.DB,
+	clock policy.Clock,
+	historyID [16]byte,
+	currentRole RoleKind,
+	replMeta codec.ReplicationMeta,
+	fence RoleFence,
+	isOpen bool,
+	fenceErr func() error,
+) (RoleFence, codec.ReplicationMeta, bool, error) {
+	var zeroID [16]byte
+	var zeroDigest [32]byte
 	switch fence.Role {
 	case RoleStandalone:
-		if s.roleFence.Role != RoleStandalone && (s.replMeta.Term > 0 || s.replMeta.HeadSeq > 0 || s.replMeta.AppliedSeq > 0) {
-			return ErrInvalidRequest
+		if halted, err := dbHasReplicationHalt(db); err != nil {
+			return RoleFence{}, replMeta, false, err
+		} else if halted {
+			return RoleFence{}, replMeta, false, ErrReplicationHalted
 		}
-		s.roleFence = fence
-		return nil
+		if replMeta.Term > 0 || replMeta.HeadSeq > 0 || replMeta.AppliedSeq > 0 || replMeta.LeaderID != "" {
+			return RoleFence{}, replMeta, false, ErrInvalidRequest
+		}
+		if !isOpen && currentRole != RoleStandalone && currentRole != RoleUnknown {
+			return RoleFence{}, replMeta, false, ErrInvalidRequest
+		}
+		if fence.HistoryID == zeroID {
+			fence.HistoryID = historyID
+		} else if fence.HistoryID != historyID {
+			return RoleFence{}, replMeta, false, ErrReplicationDigest
+		}
+		return fence, replMeta, false, nil
 	case RoleUnknown:
-		s.roleFence = fence
-		return nil
+		if fence.HistoryID == zeroID {
+			fence.HistoryID = historyID
+		} else if fence.HistoryID != historyID {
+			return RoleFence{}, replMeta, false, ErrReplicationDigest
+		}
+		return fence, replMeta, false, nil
 	case RoleFollower:
-		if fence.HistoryID != s.historyID {
-			return ErrReplicationDigest
+		if isOpen && fence.HistoryID == zeroID {
+			fence.HistoryID = historyID
 		}
-		if fence.Term < s.replMeta.Term {
-			return ErrNotLeader
+		if fence.HistoryID != historyID {
+			return RoleFence{}, replMeta, false, ErrReplicationDigest
 		}
-		if fence.Term > s.replMeta.Term {
-			nextMeta := s.replMeta
+		if !fence.FollowerActive(clock.MonotonicNano()) {
+			return RoleFence{}, replMeta, false, ErrNotLeader
+		}
+		if fence.Term < replMeta.Term {
+			return RoleFence{}, replMeta, false, ErrNotLeader
+		}
+		if fence.Term == replMeta.Term && replMeta.LeaderID != "" && replMeta.LeaderID != fence.LeaderID {
+			return RoleFence{}, replMeta, false, ErrNotLeader
+		}
+		if fence.Term > replMeta.Term || replMeta.LeaderID != fence.LeaderID {
+			nextMeta := replMeta
 			nextMeta.Term = fence.Term
+			nextMeta.LeaderID = fence.LeaderID
 			encMeta, err := codec.EncodeReplicationMeta(nextMeta)
 			if err != nil {
-				return err
+				return RoleFence{}, replMeta, false, err
 			}
-			if err := s.db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); err != nil || s.fenced.Load() {
-				s.recordFatal(err)
-				return s.fencedError()
+			if setErr := db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); setErr != nil || fenceErr() != nil {
+				return RoleFence{}, replMeta, false, joinFenceErr(setErr, fenceErr())
 			}
-			s.replMeta = nextMeta
-			s.publishRefreshedRoot()
+			if !fence.FollowerActive(clock.MonotonicNano()) {
+				return RoleFence{}, nextMeta, true, ErrNotLeader
+			}
+			return fence, nextMeta, true, nil
 		}
-		s.roleFence = fence
-		return nil
+		return fence, replMeta, false, nil
 	case RoleLeader:
-		if halted, err := dbHasReplicationHalt(s.db); err != nil || halted {
-			return ErrReplicationHalted
+		if halted, err := dbHasReplicationHalt(db); err != nil || halted {
+			return RoleFence{}, replMeta, false, ErrReplicationHalted
 		}
-		if fence.HistoryID != s.historyID {
-			return ErrReplicationDigest
+		if isOpen && fence.HistoryID == zeroID {
+			fence.HistoryID = historyID
 		}
-		if fence.LeaderID == "" || fence.Term == 0 || fence.Term < s.replMeta.Term || !fence.LeaderActive(s.clock.MonotonicNano()) {
-			return ErrNotLeader
+		if fence.HistoryID != historyID {
+			return RoleFence{}, replMeta, false, ErrReplicationDigest
 		}
-		minHead := max(s.replMeta.AppliedSeq, s.replMeta.HeadSeq)
-		if fence.ProvenHeadSeq != 0 && fence.ProvenHeadSeq != minHead {
-			return ErrReplicationSequence
+		if !fence.LeaderActive(clock.MonotonicNano()) {
+			return RoleFence{}, replMeta, false, ErrNotLeader
 		}
-		nextMeta := s.replMeta
+		if fence.Term < replMeta.Term {
+			return RoleFence{}, replMeta, false, ErrNotLeader
+		}
+		if fence.Term == replMeta.Term && replMeta.LeaderID != "" && replMeta.LeaderID != fence.LeaderID {
+			return RoleFence{}, replMeta, false, ErrNotLeader
+		}
+		localHeadSeq, localHeadDigest := durableHeadPosition(replMeta)
+		if localHeadSeq > 0 {
+			if fence.ProvenHeadSeq != localHeadSeq {
+				return RoleFence{}, replMeta, false, ErrReplicationSequence
+			}
+			if fence.ProvenHeadDigest != localHeadDigest {
+				return RoleFence{}, replMeta, false, ErrReplicationDigest
+			}
+		} else {
+			if fence.ProvenHeadSeq != 0 {
+				return RoleFence{}, replMeta, false, ErrReplicationSequence
+			}
+			if fence.ProvenHeadDigest != zeroDigest {
+				return RoleFence{}, replMeta, false, ErrReplicationDigest
+			}
+		}
+		nextMeta := replMeta
 		nextMeta.Term = fence.Term
-		if nextMeta.HeadSeq < nextMeta.AppliedSeq {
-			nextMeta.HeadSeq = nextMeta.AppliedSeq
-			nextMeta.HeadDigest = nextMeta.AppliedDigest
-		}
+		nextMeta.LeaderID = fence.LeaderID
+		nextMeta.HeadSeq = localHeadSeq
+		nextMeta.HeadDigest = localHeadDigest
 		encMeta, err := codec.EncodeReplicationMeta(nextMeta)
 		if err != nil {
-			return err
+			return RoleFence{}, replMeta, false, err
 		}
-		if err := s.db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); err != nil || s.fenced.Load() {
-			s.recordFatal(err)
-			return s.fencedError()
+		if setErr := db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); setErr != nil || fenceErr() != nil {
+			return RoleFence{}, replMeta, false, joinFenceErr(setErr, fenceErr())
 		}
+		if !fence.LeaderActive(clock.MonotonicNano()) {
+			return RoleFence{}, nextMeta, true, ErrNotLeader
+		}
+		return fence, nextMeta, true, nil
+	default:
+		return RoleFence{}, replMeta, false, ErrInvalidRequest
+	}
+}
+
+func (s *Store) updateRole(fence RoleFence) error {
+	nextFence, nextMeta, metaChanged, err := applyRoleTransition(
+		s.db,
+		s.clock,
+		s.historyID,
+		s.roleFence.Role,
+		s.replMeta,
+		fence,
+		false,
+		func() error {
+			if s.fenced.Load() {
+				return s.fencedError()
+			}
+			return nil
+		},
+	)
+	if errors.Is(err, ErrStoreFenced) {
+		s.recordFatal(err)
+		return s.fencedError()
+	}
+	if metaChanged {
 		s.replMeta = nextMeta
 		s.publishRefreshedRoot()
-		if !fence.LeaderActive(s.clock.MonotonicNano()) {
-			s.roleFence = RoleFence{Role: RoleUnknown, HistoryID: s.historyID}
-			return ErrNotLeader
-		}
-		s.roleFence = fence
-		return nil
-	default:
-		return ErrInvalidRequest
 	}
+	if err != nil {
+		if metaChanged {
+			s.roleFence = RoleFence{Role: RoleUnknown, HistoryID: s.historyID}
+		}
+		return err
+	}
+	s.roleFence = nextFence
+	return nil
 }
 
 func (s *Store) leaderAuthorityValid(auth RoleFence) bool {
@@ -746,6 +930,9 @@ func (s *Store) leaderAuthorityValid(auth RoleFence) bool {
 		return false
 	}
 	if auth.HistoryID != s.historyID || auth.Term < s.replMeta.Term {
+		return false
+	}
+	if auth.Term == s.replMeta.Term && s.replMeta.LeaderID != "" && s.replMeta.LeaderID != auth.LeaderID {
 		return false
 	}
 	if s.roleFence.Role != auth.Role ||
@@ -762,19 +949,22 @@ func (s *Store) followerAuthorized(peer policy.PeerGrant) bool {
 	if s.roleFence.HistoryID != s.historyID || peer.Term() < s.replMeta.Term {
 		return false
 	}
+	if peer.Term() == s.replMeta.Term && s.replMeta.LeaderID != "" && s.replMeta.LeaderID != peer.PeerID() {
+		return false
+	}
 	return s.roleFence.FollowerAllows(peer, s.clock.MonotonicNano())
 }
 
 func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
+	if halted, err := dbHasReplicationHalt(s.db); err != nil || halted {
+		for _, env := range envelopes {
+			_ = s.tracker.Complete(env.ticket)
+			env.done <- envelopeResult{err: ErrReplicationHalted}
+		}
+		return
+	}
 	auth := s.roleFence
 	if auth.Role != RoleStandalone {
-		if halted, err := dbHasReplicationHalt(s.db); err != nil || halted {
-			for _, env := range envelopes {
-				_ = s.tracker.Complete(env.ticket)
-				env.done <- envelopeResult{err: ErrReplicationHalted}
-			}
-			return
-		}
 		if !s.leaderAuthorityValid(auth) {
 			for _, env := range envelopes {
 				_ = s.tracker.Complete(env.ticket)
@@ -803,7 +993,7 @@ func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
 
 	for i, env := range envelopes {
 		scratch := newCmdScratch(indexedBatch)
-		res, err := s.executeCommand(scratch, env.grant, env.prepared, nowNs, workingIncarnations)
+		res, err := s.executeCommand(scratch, env.grant, env.prepared, nowNs, baseRoot.datasetID, workingIncarnations)
 		if err != nil {
 			outcomes[i] = envelopeResult{err: err}
 			continue
@@ -901,6 +1091,7 @@ func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
 			return
 		}
 		nextReplMeta.Term = auth.Term
+		nextReplMeta.LeaderID = auth.LeaderID
 		nextReplMeta.HeadSeq = entrySeq
 		nextReplMeta.HeadDigest = entry.EntryDigest
 		encMeta, err := codec.EncodeReplicationMeta(nextReplMeta)
@@ -917,7 +1108,7 @@ func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
 	nodeRoot := codec.NodeRoot{
 		Format:        2,
 		MinReader:     2,
-		ActiveDataset: s.datasetID,
+		ActiveDataset: baseRoot.datasetID,
 		ActiveSeq:     nextSeq,
 		HistoryID:     s.historyID,
 		RootRev:       nextSeq,
@@ -983,7 +1174,8 @@ func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
 	newSnap := s.db.NewSnapshot()
 	newRoot := &snapshotRoot{
 		snap:              newSnap,
-		datasetID:         s.datasetID,
+		cacheGen:          baseRoot.cacheGen,
+		datasetID:         baseRoot.datasetID,
 		seq:               nextSeq,
 		policyRev:         baseRoot.policyRev,
 		spaceRev:          baseRoot.spaceRev,
@@ -1024,11 +1216,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		return ReplicationPosition{}, ErrReplicationSequence
 	}
 
-	localHeadSeq := max(s.replMeta.AppliedSeq, s.replMeta.HeadSeq)
-	localHeadDigest := s.replMeta.HeadDigest
-	if s.replMeta.HeadSeq < s.replMeta.AppliedSeq {
-		localHeadDigest = s.replMeta.AppliedDigest
-	}
+	localHeadSeq, localHeadDigest := durableHeadPosition(s.replMeta)
 
 	if entry.Seq <= localHeadSeq {
 		retained, found, err := s.lookupRetainedDigest(entry.Seq)
@@ -1039,6 +1227,9 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			return ReplicationPosition{}, ErrReplicationSequence
 		}
 		if retained != entry.EntryDigest {
+			if !s.followerAuthorized(peer) {
+				return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
+			}
 			haltErr := s.persistReplicationHalt(codec.ReplHalt{
 				Reason:       "divergent_entry_conflicts_with_durable_head",
 				PositionKind: "head",
@@ -1054,6 +1245,9 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			return ReplicationPosition{}, errors.Join(ErrReplicationHalted, ErrReplicationDigest)
 		}
 		if entry.Seq <= s.replMeta.AppliedSeq {
+			if !s.followerAuthorized(peer) {
+				return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
+			}
 			return ReplicationPosition{Seq: entry.Seq, Digest: retained}, nil
 		}
 		if entry.Seq != s.replMeta.AppliedSeq+1 {
@@ -1063,7 +1257,11 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			return ReplicationPosition{}, ErrReplicationDigest
 		}
 		nextMeta := s.replMeta
-		nextMeta.Term = max(nextMeta.Term, peer.Term(), entry.Term)
+		nextTerm := max(nextMeta.Term, peer.Term(), entry.Term)
+		if nextTerm > nextMeta.Term || nextMeta.LeaderID == "" {
+			nextMeta.LeaderID = peer.PeerID()
+		}
+		nextMeta.Term = nextTerm
 		nextMeta.AppliedSeq = entry.Seq
 		nextMeta.AppliedDigest = retained
 		encMeta, err := codec.EncodeReplicationMeta(nextMeta)
@@ -1091,6 +1289,9 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	}
 	if entry.PrevDigest != localHeadDigest {
 		if localHeadSeq > 0 {
+			if !s.followerAuthorized(peer) {
+				return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
+			}
 			haltErr := s.persistReplicationHalt(codec.ReplHalt{
 				Reason:       "divergent_prev_digest_from_durable_head",
 				PositionKind: "head",
@@ -1132,13 +1333,10 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	for _, op := range entry.Ops {
 		switch op.Kind {
 		case codec.ReplOpSet:
-			if err := prefix.ValidateReplicatedKey(op.Key); err != nil {
+			if err := codec.ValidateReplicatedKeyAndEnvelope(op.Key, op.Value); err != nil {
 				return ReplicationPosition{}, err
 			}
-			if err := codec.ValidateEnvelope(op.Value); err != nil {
-				return ReplicationPosition{}, err
-			}
-			if dsID, ok := prefix.KeyDatasetID(op.Key); ok && dsID != s.datasetID {
+			if dsID, ok := prefix.KeyDatasetID(op.Key); ok && dsID != baseRoot.datasetID {
 				return ReplicationPosition{}, ErrReplicationDigest
 			}
 			if err := batch.Set(op.Key, op.Value, nil); err != nil {
@@ -1147,20 +1345,20 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			if seq := extractVectorSeqFromKV(op.Key, op.Value); seq > maxAppliedVecSeq {
 				maxAppliedVecSeq = seq
 			}
-			if err := applyIncrementalSet(op.Key, op.Value, s.datasetID, workingIncarnations, workingNames, cloneRetired); err != nil {
+			if err := applyIncrementalSet(op.Key, op.Value, baseRoot.datasetID, workingIncarnations, workingNames, cloneRetired); err != nil {
 				return ReplicationPosition{}, err
 			}
 		case codec.ReplOpDelete:
 			if err := prefix.ValidateReplicatedKey(op.Key); err != nil {
 				return ReplicationPosition{}, err
 			}
-			if dsID, ok := prefix.KeyDatasetID(op.Key); ok && dsID != s.datasetID {
+			if dsID, ok := prefix.KeyDatasetID(op.Key); ok && dsID != baseRoot.datasetID {
 				return ReplicationPosition{}, ErrReplicationDigest
 			}
 			if err := batch.Delete(op.Key, nil); err != nil {
 				return ReplicationPosition{}, err
 			}
-			applyIncrementalDelete(op.Key, s.datasetID, workingIncarnations, workingNames, cloneRetired)
+			applyIncrementalDelete(op.Key, baseRoot.datasetID, workingIncarnations, workingNames, cloneRetired)
 		case codec.ReplOpDeleteRange:
 			if err := prefix.ValidateReplicatedRange(op.Key, op.EndKey); err != nil {
 				return ReplicationPosition{}, err
@@ -1172,7 +1370,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			if workingRetired != nil {
 				curRetired = workingRetired
 			}
-			applyIncrementalDeleteRange(op.Key, op.EndKey, s.datasetID, workingIncarnations, workingNames, curRetired, cloneRetired)
+			applyIncrementalDeleteRange(op.Key, op.EndKey, baseRoot.datasetID, workingIncarnations, workingNames, curRetired, cloneRetired)
 		default:
 			return ReplicationPosition{}, ErrInvalidRequest
 		}
@@ -1200,7 +1398,11 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	}
 
 	nextMeta := s.replMeta
-	nextMeta.Term = max(nextMeta.Term, peer.Term(), entry.Term)
+	nextTerm := max(nextMeta.Term, peer.Term(), entry.Term)
+	if nextTerm > nextMeta.Term || nextMeta.LeaderID == "" {
+		nextMeta.LeaderID = peer.PeerID()
+	}
+	nextMeta.Term = nextTerm
 	nextMeta.AppliedSeq = entry.Seq
 	nextMeta.AppliedDigest = entry.EntryDigest
 	nextMeta.HeadSeq = entry.Seq
@@ -1217,7 +1419,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	encRoot, err := codec.EncodeNodeRoot(codec.NodeRoot{
 		Format:        2,
 		MinReader:     2,
-		ActiveDataset: s.datasetID,
+		ActiveDataset: baseRoot.datasetID,
 		ActiveSeq:     nextSeq,
 		HistoryID:     s.historyID,
 		RootRev:       nextSeq,
@@ -1255,7 +1457,8 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	newSnap := s.db.NewSnapshot()
 	s.publishRoot(&snapshotRoot{
 		snap:              newSnap,
-		datasetID:         s.datasetID,
+		cacheGen:          baseRoot.cacheGen,
+		datasetID:         baseRoot.datasetID,
 		seq:               nextSeq,
 		policyRev:         baseRoot.policyRev,
 		spaceRev:          baseRoot.spaceRev,
@@ -1268,52 +1471,49 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	return ReplicationPosition{Seq: nextMeta.AppliedSeq, Digest: nextMeta.AppliedDigest}, nil
 }
 
-func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnapshot) error {
+func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, recovery policy.RecoveryGrant, hasRecovery bool, snap *VerifiedSnapshot) error {
 	if !s.followerAuthorized(peer) {
 		return errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 	}
-	var zeroID [16]byte
-	if peer.HistoryID() != s.historyID || snap.HistoryID != s.historyID {
+	if snap == nil || !snap.verified {
 		return ErrReplicationDigest
 	}
-	if snap.DatasetID == zeroID {
-		return ErrReplicationDigest
+	manifest := snap.manifest
+	if err := validateSnapshotManifestHeader(manifest); err != nil {
+		return err
 	}
-	if snap.DatasetID != s.datasetID && !snap.AuthorizedRecovery {
+	if peer.HistoryID() != s.historyID || manifest.HistoryID != s.historyID {
 		return ErrReplicationDigest
 	}
 
-	localHeadSeq := max(s.replMeta.AppliedSeq, s.replMeta.HeadSeq)
-	localHeadDigest := s.replMeta.HeadDigest
-	if s.replMeta.HeadSeq < s.replMeta.AppliedSeq {
-		localHeadDigest = s.replMeta.AppliedDigest
-	}
-	if !snap.AuthorizedRecovery {
-		if snap.Position.Seq < localHeadSeq {
-			return ErrReplicationSequence
+	if hasRecovery {
+		if !recovery.LiveAt(s.clock.MonotonicNano()) {
+			return policy.ErrInvalidRecoveryGrant
 		}
-		if localHeadSeq > 0 && !snapshotProvesPrefix(snap, localHeadSeq, localHeadDigest) {
+		if recovery.HistoryID() != s.historyID ||
+			recovery.TargetDatasetID() != manifest.DatasetID ||
+			recovery.TargetSeq() != manifest.Position.Seq ||
+			recovery.TargetDigest() != manifest.Position.Digest ||
+			recovery.ContentDigest() != manifest.ContentDigest {
+			return policy.ErrInvalidRecoveryGrant
+		}
+	} else {
+		if manifest.DatasetID != s.datasetID {
 			return ErrReplicationDigest
 		}
 	}
 
-	var maxSnapVecSeq uint64
-	for _, kv := range snap.Entries {
-		if err := prefix.ValidateSnapshotKey(kv.Key); err != nil {
-			return err
-		}
-		if err := codec.ValidateEnvelope(kv.Value); err != nil {
-			return err
-		}
-		if kv.Key[0] != prefix.Replication {
-			if dsID, ok := prefix.KeyDatasetID(kv.Key); ok && dsID != snap.DatasetID {
-				return ErrReplicationDigest
-			}
-		}
-		if seq := extractVectorSeqFromKV(kv.Key, kv.Value); seq > maxSnapVecSeq {
-			maxSnapVecSeq = seq
-		}
+	localHeadSeq, localHeadDigest := durableHeadPosition(s.replMeta)
+	allowRollback := hasRecovery && recovery.AllowRollback()
+	if err := verifySnapshotPrefixProofs(manifest, localHeadSeq, localHeadDigest, hasRecovery, allowRollback); err != nil {
+		return err
 	}
+
+	iter, err := snap.OpenIterator()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = iter.Close() }()
 
 	batch := s.db.NewBatch()
 	defer batch.Close()
@@ -1330,32 +1530,83 @@ func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnap
 			return err
 		}
 	}
-	for _, kv := range snap.Entries {
-		if len(kv.Key) >= 2 && kv.Key[0] == prefix.Replication && kv.Key[1] == prefix.KindReplMeta {
-			continue
-		}
-		if err := batch.Set(kv.Key, kv.Value, nil); err != nil {
+
+	kvHasher := sha256.New()
+	var prevKey []byte
+	var entryCount uint64
+	var dataEntryCount uint64
+	var totalBytes uint64
+	var maxSnapVecSeq uint64
+
+	for {
+		kv, ok, err := iter.Next()
+		if err != nil {
 			return err
 		}
+		if !ok {
+			break
+		}
+		if int64(len(kv.Key))+int64(len(kv.Value)) > DefaultMaxSingleCommandBytes {
+			return ErrTooLarge
+		}
+		if prevKey != nil && bytes.Compare(prevKey, kv.Key) >= 0 {
+			return ErrReplicationDigest
+		}
+		if err := codec.ValidateKeyAndEnvelope(kv.Key, kv.Value); err != nil {
+			return err
+		}
+		if kv.Key[0] != prefix.Replication {
+			dsID, hasDS := prefix.KeyDatasetID(kv.Key)
+			if !hasDS || dsID != manifest.DatasetID {
+				return ErrReplicationDigest
+			}
+			dataEntryCount++
+			if err := batch.Set(kv.Key, kv.Value, nil); err != nil {
+				return err
+			}
+			if seq := extractVectorSeqFromKV(kv.Key, kv.Value); seq > maxSnapVecSeq {
+				maxSnapVecSeq = seq
+			}
+		}
+		writeKVToHash(kvHasher, kv.Key, kv.Value)
+		prevKey = append(prevKey[:0], kv.Key...)
+		entryCount++
+		totalBytes += uint64(len(kv.Key)) + uint64(len(kv.Value))
 	}
-	if snap.AuthorizedRecovery {
+
+	if manifest.Position.Seq > 0 && dataEntryCount == 0 {
+		return ErrReplicationDigest
+	}
+	var kvSum [32]byte
+	kvHasher.Sum(kvSum[:0])
+	gotContentDigest := computeSnapshotContentDigest(
+		manifest.DatasetID,
+		manifest.HistoryID,
+		manifest.Position,
+		entryCount,
+		totalBytes,
+		kvSum,
+	)
+	if entryCount != manifest.EntryCount || totalBytes != manifest.TotalBytes || gotContentDigest != manifest.ContentDigest {
+		return ErrReplicationDigest
+	}
+
+	if hasRecovery && recovery.ClearHalt() {
 		if err := batch.Delete(prefix.ReplicationHaltKey(), nil); err != nil {
 			return err
 		}
+	}
+	if hasRecovery && (recovery.ClearHalt() || recovery.AllowRollback()) {
 		if err := batch.DeleteRange([]byte{prefix.Replication, prefix.KindReplEntry}, []byte{prefix.Replication, prefix.KindReplMeta}, nil); err != nil {
 			return err
 		}
 	}
-	for _, proof := range snap.PrefixProofs {
-		if proof.Seq == 0 || proof.Seq > snap.Position.Seq {
+
+	for _, proof := range manifest.PrefixProofs {
+		if proof.Seq == 0 || proof.Seq > manifest.Position.Seq {
 			continue
 		}
-		encProof, err := codec.EncodeReplicationChainProof(codec.ReplicationChainProof{
-			Seq:         proof.Seq,
-			Term:        peer.Term(),
-			HistoryID:   s.historyID,
-			EntryDigest: proof.Digest,
-		})
+		encProof, err := codec.EncodeReplicationChainProof(proof)
 		if err != nil {
 			return err
 		}
@@ -1363,27 +1614,16 @@ func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnap
 			return err
 		}
 	}
-	if snap.Position.Seq > 0 {
-		encProof, err := codec.EncodeReplicationChainProof(codec.ReplicationChainProof{
-			Seq:         snap.Position.Seq,
-			Term:        peer.Term(),
-			HistoryID:   s.historyID,
-			EntryDigest: snap.Position.Digest,
-		})
-		if err != nil {
-			return err
-		}
-		if err := batch.Set(prefix.ReplicationChainProofKey(snap.Position.Seq), encProof, nil); err != nil {
-			return err
-		}
-	}
 
 	nextMeta := s.replMeta
+	if peer.Term() > nextMeta.Term || nextMeta.LeaderID == "" {
+		nextMeta.LeaderID = peer.PeerID()
+	}
 	nextMeta.Term = max(nextMeta.Term, peer.Term())
-	nextMeta.AppliedSeq = snap.Position.Seq
-	nextMeta.AppliedDigest = snap.Position.Digest
-	nextMeta.HeadSeq = snap.Position.Seq
-	nextMeta.HeadDigest = snap.Position.Digest
+	nextMeta.AppliedSeq = manifest.Position.Seq
+	nextMeta.AppliedDigest = manifest.Position.Digest
+	nextMeta.HeadSeq = manifest.Position.Seq
+	nextMeta.HeadDigest = manifest.Position.Digest
 	encMeta, err := codec.EncodeReplicationMeta(nextMeta)
 	if err != nil {
 		return err
@@ -1395,10 +1635,10 @@ func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnap
 	encRoot, err := codec.EncodeNodeRoot(codec.NodeRoot{
 		Format:        2,
 		MinReader:     2,
-		ActiveDataset: snap.DatasetID,
-		ActiveSeq:     snap.Position.Seq,
+		ActiveDataset: manifest.DatasetID,
+		ActiveSeq:     manifest.Position.Seq,
 		HistoryID:     s.historyID,
-		RootRev:       snap.Position.Seq,
+		RootRev:       manifest.Position.Seq,
 	})
 	if err != nil {
 		return err
@@ -1410,6 +1650,9 @@ func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnap
 	if !s.followerAuthorized(peer) {
 		return errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 	}
+	if hasRecovery && !recovery.LiveAt(s.clock.MonotonicNano()) {
+		return policy.ErrInvalidRecoveryGrant
+	}
 
 	if err := batch.Commit(pebble.Sync); err != nil || s.fenced.Load() {
 		s.recordFatal(err)
@@ -1420,23 +1663,28 @@ func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnap
 		s.fenced.Store(true)
 		return errors.Join(ErrNotLeader, ErrStoreFenced)
 	}
+	if hasRecovery && !recovery.LiveAt(s.clock.MonotonicNano()) {
+		s.fenced.Store(true)
+		return errors.Join(policy.ErrInvalidRecoveryGrant, ErrStoreFenced)
+	}
 
 	s.pubMu.Lock()
-	s.datasetID = snap.DatasetID
+	s.datasetID = manifest.DatasetID
 	s.pubMu.Unlock()
 	s.replMeta = nextMeta
 	if maxSnapVecSeq > 0 {
 		s.advanceVecSeqCounter(maxSnapVecSeq)
 	}
+	s.cacheGen++
 
 	newSnap := s.db.NewSnapshot()
-	incarnations, names, err := scanVaultRegistrations(newSnap, s.datasetID)
+	incarnations, names, err := scanVaultRegistrations(newSnap, manifest.DatasetID)
 	if err != nil {
 		_ = newSnap.Close()
 		s.fenced.Store(true)
 		return err
 	}
-	retiredPages, err := scanRetiredBitmapPagesForVaults(newSnap, s.datasetID, incarnations)
+	retiredPages, err := scanRetiredBitmapPagesForVaults(newSnap, manifest.DatasetID, incarnations)
 	if err != nil {
 		_ = newSnap.Close()
 		s.fenced.Store(true)
@@ -1444,8 +1692,9 @@ func (s *Store) installVerifiedSnapshot(peer policy.PeerGrant, snap VerifiedSnap
 	}
 	s.publishRoot(&snapshotRoot{
 		snap:              newSnap,
-		datasetID:         s.datasetID,
-		seq:               snap.Position.Seq,
+		cacheGen:          s.cacheGen,
+		datasetID:         manifest.DatasetID,
+		seq:               manifest.Position.Seq,
 		vaultIncarnations: incarnations,
 		vaultNames:        names,
 		retiredPages:      retiredPages,
@@ -1480,7 +1729,8 @@ func (s *Store) publishRefreshedRoot() {
 	}
 	s.publishRoot(&snapshotRoot{
 		snap:              s.db.NewSnapshot(),
-		datasetID:         s.datasetID,
+		cacheGen:          base.cacheGen,
+		datasetID:         base.datasetID,
 		seq:               base.seq,
 		policyRev:         base.policyRev,
 		spaceRev:          base.spaceRev,
@@ -1501,12 +1751,11 @@ func (s *Store) publishRoot(next *snapshotRoot) {
 		old.refs--
 		if old.refs == 0 {
 			shouldCloseSnap = old.snap
-			s.activeRoots--
 		}
 	}
 	s.pubMu.Unlock()
 	if shouldCloseSnap != nil {
-		_ = shouldCloseSnap.Close()
+		_ = s.closeSnapshotAndRelease(shouldCloseSnap)
 	}
 }
 
@@ -1515,21 +1764,30 @@ func (s *Store) releaseRoot(root *snapshotRoot) error {
 		return nil
 	}
 	var shouldCloseSnap *pebble.Snapshot
-	var shouldCloseDB bool
 	s.pubMu.Lock()
 	root.refs--
 	if root.refs == 0 {
 		shouldCloseSnap = root.snap
-		s.activeRoots--
-		if s.dbCloseRequested && s.activeRoots == 0 && !s.dbClosing {
-			s.dbClosing = true
-			shouldCloseDB = true
-		}
 	}
 	s.pubMu.Unlock()
 	if shouldCloseSnap != nil {
-		_ = shouldCloseSnap.Close()
+		return s.closeSnapshotAndRelease(shouldCloseSnap)
 	}
+	return nil
+}
+
+func (s *Store) closeSnapshotAndRelease(snap *pebble.Snapshot) error {
+	if snap != nil {
+		_ = snap.Close()
+	}
+	var shouldCloseDB bool
+	s.pubMu.Lock()
+	s.activeRoots--
+	if s.dbCloseRequested && s.activeRoots == 0 && !s.dbClosing {
+		s.dbClosing = true
+		shouldCloseDB = true
+	}
+	s.pubMu.Unlock()
 	if shouldCloseDB {
 		err := s.db.Close()
 		s.dbCloseErr = err
@@ -1596,31 +1854,34 @@ func dbHasReplicationHalt(r pebble.Reader) (bool, error) {
 	return true, closer.Close()
 }
 
-func snapshotProvesPrefix(snap VerifiedSnapshot, localSeq uint64, localDigest [32]byte) bool {
-	if localSeq == 0 {
-		return true
+func collectSnapshotProofs(r pebble.Reader, meta codec.ReplicationMeta) ([]codec.ReplicationChainProof, error) {
+	headSeq, _ := durableHeadPosition(meta)
+	seen := make(map[uint64]codec.ReplicationChainProof)
+
+	proofLo := []byte{prefix.Replication, prefix.KindReplChainProof}
+	pit, err := r.NewIter(&pebble.IterOptions{
+		LowerBound: proofLo,
+		UpperBound: []byte{prefix.Replication, prefix.KindReplMeta},
+	})
+	if err != nil {
+		return nil, err
 	}
-	if snap.Position.Seq == localSeq {
-		return snap.Position.Digest == localDigest
-	}
-	if snap.Position.Seq < localSeq {
-		return false
-	}
-	for _, p := range snap.PrefixProofs {
-		if p.Seq == localSeq && p.Digest == localDigest {
-			return true
+	for pit.First(); pit.Valid(); pit.Next() {
+		proof, decErr := codec.DecodeReplicationChainProof(pit.Value())
+		if decErr != nil {
+			_ = pit.Close()
+			return nil, decErr
+		}
+		if proof.Seq > 0 && proof.Seq <= headSeq {
+			seen[proof.Seq] = proof
 		}
 	}
-	return false
-}
-
-func collectSnapshotProofs(r pebble.Reader, meta codec.ReplicationMeta) ([]SnapshotProof, error) {
-	seen := make(map[uint64][32]byte)
-	if meta.AppliedSeq > 0 {
-		seen[meta.AppliedSeq] = meta.AppliedDigest
+	if err := pit.Error(); err != nil {
+		_ = pit.Close()
+		return nil, err
 	}
-	if meta.HeadSeq > 0 {
-		seen[meta.HeadSeq] = meta.HeadDigest
+	if err := pit.Close(); err != nil {
+		return nil, err
 	}
 
 	entryLo := []byte{prefix.Replication, prefix.KindReplEntry}
@@ -1637,8 +1898,16 @@ func collectSnapshotProofs(r pebble.Reader, meta codec.ReplicationMeta) ([]Snaps
 			_ = it.Close()
 			return nil, decErr
 		}
-		if entry.Seq > 0 && entry.Seq <= meta.HeadSeq {
-			seen[entry.Seq] = entry.EntryDigest
+		if entry.Seq > 0 && entry.Seq <= headSeq {
+			if _, exists := seen[entry.Seq]; !exists {
+				seen[entry.Seq] = codec.ReplicationChainProof{
+					Seq:         entry.Seq,
+					Term:        entry.Term,
+					HistoryID:   entry.HistoryID,
+					PrevDigest:  entry.PrevDigest,
+					EntryDigest: entry.EntryDigest,
+				}
+			}
 		}
 	}
 	if err := it.Error(); err != nil {
@@ -1649,36 +1918,13 @@ func collectSnapshotProofs(r pebble.Reader, meta codec.ReplicationMeta) ([]Snaps
 		return nil, err
 	}
 
-	proofLo := []byte{prefix.Replication, prefix.KindReplChainProof}
-	pit, err := r.NewIter(&pebble.IterOptions{
-		LowerBound: proofLo,
-		UpperBound: []byte{prefix.Replication, prefix.KindReplMeta},
+	out := make([]codec.ReplicationChainProof, 0, len(seen))
+	for _, proof := range seen {
+		out = append(out, proof)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Seq < out[j].Seq
 	})
-	if err != nil {
-		return nil, err
-	}
-	for pit.First(); pit.Valid(); pit.Next() {
-		proof, decErr := codec.DecodeReplicationChainProof(pit.Value())
-		if decErr != nil {
-			_ = pit.Close()
-			return nil, decErr
-		}
-		if proof.Seq > 0 && proof.Seq <= meta.HeadSeq {
-			seen[proof.Seq] = proof.EntryDigest
-		}
-	}
-	if err := pit.Error(); err != nil {
-		_ = pit.Close()
-		return nil, err
-	}
-	if err := pit.Close(); err != nil {
-		return nil, err
-	}
-
-	out := make([]SnapshotProof, 0, len(seen))
-	for seq, digest := range seen {
-		out = append(out, SnapshotProof{Seq: seq, Digest: digest})
-	}
 	return out, nil
 }
 
@@ -1828,7 +2074,7 @@ func loadOrInitNodeRoot(db *pebble.DB, datasetID, historyID [16]byte) (codec.Nod
 		return codec.NodeRoot{}, err
 	}
 	if err := db.Set(prefix.NodeRootKey(), enc, pebble.Sync); err != nil {
-		return codec.NodeRoot{}, err
+		return codec.NodeRoot{}, errors.Join(ErrStoreFenced, err)
 	}
 	return rec, nil
 }
@@ -1971,18 +2217,23 @@ func copyNameMap(m map[string][16]byte) map[string][16]byte {
 }
 
 func estimateReplicationBytes(e codec.ReplicationEntry) int64 {
-	total := int64(128)
+	total := int64(unsafe.Sizeof(e))
+	total = addSaturatingBytes(total, mulSaturatingBytes(int64(cap(e.Ops)), int64(unsafe.Sizeof(codec.ReplicationOp{}))))
 	for _, op := range e.Ops {
-		total = addSaturatingBytes(total, int64(16+len(op.Key)+len(op.EndKey)+len(op.Value)))
+		total = addSaturatingBytes(total, int64(cap(op.Key)))
+		total = addSaturatingBytes(total, int64(cap(op.EndKey)))
+		total = addSaturatingBytes(total, int64(cap(op.Value)))
 	}
 	return total
 }
 
-func estimateSnapshotBytes(snap VerifiedSnapshot) int64 {
-	total := addSaturatingBytes(128, int64(len(snap.PrefixProofs))*40)
-	for _, kv := range snap.Entries {
-		total = addSaturatingBytes(total, int64(16+len(kv.Key)+len(kv.Value)))
+func estimateSnapshotHandleBytes(snap *VerifiedSnapshot) int64 {
+	if snap == nil {
+		return 0
 	}
+	total := int64(unsafe.Sizeof(*snap))
+	total = addSaturatingBytes(total, int64(len(snap.path)))
+	total = addSaturatingBytes(total, mulSaturatingBytes(int64(cap(snap.manifest.PrefixProofs)), int64(unsafe.Sizeof(codec.ReplicationChainProof{}))))
 	return total
 }
 

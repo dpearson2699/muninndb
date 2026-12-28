@@ -144,6 +144,7 @@ func (m *viewMemories) GetBody(id [16]byte) (string, bool, error) {
 
 func (m *viewMemories) getBodyWithRev(id [16]byte, bodyRev uint64) (string, bool, error) {
 	key := bodyCacheKey{
+		CacheGen:      m.root.cacheGen,
 		DatasetID:     m.scope.DatasetID,
 		IncarnationID: m.scope.IncarnationID,
 		EngramID:      id,
