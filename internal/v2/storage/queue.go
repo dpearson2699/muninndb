@@ -113,10 +113,8 @@ func (q *admissionQueue) Enqueue(env *writeEnvelope) error {
 	if q.closed {
 		return ErrStoreClosed
 	}
-	if env.kind == envClientCommand {
-		if q.curEnvelopes+1 > q.maxEnvelopes || q.curBytes+env.bytes > q.maxBytes {
-			return ErrOverloaded
-		}
+	if q.curEnvelopes+1 > q.maxEnvelopes || q.curBytes+env.bytes > q.maxBytes {
+		return ErrOverloaded
 	}
 	q.curEnvelopes++
 	q.curBytes += env.bytes
@@ -210,16 +208,14 @@ func (q *admissionQueue) PopBatch(ctx context.Context) ([]*writeEnvelope, bool) 
 		return batch, true
 	}
 
-	timer := time.NewTimer(q.groupDelay)
+	ch := q.notifyCh
+	delay := q.groupDelay
+	q.mu.Unlock()
+
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 
-	for len(batch) < q.groupMaxReqs && batchBytes < q.groupMaxBytes && !q.closed && len(q.systemQueue) == 0 {
-		if q.peekNextClientFitsLocked(batchBytes) {
-			q.fillBatchLocked(&batch, &batchBytes)
-			continue
-		}
-		ch := q.notifyCh
-		q.mu.Unlock()
+	for {
 		select {
 		case <-ch:
 		case <-timer.C:
@@ -229,9 +225,13 @@ func (q *admissionQueue) PopBatch(ctx context.Context) ([]*writeEnvelope, bool) 
 		}
 		q.mu.Lock()
 		q.fillBatchLocked(&batch, &batchBytes)
+		done := len(batch) >= q.groupMaxReqs || batchBytes >= q.groupMaxBytes || q.closed || len(q.systemQueue) > 0
+		ch = q.notifyCh
+		q.mu.Unlock()
+		if done {
+			return batch, true
+		}
 	}
-	q.mu.Unlock()
-	return batch, true
 }
 
 func (q *admissionQueue) fillBatchLocked(batch *[]*writeEnvelope, batchBytes *int64) {

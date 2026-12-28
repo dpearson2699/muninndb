@@ -317,4 +317,43 @@ func TestKeyBuildersParsersAndPolicies(t *testing.T) {
 	if bytes.Compare(leaseKey, exportRange.Lower) >= 0 && bytes.Compare(leaseKey, exportRange.Upper) < 0 {
 		t.Fatalf("AdvisoryLease key must be excluded from VaultExportRange")
 	}
+
+	if err := prefix.ValidateReplicatedRange([]byte{prefix.DatasetGlobal}, []byte{prefix.Replication}); err != nil {
+		t.Fatalf("valid single-prefix 0x48 range rejected: %v", err)
+	}
+	if err := prefix.ValidateReplicatedRange([]byte{prefix.DatasetGlobal}, []byte{prefix.VaultAuthoritative}); err == nil {
+		t.Fatalf("range [0x48, 0x50) escaping into 0x49/0x4A must be rejected")
+	}
+	if err := prefix.ValidateReplicatedRange([]byte{prefix.DatasetGlobal}, []byte{prefix.Replication, 0x00}); err == nil {
+		t.Fatalf("range [0x48, 0x49 0x00) touching 0x49 must be rejected")
+	}
+	if err := prefix.ValidateReplicatedRange([]byte{prefix.VaultPrivateState}, []byte{prefix.VaultLocalAccelerator + 1}); err == nil {
+		t.Fatalf("range escaping into 0x53 must be rejected")
+	}
+	if err := prefix.ValidateReplicatedRange([]byte{prefix.VaultAuthoritative}, nil); err == nil {
+		t.Fatalf("unbounded range must be rejected")
+	}
+	if err := prefix.ValidateReplicatedRange([]byte{prefix.VaultAuthoritative, 0x02}, []byte{prefix.VaultAuthoritative, 0x02}); err == nil {
+		t.Fatalf("empty range lower==upper must be rejected")
+	}
+	if err := prefix.ValidateReplicatedKey(hk); err != nil {
+		t.Fatalf("valid HeaderV2 key rejected: %v", err)
+	}
+	badSubKey := append([]byte(nil), hk...)
+	badSubKey[49] = 0xFE
+	if err := prefix.ValidateReplicatedKey(badSubKey); err == nil {
+		t.Fatalf("unregistered vault sub-kind 0xFE must be rejected")
+	}
+	if err := prefix.ValidateSnapshotKey(badSubKey); err == nil {
+		t.Fatalf("snapshot must reject unregistered vault sub-kind 0xFE")
+	}
+	badGlobalSub := make([]byte, 2+prefix.ID16Len)
+	badGlobalSub[0] = prefix.DatasetGlobal
+	badGlobalSub[1] = 0xFE
+	if err := prefix.ValidateReplicatedKey(badGlobalSub); err == nil {
+		t.Fatalf("unregistered global sub-kind 0xFE must be rejected")
+	}
+	if err := prefix.ValidateSnapshotKey([]byte{prefix.Replication, prefix.KindReplMeta, 0x01}); err == nil {
+		t.Fatalf("snapshot must reject malformed ReplicationMeta key with trailing bytes")
+	}
 }

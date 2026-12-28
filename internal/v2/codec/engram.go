@@ -549,17 +549,21 @@ type DigestState struct {
 	Status      uint8
 	UpdatedAtNs int64
 	ProviderGen uint64
+	ClaimToken  string
+	LeaderTerm  uint64
 	Detail      string
 }
 
 func EncodeDigestState(d DigestState) ([]byte, error) {
-	w := newBinWriter(64)
+	w := newBinWriter(72 + len(d.ClaimToken) + len(d.Detail))
 	w.u8(d.Stage)
 	w.u64(d.InputRev)
 	w.u64(d.StageRev)
 	w.u8(d.Status)
 	w.i64(d.UpdatedAtNs)
 	w.u64(d.ProviderGen)
+	w.str(d.ClaimToken)
+	w.u64(d.LeaderTerm)
 	w.str(d.Detail)
 	return EncodeEnvelope(KindDigestState, CurrentVersion, w.buf)
 }
@@ -589,6 +593,12 @@ func DecodeDigestState(raw []byte) (DigestState, error) {
 	if d.ProviderGen, err = r.u64(); err != nil {
 		return DigestState{}, err
 	}
+	if d.ClaimToken, err = r.str(); err != nil {
+		return DigestState{}, err
+	}
+	if d.LeaderTerm, err = r.u64(); err != nil {
+		return DigestState{}, err
+	}
 	if d.Detail, err = r.str(); err != nil {
 		return DigestState{}, err
 	}
@@ -596,4 +606,121 @@ func DecodeDigestState(raw []byte) (DigestState, error) {
 		return DigestState{}, err
 	}
 	return d, nil
+}
+
+type ProvenanceRecord struct {
+	Event        string
+	LineageID    [16]byte
+	PredID       [16]byte
+	SuccID       [16]byte
+	Actor        string
+	RecordedAtNs int64
+	Detail       string
+}
+
+func EncodeProvenance(p ProvenanceRecord) ([]byte, error) {
+	w := newBinWriter(80 + len(p.Event) + len(p.Actor) + len(p.Detail))
+	w.str(p.Event)
+	w.fixed16(p.LineageID)
+	w.fixed16(p.PredID)
+	w.fixed16(p.SuccID)
+	w.str(p.Actor)
+	w.i64(p.RecordedAtNs)
+	w.str(p.Detail)
+	return EncodeEnvelope(KindProvenance, CurrentVersion, w.buf)
+}
+
+func DecodeProvenance(raw []byte) (ProvenanceRecord, error) {
+	payload, err := DecodeEnvelope(raw, KindProvenance, CurrentVersion)
+	if err != nil {
+		return ProvenanceRecord{}, err
+	}
+	r := newBinReader(payload)
+	var p ProvenanceRecord
+	if p.Event, err = r.str(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if p.LineageID, err = r.fixed16(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if p.PredID, err = r.fixed16(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if p.SuccID, err = r.fixed16(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if p.Actor, err = r.str(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if p.RecordedAtNs, err = r.i64(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if p.Detail, err = r.str(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	if err = r.finish(); err != nil {
+		return ProvenanceRecord{}, err
+	}
+	return p, nil
+}
+
+type WorkJob struct {
+	Stage       uint8
+	SpaceID     [32]byte
+	EngramID    [16]byte
+	InputRev    uint64
+	ClaimToken  string
+	ProviderGen uint64
+	LeaderTerm  uint64
+	ClaimedAtNs int64
+}
+
+func EncodeWorkJob(j WorkJob) ([]byte, error) {
+	w := newBinWriter(96 + len(j.ClaimToken))
+	w.u8(j.Stage)
+	w.fixed32(j.SpaceID)
+	w.fixed16(j.EngramID)
+	w.u64(j.InputRev)
+	w.str(j.ClaimToken)
+	w.u64(j.ProviderGen)
+	w.u64(j.LeaderTerm)
+	w.i64(j.ClaimedAtNs)
+	return EncodeEnvelope(KindWorkJob, CurrentVersion, w.buf)
+}
+
+func DecodeWorkJob(raw []byte) (WorkJob, error) {
+	payload, err := DecodeEnvelope(raw, KindWorkJob, CurrentVersion)
+	if err != nil {
+		return WorkJob{}, err
+	}
+	r := newBinReader(payload)
+	var j WorkJob
+	if j.Stage, err = r.u8(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.SpaceID, err = r.fixed32(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.EngramID, err = r.fixed16(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.InputRev, err = r.u64(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.ClaimToken, err = r.str(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.ProviderGen, err = r.u64(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.LeaderTerm, err = r.u64(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.ClaimedAtNs, err = r.i64(); err != nil {
+		return WorkJob{}, err
+	}
+	if err = r.finish(); err != nil {
+		return WorkJob{}, err
+	}
+	return j, nil
 }

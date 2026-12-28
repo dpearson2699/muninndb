@@ -72,6 +72,9 @@ func IssueGrant(spec GrantSpec) (Grant, error) {
 	if spec.OpClass != OpAdmin && spec.VaultID == zeroID {
 		return Grant{}, ErrInvalidGrant
 	}
+	if spec.VaultID != zeroID && spec.Incarnation == zeroID {
+		return Grant{}, ErrInvalidGrant
+	}
 	if !modePermitsOp(spec.Mode, spec.OpClass) {
 		return Grant{}, ErrPermissionDenied
 	}
@@ -154,22 +157,30 @@ func (g Grant) CredHash() [32]byte       { return g.credHash }
 func (g Grant) ExpiresAt() (int64, bool) { return g.expiresAtNs, g.hasExpiry }
 
 type PeerGrant struct {
-	valid     bool
-	peerID    string
-	term      uint64
-	historyID [16]byte
+	valid            bool
+	peerID           string
+	term             uint64
+	historyID        [16]byte
+	validUntilMonoNs int64
+	liveCheck        func(nowMonoNs int64) bool
 }
 
 func IssuePeerGrant(peerID string, term uint64, historyID [16]byte) (PeerGrant, error) {
+	return IssuePeerGrantWithAuthority(peerID, term, historyID, 0, nil)
+}
+
+func IssuePeerGrantWithAuthority(peerID string, term uint64, historyID [16]byte, validUntilMonoNs int64, liveCheck func(nowMonoNs int64) bool) (PeerGrant, error) {
 	var zero [16]byte
-	if peerID == "" || term == 0 || historyID == zero {
+	if peerID == "" || term == 0 || historyID == zero || validUntilMonoNs < 0 {
 		return PeerGrant{}, ErrInvalidPeerGrant
 	}
 	return PeerGrant{
-		valid:     true,
-		peerID:    peerID,
-		term:      term,
-		historyID: historyID,
+		valid:            true,
+		peerID:           peerID,
+		term:             term,
+		historyID:        historyID,
+		validUntilMonoNs: validUntilMonoNs,
+		liveCheck:        liveCheck,
 	}, nil
 }
 
@@ -177,6 +188,18 @@ func (p PeerGrant) Valid() bool         { return p.valid }
 func (p PeerGrant) PeerID() string      { return p.peerID }
 func (p PeerGrant) Term() uint64        { return p.term }
 func (p PeerGrant) HistoryID() [16]byte { return p.historyID }
+func (p PeerGrant) LiveAt(nowMonoNs int64) bool {
+	if !p.valid {
+		return false
+	}
+	if p.validUntilMonoNs > 0 && nowMonoNs >= p.validUntilMonoNs {
+		return false
+	}
+	if p.liveCheck != nil && !p.liveCheck(nowMonoNs) {
+		return false
+	}
+	return true
+}
 
 type Resolved struct {
 	Principal string

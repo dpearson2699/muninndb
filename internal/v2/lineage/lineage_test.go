@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -13,25 +14,27 @@ import (
 )
 
 type memLineageStore struct {
-	headers   map[[16]byte]*codec.HeaderV2
-	members   map[[16]byte]codec.LineageMember
-	heads     map[[16]byte]codec.LineageHead
-	conflicts map[[16]byte]codec.LineageConflict
-	decls     map[lineage.DeclKey]codec.SupersedeDecl
-	paths     map[lineage.PathKey]codec.LineagePath
-	leases    map[[16]byte]codec.AdvisoryLease
-	leaseErr  error
+	headers     map[[16]byte]*codec.HeaderV2
+	hardDeleted map[[16]byte]bool
+	members     map[[16]byte]codec.LineageMember
+	heads       map[[16]byte]codec.LineageHead
+	conflicts   map[[16]byte]codec.LineageConflict
+	decls       map[lineage.DeclKey]codec.SupersedeDecl
+	paths       map[lineage.PathKey]codec.LineagePath
+	leases      map[[16]byte]codec.AdvisoryLease
+	leaseErr    error
 }
 
 func newMemLineageStore() *memLineageStore {
 	return &memLineageStore{
-		headers:   make(map[[16]byte]*codec.HeaderV2),
-		members:   make(map[[16]byte]codec.LineageMember),
-		heads:     make(map[[16]byte]codec.LineageHead),
-		conflicts: make(map[[16]byte]codec.LineageConflict),
-		decls:     make(map[lineage.DeclKey]codec.SupersedeDecl),
-		paths:     make(map[lineage.PathKey]codec.LineagePath),
-		leases:    make(map[[16]byte]codec.AdvisoryLease),
+		headers:     make(map[[16]byte]*codec.HeaderV2),
+		hardDeleted: make(map[[16]byte]bool),
+		members:     make(map[[16]byte]codec.LineageMember),
+		heads:       make(map[[16]byte]codec.LineageHead),
+		conflicts:   make(map[[16]byte]codec.LineageConflict),
+		decls:       make(map[lineage.DeclKey]codec.SupersedeDecl),
+		paths:       make(map[lineage.PathKey]codec.LineagePath),
+		leases:      make(map[[16]byte]codec.AdvisoryLease),
 	}
 }
 
@@ -41,7 +44,7 @@ func makeID(n uint64) [16]byte {
 	return id
 }
 
-func (m *memLineageStore) addHeader(id [16]byte, createdNs int64) *codec.HeaderV2 {
+func newHeader(id [16]byte, createdNs int64) *codec.HeaderV2 {
 	h := &codec.HeaderV2{
 		ID:         id,
 		RecordRev:  1,
@@ -52,6 +55,11 @@ func (m *memLineageStore) addHeader(id [16]byte, createdNs int64) *codec.HeaderV
 		Confidence: 1.0,
 	}
 	h.SetCreatedAt(createdNs)
+	return h
+}
+
+func (m *memLineageStore) addHeader(id [16]byte, createdNs int64) *codec.HeaderV2 {
+	h := newHeader(id, createdNs)
 	m.headers[id] = h
 	return h
 }
@@ -115,6 +123,10 @@ func (m *memLineageStore) GetLease(id [16]byte) (codec.AdvisoryLease, bool, erro
 func (m *memLineageStore) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error) {
 	h, ok := m.headers[id]
 	return h, ok, nil
+}
+
+func (m *memLineageStore) IsHardDeleted(id [16]byte) (bool, error) {
+	return m.hardDeleted[id], nil
 }
 
 func (m *memLineageStore) GetLineageMember(id [16]byte) (*codec.LineageMember, bool, error) {
@@ -203,7 +215,7 @@ func TestDeepChainO1ResolutionStaleRejectAndHiddenHead548(t *testing.T) {
 	st.addHeader(makeID(1), 1000)
 	for i := uint64(2); i <= depth; i++ {
 		ts := int64(i * 1000)
-		succ := st.addHeader(makeID(i), ts)
+		succ := newHeader(makeID(i), ts)
 		gate := lineage.NewVisibilityGate(lineage.ViewPolicy{NowNs: ts}, st)
 		plan, err := lineage.Declare(st, gate, lineage.DeclareRequest{
 			Kind:            codec.SupersedeKindEvolve,
@@ -217,6 +229,7 @@ func TestDeepChainO1ResolutionStaleRejectAndHiddenHead548(t *testing.T) {
 			t.Fatalf("Declare at depth %d failed: %v", i, err)
 		}
 		succ.LineageID = plan.LineageID
+		st.headers[succ.ID] = succ
 		st.applyPlan(plan)
 	}
 
@@ -236,7 +249,7 @@ func TestDeepChainO1ResolutionStaleRejectAndHiddenHead548(t *testing.T) {
 		t.Fatalf("expected O(1) current resolution (<=2 lineage reads), got %d", res.LineageReads)
 	}
 
-	newCand := st.addHeader(makeID(depth+1), now)
+	newCand := newHeader(makeID(depth+1), now)
 	_, err = lineage.Declare(st, defaultGate, lineage.DeclareRequest{
 		Kind:            codec.SupersedeKindEvolve,
 		SuccessorID:     newCand.ID,
@@ -256,7 +269,7 @@ func TestDeepChainO1ResolutionStaleRejectAndHiddenHead548(t *testing.T) {
 	st.leases[makeID(depth)] = codec.AdvisoryLease{
 		Owner:       "other-worker",
 		HeartbeatNs: now - 100,
-		TTLNs:       10_000,
+		TTLNs:       math.MaxInt64,
 	}
 	callerGate := lineage.NewVisibilityGate(lineage.ViewPolicy{NowNs: now, CallerOwner: "me"}, st)
 	_, err = lineage.Declare(st, callerGate, lineage.DeclareRequest{
@@ -343,7 +356,7 @@ func TestSelfRefCycleAndConsolidate(t *testing.T) {
 		t.Fatalf("expected cycle or superseded rejection, got %v", err)
 	}
 
-	merged := st.addHeader(makeID(4), 400)
+	merged := newHeader(makeID(4), 400)
 	pJoin, err := lineage.Declare(st, gate, lineage.DeclareRequest{
 		Kind:            codec.SupersedeKindConsolidate,
 		SuccessorID:     merged.ID,
@@ -356,7 +369,32 @@ func TestSelfRefCycleAndConsolidate(t *testing.T) {
 		t.Fatalf("Consolidate join: %v", err)
 	}
 	merged.LineageID = pJoin.LineageID
+	st.headers[merged.ID] = merged
 	st.applyPlan(pJoin)
+
+	existingSucc := newHeader(h3.ID, 500)
+	if _, err := lineage.Declare(st, gate, lineage.DeclareRequest{
+		Kind:            codec.SupersedeKindEvolve,
+		SuccessorID:     h3.ID,
+		SuccessorHeader: existingSucc,
+		PredecessorIDs:  [][16]byte{merged.ID},
+		DeclaredAtNs:    500,
+		NewLineageID:    makeID(201),
+	}); !errors.Is(err, lineage.ErrIdentityConflict) {
+		t.Fatalf("P1-8: Declare with existing SuccessorID must fail ErrIdentityConflict, got %v", err)
+	}
+	deletedID := makeID(77)
+	st.hardDeleted[deletedID] = true
+	if _, err := lineage.Declare(st, gate, lineage.DeclareRequest{
+		Kind:            codec.SupersedeKindEvolve,
+		SuccessorID:     deletedID,
+		SuccessorHeader: newHeader(deletedID, 500),
+		PredecessorIDs:  [][16]byte{merged.ID},
+		DeclaredAtNs:    500,
+		NewLineageID:    makeID(202),
+	}); !errors.Is(err, lineage.ErrIdentityConflict) {
+		t.Fatalf("P1-8: Declare with hard-deleted SuccessorID must fail ErrIdentityConflict, got %v", err)
+	}
 
 	for _, start := range [][16]byte{h1.ID, h2.ID, h3.ID} {
 		res, err := lineage.Resolve(st, gate, start)
@@ -447,6 +485,7 @@ func TestLegacyForkCOG28NonGuessingAndResolveFork(t *testing.T) {
 	}
 
 	st2, lid2, a2, b2, c2 := buildFork()
+	unrelatedX := st2.addHeader(makeID(999), 150)
 	if _, err := lineage.ResolveFork(st2, lineage.ResolveForkRequest{
 		LineageID:    lid2,
 		ExpectedRev:  1,
@@ -455,6 +494,26 @@ func TestLegacyForkCOG28NonGuessingAndResolveFork(t *testing.T) {
 		ResolvedAtNs: 500,
 	}); !errors.Is(err, lineage.ErrMissingRetireConsent) {
 		t.Fatalf("retire_other without explicit consent must fail ErrMissingRetireConsent, got %v", err)
+	}
+	if _, err := lineage.ResolveFork(st2, lineage.ResolveForkRequest{
+		LineageID:       lid2,
+		ExpectedRev:     1,
+		Action:          lineage.ResolveForkRetireOther,
+		KeepBranchID:    b2,
+		RetireBranchIDs: [][16]byte{c2, unrelatedX.ID},
+		ResolvedAtNs:    500,
+	}); !errors.Is(err, lineage.ErrInvalidRequest) {
+		t.Fatalf("P1-10: retire_other with unrelated extra ID must fail ErrInvalidRequest, got %v", err)
+	}
+	if _, err := lineage.ResolveFork(st2, lineage.ResolveForkRequest{
+		LineageID:       lid2,
+		ExpectedRev:     1,
+		Action:          lineage.ResolveForkRetireOther,
+		KeepBranchID:    b2,
+		RetireBranchIDs: [][16]byte{c2, a2},
+		ResolvedAtNs:    500,
+	}); !errors.Is(err, lineage.ErrInvalidRequest) {
+		t.Fatalf("P1-10: retire_other naming fork point must fail ErrInvalidRequest, got %v", err)
 	}
 
 	planRetire, err := lineage.ResolveFork(st2, lineage.ResolveForkRequest{

@@ -311,9 +311,12 @@ func TestDifferentialAgainstSerialReferenceModel(t *testing.T) {
 		default:
 			if step == 125 {
 				pClear := PrepareClearVault(env.clock)
-				if _, err := env.store.Submit(ctx, env.admin, pClear); err != nil {
+				clrCmt, err := env.store.Submit(ctx, env.admin, pClear)
+				if err != nil {
 					t.Fatalf("step %d ClearVault: %v", step, err)
 				}
+				clrRes := clrCmt.Result.(ClearVaultResult)
+				env.rebindIncarnation(t, clrRes.NewIncarnationID)
 				ref = newRefModel()
 			}
 		}
@@ -369,9 +372,11 @@ func TestConcurrentWritersAndPinnedReadersSnapshotInvariantsUnderRace(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	vid := vc.Result.(CreateVaultResult).VaultID
-	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "w", Mode: policy.ModeFull, DatasetID: store.DatasetID(), VaultID: vid, OpClass: policy.OpMutate})
-	ro, _ := policy.IssueGrant(policy.GrantSpec{Principal: "r", Mode: policy.ModeObserve, DatasetID: store.DatasetID(), VaultID: vid, OpClass: policy.OpRead, ReadOnly: true})
+	vcRes := vc.Result.(CreateVaultResult)
+	vid := vcRes.VaultID
+	incID := vcRes.IncarnationID
+	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "w", Mode: policy.ModeFull, DatasetID: store.DatasetID(), VaultID: vid, Incarnation: incID, OpClass: policy.OpMutate})
+	ro, _ := policy.IssueGrant(policy.GrantSpec{Principal: "r", Mode: policy.ModeObserve, DatasetID: store.DatasetID(), VaultID: vid, Incarnation: incID, OpClass: policy.OpRead, ReadOnly: true})
 
 	var mu sync.Mutex
 	var sharedIDs [][16]byte

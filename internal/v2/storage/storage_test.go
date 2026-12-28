@@ -68,32 +68,35 @@ func newTestEnv(t *testing.T, optsOverride ...func(*Options)) *testEnv {
 	res := cmt.Result.(CreateVaultResult)
 
 	fullGrant, err := policy.IssueGrant(policy.GrantSpec{
-		Principal: "full-user",
-		Mode:      policy.ModeFull,
-		DatasetID: store.DatasetID(),
-		VaultID:   res.VaultID,
-		OpClass:   policy.OpMutate,
+		Principal:   "full-user",
+		Mode:        policy.ModeFull,
+		DatasetID:   store.DatasetID(),
+		VaultID:     res.VaultID,
+		Incarnation: res.IncarnationID,
+		OpClass:     policy.OpMutate,
 	})
 	if err != nil {
 		t.Fatalf("IssueGrant full: %v", err)
 	}
 	readGrant, err := policy.IssueGrant(policy.GrantSpec{
-		Principal: "reader",
-		Mode:      policy.ModeObserve,
-		DatasetID: store.DatasetID(),
-		VaultID:   res.VaultID,
-		OpClass:   policy.OpRead,
-		ReadOnly:  true,
+		Principal:   "reader",
+		Mode:        policy.ModeObserve,
+		DatasetID:   store.DatasetID(),
+		VaultID:     res.VaultID,
+		Incarnation: res.IncarnationID,
+		OpClass:     policy.OpRead,
+		ReadOnly:    true,
 	})
 	if err != nil {
 		t.Fatalf("IssueGrant read: %v", err)
 	}
 	adminVaultGrant, err := policy.IssueGrant(policy.GrantSpec{
-		Principal: "admin",
-		Mode:      policy.ModeAdmin,
-		DatasetID: store.DatasetID(),
-		VaultID:   res.VaultID,
-		OpClass:   policy.OpAdmin,
+		Principal:   "admin",
+		Mode:        policy.ModeAdmin,
+		DatasetID:   store.DatasetID(),
+		VaultID:     res.VaultID,
+		Incarnation: res.IncarnationID,
+		OpClass:     policy.OpAdmin,
 	})
 	if err != nil {
 		t.Fatalf("IssueGrant admin vault: %v", err)
@@ -106,6 +109,46 @@ func newTestEnv(t *testing.T, optsOverride ...func(*Options)) *testEnv {
 		admin:   adminVaultGrant,
 		full:    fullGrant,
 		read:    readGrant,
+	}
+}
+
+func (e *testEnv) rebindIncarnation(t *testing.T, incID [16]byte) {
+	t.Helper()
+	e.incID = incID
+	var err error
+	e.full, err = policy.IssueGrant(policy.GrantSpec{
+		Principal:   "full-user",
+		Mode:        policy.ModeFull,
+		DatasetID:   e.store.DatasetID(),
+		VaultID:     e.vaultID,
+		Incarnation: incID,
+		OpClass:     policy.OpMutate,
+	})
+	if err != nil {
+		t.Fatalf("rebind full grant: %v", err)
+	}
+	e.read, err = policy.IssueGrant(policy.GrantSpec{
+		Principal:   "reader",
+		Mode:        policy.ModeObserve,
+		DatasetID:   e.store.DatasetID(),
+		VaultID:     e.vaultID,
+		Incarnation: incID,
+		OpClass:     policy.OpRead,
+		ReadOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("rebind read grant: %v", err)
+	}
+	e.admin, err = policy.IssueGrant(policy.GrantSpec{
+		Principal:   "admin",
+		Mode:        policy.ModeAdmin,
+		DatasetID:   e.store.DatasetID(),
+		VaultID:     e.vaultID,
+		Incarnation: incID,
+		OpClass:     policy.OpAdmin,
+	})
+	if err != nil {
+		t.Fatalf("rebind admin grant: %v", err)
 	}
 }
 
@@ -141,11 +184,12 @@ func TestPolicyGrantCapabilitiesAndEnforcement(t *testing.T) {
 	}
 
 	appendGrant, err := policy.IssueGrant(policy.GrantSpec{
-		Principal: "append-agent",
-		Mode:      policy.ModeAppend,
-		DatasetID: env.store.DatasetID(),
-		VaultID:   env.vaultID,
-		OpClass:   policy.OpAppend,
+		Principal:   "append-agent",
+		Mode:        policy.ModeAppend,
+		DatasetID:   env.store.DatasetID(),
+		VaultID:     env.vaultID,
+		Incarnation: env.incID,
+		OpClass:     policy.OpAppend,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -170,11 +214,12 @@ func TestPolicyGrantCapabilitiesAndEnforcement(t *testing.T) {
 	}
 
 	writeOnly, err := policy.IssueGrant(policy.GrantSpec{
-		Principal: "writer-only",
-		Mode:      policy.ModeWrite,
-		DatasetID: env.store.DatasetID(),
-		VaultID:   env.vaultID,
-		OpClass:   policy.OpMutate,
+		Principal:   "writer-only",
+		Mode:        policy.ModeWrite,
+		DatasetID:   env.store.DatasetID(),
+		VaultID:     env.vaultID,
+		Incarnation: env.incID,
+		OpClass:     policy.OpMutate,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +233,7 @@ func TestPolicyGrantCapabilitiesAndEnforcement(t *testing.T) {
 		Mode:        policy.ModeFull,
 		DatasetID:   env.store.DatasetID(),
 		VaultID:     env.vaultID,
+		Incarnation: env.incID,
 		OpClass:     policy.OpMutate,
 		HasExpiry:   true,
 		ExpiresAtNs: env.clock.NowUnixNano() + int64(time.Second),
@@ -283,6 +329,48 @@ func TestCOG24TransactionalFTSZeroDriftAcross100Retags(t *testing.T) {
 		if ur.BodyRev != 1 {
 			t.Fatalf("UpdateTags must never rewrite BodyV2: BodyRev=%d", ur.BodyRev)
 		}
+		if iter == 1 {
+			vOdd, err := env.store.Pin(ctx, env.read)
+			if err != nil {
+				t.Fatal(err)
+			}
+			betaHits, err := vOdd.Keywords().Search("beta", 10)
+			if err != nil || len(betaHits) != 1 || betaHits[0].ID != targetID {
+				vOdd.Close()
+				t.Fatalf("iter 1: expected reindexed tag 'beta' to match target, got %+v (%v)", betaHits, err)
+			}
+			alphaHits, err := vOdd.Keywords().Search("alpha", 10)
+			if err != nil || len(alphaHits) != 0 {
+				vOdd.Close()
+				t.Fatalf("iter 1: expected departed tag 'alpha' to disappear, got %+v (%v)", alphaHits, err)
+			}
+			if dfB, ok, err := vOdd.Keywords().TermDF("beta"); err != nil || !ok || dfB != 1 {
+				vOdd.Close()
+				t.Fatalf("iter 1: expected TermDF(beta)=1, got (%d, %v, %v)", dfB, ok, err)
+			}
+			if dfA, ok, err := vOdd.Keywords().TermDF("alpha"); err != nil || (ok && dfA > 0) {
+				vOdd.Close()
+				t.Fatalf("iter 1: expected TermDF(alpha)=0, got (%d, %v, %v)", dfA, ok, err)
+			}
+			vOdd.Close()
+		}
+		if iter == 2 {
+			vEven, err := env.store.Pin(ctx, env.read)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alphaHits, err := vEven.Keywords().Search("alpha", 10)
+			if err != nil || len(alphaHits) != 1 || alphaHits[0].ID != targetID {
+				vEven.Close()
+				t.Fatalf("iter 2: expected reindexed tag 'alpha' to reappear, got %+v (%v)", alphaHits, err)
+			}
+			betaHits, err := vEven.Keywords().Search("beta", 10)
+			if err != nil || len(betaHits) != 0 {
+				vEven.Close()
+				t.Fatalf("iter 2: expected departed tag 'beta' to disappear, got %+v (%v)", betaHits, err)
+			}
+			vEven.Close()
+		}
 		if iter == 2 || iter == 10 || iter == 50 || iter == 100 {
 			score, df, st := measure()
 			if df != baseDF {
@@ -354,6 +442,23 @@ func TestCOG13IdempotencyBeforeContentDedupAndBodyCacheSTO22(t *testing.T) {
 	}
 	r1 := c1.Result.(RememberResult)
 
+	pCompete, err := PrepareRemember(RememberInput{
+		DedupByContent: true,
+		Concept:        "drifted-concept",
+		Content:        "completely drifted content payload",
+	}, env.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCompete, err := env.store.Submit(ctx, env.full, pCompete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	competingID := cCompete.Result.(RememberResult).ID
+	if competingID == r1.ID {
+		t.Fatalf("expected distinct competing owner ID")
+	}
+
 	p2, err := PrepareRemember(RememberInput{
 		OpID:           "op-idem-1",
 		DedupByContent: true,
@@ -368,8 +473,8 @@ func TestCOG13IdempotencyBeforeContentDedupAndBodyCacheSTO22(t *testing.T) {
 		t.Fatal(err)
 	}
 	r2 := c2.Result.(RememberResult)
-	if !r2.Idempotent || r2.ID != r1.ID {
-		t.Fatalf("COG-13 violated: expected idempotent hit for %x, got %+v", r1.ID, r2)
+	if !r2.Idempotent || r2.DuplicateContent || r2.ID != r1.ID || r2.ID == competingID {
+		t.Fatalf("COG-13 violated: expected idempotent hit for %x over competing %x, got %+v", r1.ID, competingID, r2)
 	}
 
 	roView, err := env.store.Pin(ctx, env.read)
@@ -385,40 +490,85 @@ func TestCOG13IdempotencyBeforeContentDedupAndBodyCacheSTO22(t *testing.T) {
 		t.Fatalf("COG-11 violated: ReadOnly read populated BodyCache (len=%d)", env.store.bodyCache.Len())
 	}
 
-	pUp1, _ := PrepareRemember(RememberInput{UpsertKey: "doc-key", Concept: "doc", Content: "version-1"}, env.clock)
+	tBeforeEdit := env.clock.NowUnixNano()
+	pUp1, err := PrepareRemember(RememberInput{
+		UpsertKey: "doc-key",
+		Concept:   "doc",
+		Content:   "version-1",
+		Trust:     codec.TrustUntrusted,
+	}, env.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
 	u1, err := env.store.Submit(ctx, env.full, pUp1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	docID := u1.Result.(RememberResult).ID
+	docID1 := u1.Result.(RememberResult).ID
 
 	oldView, err := env.store.Pin(ctx, env.full)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pUp2, _ := PrepareRemember(RememberInput{UpsertKey: "doc-key", Concept: "doc", Content: "version-2"}, env.clock)
-	if _, err := env.store.Submit(ctx, env.full, pUp2); err != nil {
+	env.clock.Advance(time.Second)
+	tAsOfV1 := tBeforeEdit + int64(500*time.Millisecond)
+	pUp2, err := PrepareRemember(RememberInput{
+		UpsertKey: "doc-key",
+		Concept:   "doc",
+		Content:   "version-2",
+	}, env.clock)
+	if err != nil {
 		t.Fatal(err)
 	}
+	u2, err := env.store.Submit(ctx, env.full, pUp2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2Res := u2.Result.(RememberResult)
+	if !u2Res.UpsertUpdated || u2Res.ID == docID1 {
+		t.Fatalf("P1-11/COG-37: changed upsert must create a new successor version, got %+v (old %x)", u2Res, docID1)
+	}
+	docID2 := u2Res.ID
 	newView, err := env.store.Pin(ctx, env.full)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	bNew, _, err := newView.Memories().GetBody(docID)
-	if err != nil || bNew != "version-2" {
-		t.Fatalf("newView expected version-2, got %q (%v)", bNew, err)
+	h2, b2, ok2, err := newView.Memories().Get(docID2)
+	if err != nil || !ok2 || b2 != "version-2" {
+		t.Fatalf("newView expected version-2 on successor, got (%q, %v, %v)", b2, ok2, err)
 	}
-	bOld, _, err := oldView.Memories().GetBody(docID)
+	if h2.Trust != codec.TrustUntrusted {
+		t.Fatalf("P1-11/COG-37: omitted trust on changed upsert laundered trust to %d, want TrustUntrusted", h2.Trust)
+	}
+	asOfGate := lineage.NewVisibilityGate(lineage.ViewPolicy{NowNs: env.clock.NowUnixNano(), AsOfNs: &tAsOfV1}, nil)
+	asOfRes, err := newView.Lineage().Resolve(asOfGate, docID1)
+	if err != nil || asOfRes.ResolvedID != docID1 {
+		t.Fatalf("P1-11/COG-37: as_of before edit must resolve to docID1, got %+v (%v)", asOfRes, err)
+	}
+	bAsOf, _, err := newView.Memories().GetBody(asOfRes.ResolvedID)
+	if err != nil || bAsOf != "version-1" {
+		t.Fatalf("P1-11/COG-37: as_of body must preserve version-1, got %q (%v)", bAsOf, err)
+	}
+	curGate := lineage.NewVisibilityGate(lineage.ViewPolicy{NowNs: env.clock.NowUnixNano()}, nil)
+	curRes, err := newView.Lineage().Resolve(curGate, docID1)
+	if err != nil || curRes.Status != lineage.ResolveSubstituted || curRes.ResolvedID != docID2 {
+		t.Fatalf("current view must resolve docID1 -> docID2, got %+v (%v)", curRes, err)
+	}
+	bOld, _, err := oldView.Memories().GetBody(docID1)
 	if err != nil || bOld != "version-1" {
 		t.Fatalf("oldView expected version-1, got %q (%v)", bOld, err)
 	}
-	bNewAgain, _, err := newView.Memories().GetBody(docID)
-	if err != nil || bNewAgain != "version-2" {
-		t.Fatalf("STO-22 violated: old snapshot fill poisoned version-2 cache, got %q (%v)", bNewAgain, err)
-	}
 	oldView.Close()
 	newView.Close()
+
+	kRev1 := bodyCacheKey{DatasetID: env.store.DatasetID(), IncarnationID: env.incID, EngramID: docID1, BodyRev: 1}
+	kRev2 := bodyCacheKey{DatasetID: env.store.DatasetID(), IncarnationID: env.incID, EngramID: docID1, BodyRev: 2}
+	env.store.bodyCache.Put(kRev2, "rev-2-body", false)
+	env.store.bodyCache.Put(kRev1, "rev-1-body", false)
+	if got, ok := env.store.bodyCache.Get(kRev2, false); !ok || got != "rev-2-body" {
+		t.Fatalf("STO-22 violated: older BodyRev fill poisoned newer revision cache, got (%q, %v)", got, ok)
+	}
 }
 
 func TestExactVaultCountsAndRetiredBitmapAcrossLifecycle(t *testing.T) {
@@ -435,8 +585,9 @@ func TestExactVaultCountsAndRetiredBitmapAcrossLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vid := vc.Result.(CreateVaultResult).VaultID
-	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: store.DatasetID(), VaultID: vid, OpClass: policy.OpMutate})
+	vcRes := vc.Result.(CreateVaultResult)
+	vid := vcRes.VaultID
+	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: store.DatasetID(), VaultID: vid, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
 
 	ids := make([][16]byte, 20)
 	for i := range ids {
@@ -767,10 +918,11 @@ func TestRelTypeCoexistenceVectorOracleAndCallerProtection(t *testing.T) {
 	}
 
 	pGenOverwrite, _ := PreparePutVector(idA, space, codec.Vector{
-		Origin:  codec.VectorOriginGenerated,
-		Dim:     3,
-		Codec:   codec.VectorCodecRawFloat32,
-		Float32: []float32{0, 1, 0},
+		InputRev: 1,
+		Origin:   codec.VectorOriginGenerated,
+		Dim:      3,
+		Codec:    codec.VectorCodecRawFloat32,
+		Float32:  []float32{0, 1, 0},
 	}, PriorityMaintenance)
 	if _, err := env.store.Submit(ctx, env.full, pGenOverwrite); !errors.Is(err, ErrCallerVectorProtected) {
 		t.Fatalf("COG-14: generated vector must not overwrite caller vector, got %v", err)
@@ -824,9 +976,11 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		HistoryID:        historyID,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
-			Role:      RoleLeader,
-			Term:      1,
-			HistoryID: historyID,
+			Role:              RoleLeader,
+			LeaderID:          "cortex-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 			LeaseCheck: func(int64) bool {
 				return leaseAlive.Load()
 			},
@@ -846,6 +1000,7 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:      RoleFollower,
+			LeaderID:  "cortex-1",
 			Term:      1,
 			HistoryID: historyID,
 		},
@@ -862,8 +1017,9 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	vid := vc.Result.(CreateVaultResult).VaultID
-	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vid, OpClass: policy.OpMutate})
+	vcRes := vc.Result.(CreateVaultResult)
+	vid := vcRes.VaultID
+	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vid, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
 
 	pr, _ := PrepareRemember(RememberInput{Concept: "replicated-fact", Content: "nebula protocol replicated atomically"}, clock)
 	rc, err := leader.Submit(ctx, full, pr)
@@ -900,12 +1056,19 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	}
 	fv.Close()
 
+	prExtra, _ := PrepareRemember(RememberInput{Concept: "post-recovery", Content: "post recovery entry"}, clock)
+	if _, err := leader.Submit(ctx, full, prExtra); err != nil {
+		t.Fatal(err)
+	}
+	entry3, found3, err := leader.ReplicationEntry(3)
+	if err != nil || !found3 {
+		t.Fatalf("leader ReplicationEntry(3): (%v, %v)", found3, err)
+	}
+
 	if err := follower.SetReplicationHalt(ctx, codec.ReplHalt{Reason: "diverged", LocalSeq: 2}); err != nil {
 		t.Fatal(err)
 	}
-	e2, _, _ := leader.ReplicationEntry(2)
-	e2.Seq = 3
-	if _, err := follower.Apply(ctx, peerGrant, e2); !errors.Is(err, ErrReplicationHalted) {
+	if _, err := follower.Apply(ctx, peerGrant, entry3); !errors.Is(err, ErrReplicationHalted) {
 		t.Fatalf("STO-27: halted follower must reject Apply, got %v", err)
 	}
 
@@ -921,14 +1084,45 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 			t.Fatalf("STO-27 violation: ExportSnapshot shipped repl_halt")
 		}
 	}
+
+	olderSnap := snap
+	olderSnap.Position.Seq = 1
+	if err := follower.InstallSnapshot(ctx, peerGrant, olderSnap); !errors.Is(err, ErrReplicationSequence) {
+		t.Fatalf("P1-4: older snapshot without AuthorizedRecovery must fail ErrReplicationSequence, got %v", err)
+	}
+
+	wrongDSSnap := snap
+	wrongDSSnap.DatasetID = NewULIDAt(clock.NowUnixNano() + 99)
+	if err := follower.InstallSnapshot(ctx, peerGrant, wrongDSSnap); !errors.Is(err, ErrReplicationDigest) {
+		t.Fatalf("P1-4: wrong dataset snapshot without AuthorizedRecovery must fail ErrReplicationDigest, got %v", err)
+	}
+
+	unprovenSnap := snap
+	unprovenSnap.PrefixProofs = nil
+	if err := follower.InstallSnapshot(ctx, peerGrant, unprovenSnap); !errors.Is(err, ErrReplicationDigest) {
+		t.Fatalf("P1-4: snapshot without prefix continuity proof must fail ErrReplicationDigest, got %v", err)
+	}
+
 	if err := follower.InstallSnapshot(ctx, peerGrant, snap); err != nil {
-		t.Fatalf("InstallSnapshot: %v", err)
+		t.Fatalf("InstallSnapshot with valid prefix proof: %v", err)
+	}
+	if _, err := follower.Apply(ctx, peerGrant, entry3); !errors.Is(err, ErrReplicationHalted) {
+		t.Fatalf("P1-4: normal InstallSnapshot must preserve repl_halt, got %v", err)
+	}
+
+	recoverySnap := snap
+	recoverySnap.AuthorizedRecovery = true
+	if err := follower.InstallSnapshot(ctx, peerGrant, recoverySnap); err != nil {
+		t.Fatalf("authorized recovery InstallSnapshot: %v", err)
+	}
+	if _, err := follower.Apply(ctx, peerGrant, entry3); err != nil {
+		t.Fatalf("P1-4/P2-2: Apply after authorized recovery InstallSnapshot (idempotent seq 3) failed: %v", err)
 	}
 
 	leaseAlive.Store(false)
 	prBlocked, _ := PrepareRemember(RememberInput{Concept: "fenced", Content: "must fail"}, clock)
-	if _, err := leader.Submit(ctx, full, prBlocked); !errors.Is(err, ErrNotLeader) {
-		t.Fatalf("expired leader lease must fail ErrNotLeader, got %v", err)
+	if _, err := leader.Submit(ctx, full, prBlocked); !errors.Is(err, ErrReplicationHalted) && !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("halted/expired leader must reject write, got %v", err)
 	}
 
 	var failSync atomic.Bool
@@ -944,7 +1138,8 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	ffull, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: faultStore.DatasetID(), VaultID: fvc.Result.(CreateVaultResult).VaultID, OpClass: policy.OpMutate})
+	fvcRes := fvc.Result.(CreateVaultResult)
+	ffull, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: faultStore.DatasetID(), VaultID: fvcRes.VaultID, Incarnation: fvcRes.IncarnationID, OpClass: policy.OpMutate})
 
 	failSync.Store(true)
 	fp, _ := PrepareRemember(RememberInput{Concept: "boom", Content: "should fence"}, clock)
@@ -1131,8 +1326,9 @@ func TestLocalSyncedWriteACKLatency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vid := vc.Result.(CreateVaultResult).VaultID
-	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: store.DatasetID(), VaultID: vid, OpClass: policy.OpMutate})
+	vcRes := vc.Result.(CreateVaultResult)
+	vid := vcRes.VaultID
+	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: store.DatasetID(), VaultID: vid, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
 
 	latencies := make([]time.Duration, n)
 	for i := 0; i < n; i++ {

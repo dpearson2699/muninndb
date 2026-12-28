@@ -25,6 +25,7 @@ const (
 	KindReplicationEntry   byte = 0x06
 	KindReplicationMeta    byte = 0x07
 	KindReplHalt           byte = 0x08
+	KindReplChainProof     byte = 0x09
 	KindHeaderV2           byte = 0x10
 	KindBodyV2             byte = 0x11
 	KindHardDeleteFence    byte = 0x12
@@ -55,7 +56,27 @@ const (
 	KindIdempotencyReceipt byte = 0x2B
 	KindAdvisoryLease      byte = 0x2C
 	KindMarker             byte = 0x2D
+	KindWorkJob            byte = 0x2E
 )
+
+func IsValidEnvelopeKind(kind byte) bool {
+	return (kind >= KindNodeRoot && kind <= KindReplChainProof) ||
+		(kind >= KindHeaderV2 && kind <= KindWorkJob)
+}
+
+func ValidateEnvelope(raw []byte) error {
+	kind, ver, _, err := InspectEnvelope(raw)
+	if err != nil {
+		return err
+	}
+	if !IsValidEnvelopeKind(kind) {
+		return ErrPrefixKindMismatch
+	}
+	if ver != CurrentVersion {
+		return ErrUnsupportedVersion
+	}
+	return nil
+}
 
 var (
 	ErrEnvelopeTooShort   = errors.New("codec: envelope too short")

@@ -1,6 +1,9 @@
 package prefix
 
-import "errors"
+import (
+	"bytes"
+	"errors"
+)
 
 const (
 	NodeRoot              byte = 0x46
@@ -345,17 +348,7 @@ func LookupSubKind(top, kind byte) (SubKindEntry, bool) {
 }
 
 func SnapshotIncludesKey(key []byte) bool {
-	if len(key) == 0 || !IsValidTopLevel(key[0]) {
-		return false
-	}
-	switch key[0] {
-	case DatasetGlobal, VaultAuthoritative, VaultDerivedIndex, VaultPrivateState:
-		return true
-	case Replication:
-		return len(key) >= 2 && key[1] == KindReplMeta
-	default:
-		return false
-	}
+	return ValidateSnapshotKey(key) == nil
 }
 
 func ReplicatedKey(key []byte) bool {
@@ -367,6 +360,85 @@ func ReplicatedKey(key []byte) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func ValidateReplicatedKey(key []byte) error {
+	if len(key) == 0 {
+		return ErrInvalidKey
+	}
+	switch key[0] {
+	case DatasetGlobal:
+		if len(key) < 2+ID16Len {
+			return ErrInvalidKey
+		}
+		if _, ok := LookupSubKind(DatasetGlobal, key[1]); !ok {
+			return ErrInvalidKey
+		}
+		return nil
+	case VaultAuthoritative, VaultDerivedIndex, VaultPrivateState:
+		if len(key) < 1+ScopeLen+1 {
+			return ErrInvalidKey
+		}
+		if _, ok := LookupSubKind(key[0], key[49]); !ok {
+			return ErrInvalidKey
+		}
+		return nil
+	default:
+		return ErrInvalidTopLevel
+	}
+}
+
+func ValidateSnapshotKey(key []byte) error {
+	if len(key) == 0 {
+		return ErrInvalidKey
+	}
+	if key[0] == Replication {
+		if len(key) == 2 && key[1] == KindReplMeta {
+			return nil
+		}
+		return ErrInvalidTopLevel
+	}
+	return ValidateReplicatedKey(key)
+}
+
+func ValidateReplicatedRange(lower, upper []byte) error {
+	if len(lower) == 0 || len(upper) == 0 {
+		return ErrInvalidKey
+	}
+	if !ReplicatedKey(lower) {
+		return ErrInvalidTopLevel
+	}
+	if bytes.Compare(lower, upper) >= 0 {
+		return ErrInvalidKey
+	}
+	topUpper := []byte{lower[0] + 1}
+	if bytes.Compare(upper, topUpper) > 0 {
+		return ErrInvalidTopLevel
+	}
+	return nil
+}
+
+func KeyDatasetID(key []byte) (ID16, bool) {
+	var id ID16
+	if len(key) == 0 {
+		return id, false
+	}
+	switch key[0] {
+	case DatasetGlobal:
+		if len(key) < 2+ID16Len {
+			return id, false
+		}
+		copy(id[:], key[2:18])
+		return id, true
+	case VaultAuthoritative, VaultDerivedIndex, VaultPrivateState, VaultLocalAccelerator:
+		if len(key) < 1+ID16Len {
+			return id, false
+		}
+		copy(id[:], key[1:17])
+		return id, true
+	default:
+		return id, false
 	}
 }
 

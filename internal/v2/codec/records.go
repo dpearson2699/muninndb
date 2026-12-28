@@ -1322,9 +1322,22 @@ type AdvisoryLease struct {
 	TTLNs       int64
 }
 
+func (l AdvisoryLease) ExpiresAtNs() int64 {
+	if l.TTLNs <= 0 {
+		return l.HeartbeatNs
+	}
+	if l.HeartbeatNs > math.MaxInt64-l.TTLNs {
+		return math.MaxInt64
+	}
+	return l.HeartbeatNs + l.TTLNs
+}
+
 func (l AdvisoryLease) Live(nowNs int64) bool {
 	if l.Owner == "" || l.TTLNs <= 0 {
 		return false
+	}
+	if l.HeartbeatNs > math.MaxInt64-l.TTLNs {
+		return true
 	}
 	return nowNs < l.HeartbeatNs+l.TTLNs
 }
@@ -1590,6 +1603,52 @@ func DecodeReplicationEntry(raw []byte) (ReplicationEntry, error) {
 		return ReplicationEntry{}, err
 	}
 	return e, nil
+}
+
+type ReplicationChainProof struct {
+	Seq         uint64
+	Term        uint64
+	HistoryID   [16]byte
+	PrevDigest  [32]byte
+	EntryDigest [32]byte
+}
+
+func EncodeReplicationChainProof(p ReplicationChainProof) ([]byte, error) {
+	w := newBinWriter(96)
+	w.u64(p.Seq)
+	w.u64(p.Term)
+	w.fixed16(p.HistoryID)
+	w.fixed32(p.PrevDigest)
+	w.fixed32(p.EntryDigest)
+	return EncodeEnvelope(KindReplChainProof, CurrentVersion, w.buf)
+}
+
+func DecodeReplicationChainProof(raw []byte) (ReplicationChainProof, error) {
+	payload, err := DecodeEnvelope(raw, KindReplChainProof, CurrentVersion)
+	if err != nil {
+		return ReplicationChainProof{}, err
+	}
+	r := newBinReader(payload)
+	var p ReplicationChainProof
+	if p.Seq, err = r.u64(); err != nil {
+		return ReplicationChainProof{}, err
+	}
+	if p.Term, err = r.u64(); err != nil {
+		return ReplicationChainProof{}, err
+	}
+	if p.HistoryID, err = r.fixed16(); err != nil {
+		return ReplicationChainProof{}, err
+	}
+	if p.PrevDigest, err = r.fixed32(); err != nil {
+		return ReplicationChainProof{}, err
+	}
+	if p.EntryDigest, err = r.fixed32(); err != nil {
+		return ReplicationChainProof{}, err
+	}
+	if err = r.finish(); err != nil {
+		return ReplicationChainProof{}, err
+	}
+	return p, nil
 }
 
 type ReplicationMeta struct {

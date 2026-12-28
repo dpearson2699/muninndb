@@ -176,17 +176,23 @@ func (s *cmdScratch) FlushTo(batch *pebble.Batch) ([]codec.ReplicationOp, error)
 			if err := batch.Set(op.Key, op.Value, nil); err != nil {
 				return nil, err
 			}
+			if prefix.ReplicatedKey(op.Key) {
+				replOps = append(replOps, op)
+			}
 		case codec.ReplOpDelete:
 			if err := batch.Delete(op.Key, nil); err != nil {
 				return nil, err
+			}
+			if prefix.ReplicatedKey(op.Key) {
+				replOps = append(replOps, op)
 			}
 		case codec.ReplOpDeleteRange:
 			if err := batch.DeleteRange(op.Key, op.EndKey, nil); err != nil {
 				return nil, err
 			}
-		}
-		if prefix.ReplicatedKey(op.Key) {
-			replOps = append(replOps, op)
+			if prefix.ValidateReplicatedRange(op.Key, op.EndKey) == nil {
+				replOps = append(replOps, op)
+			}
 		}
 	}
 	return replOps, nil
@@ -213,6 +219,11 @@ func (r *scratchLineageReader) GetHeader(id [16]byte) (*codec.HeaderV2, bool, er
 	}
 	h, err := codec.DecodeHeaderV2(raw)
 	return h, true, err
+}
+
+func (r *scratchLineageReader) IsHardDeleted(id [16]byte) (bool, error) {
+	_, found, err := r.scratch.Get(prefix.HardDeleteFenceKey(r.scope, id))
+	return found, err
 }
 
 func (r *scratchLineageReader) GetLineageMember(id [16]byte) (*codec.LineageMember, bool, error) {
@@ -281,21 +292,35 @@ func (r *scratchLineageReader) ListSupersedeDeclsByPred(predID [16]byte) ([]code
 }
 
 func (r *scratchLineageReader) ListSupersedeDeclsByLineage(lineageID [16]byte) ([]codec.SupersedeDecl, error) {
-	rng := prefix.VaultKindRange(prefix.VaultAuthoritative, r.scope, prefix.KindAuthSupersedeDecl)
-	kvs, err := r.scratch.ScanRange(rng.Lower, rng.Upper)
+	paths, err := r.ScanLineagePath(lineageID)
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[lineage.DeclKey]struct{}, len(paths))
 	var out []codec.SupersedeDecl
-	for _, kv := range kvs {
-		d, err := codec.DecodeSupersedeDecl(kv.Value)
+	for _, rec := range paths {
+		decls, err := r.ListSupersedeDeclsByPred(rec.MemberID)
 		if err != nil {
 			return nil, err
 		}
-		if d.LineageID == lineageID {
+		for _, d := range decls {
+			if d.LineageID != lineageID {
+				continue
+			}
+			dk := lineage.DeclKey{PredID: d.PredID, SuccID: d.SuccID}
+			if _, dup := seen[dk]; dup {
+				continue
+			}
+			seen[dk] = struct{}{}
 			out = append(out, d)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if c := bytes.Compare(out[i].PredID[:], out[j].PredID[:]); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(out[i].SuccID[:], out[j].SuccID[:]) < 0
+	})
 	return out, nil
 }
 

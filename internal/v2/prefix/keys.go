@@ -350,6 +350,10 @@ func DigestStateKey(scope Scope, id ID16, stage byte, spaceID Hash32) []byte {
 	return buf
 }
 
+func DigestStateEngramPrefix(scope Scope, id ID16) []byte {
+	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthDigestState), id[:]...)
+}
+
 func ProvenanceKey(scope Scope, id ID16, tsNs int64, seq uint64) []byte {
 	buf := make([]byte, 0, 50+ID16Len+8+8)
 	buf = append(buf, vaultKindPrefix(VaultAuthoritative, scope, KindAuthProvenance)...)
@@ -359,6 +363,10 @@ func ProvenanceKey(scope Scope, id ID16, tsNs int64, seq uint64) []byte {
 	var seqBuf [8]byte
 	binary.BigEndian.PutUint64(seqBuf[:], seq)
 	return append(buf, seqBuf[:]...)
+}
+
+func ProvenanceEngramPrefix(scope Scope, id ID16) []byte {
+	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthProvenance), id[:]...)
 }
 
 func AssocEdgeKey(scope Scope, src ID16, relType uint16, dst ID16) []byte {
@@ -515,6 +523,19 @@ func ParseCoOccurrenceKey(key []byte) (Scope, string, string, error) {
 
 func SpaceSpecKey(scope Scope, spaceID Hash32) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthSpaceSpec), spaceID[:]...)
+}
+
+func ParseSpaceSpecKey(key []byte) (Scope, Hash32, error) {
+	if len(key) != 50+Hash32Len || key[0] != VaultAuthoritative || key[49] != KindAuthSpaceSpec {
+		return Scope{}, Hash32{}, ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, Hash32{}, err
+	}
+	var spaceID Hash32
+	copy(spaceID[:], key[50:82])
+	return scope, spaceID, nil
 }
 
 func VectorKey(scope Scope, spaceID Hash32, id ID16) []byte {
@@ -847,6 +868,17 @@ func SpaceObligationKey(scope Scope, spaceID Hash32, id ID16) []byte {
 	buf = append(buf, vaultKindPrefix(VaultPrivateState, scope, KindPrivSpaceObligation)...)
 	buf = append(buf, spaceID[:]...)
 	return append(buf, id[:]...)
+}
+
+func WorkJobKey(scope Scope, stage byte, spaceID Hash32, id ID16, inputRev uint64) []byte {
+	buf := make([]byte, 0, 50+1+Hash32Len+ID16Len+8)
+	buf = append(buf, vaultKindPrefix(VaultPrivateState, scope, KindPrivWorkJob)...)
+	buf = append(buf, stage)
+	buf = append(buf, spaceID[:]...)
+	buf = append(buf, id[:]...)
+	var revBuf [8]byte
+	binary.BigEndian.PutUint64(revBuf[:], inputRev)
+	return append(buf, revBuf[:]...)
 }
 
 func HNSWGraphChunkKey(scope Scope, spaceID Hash32, gen uint64, chunk uint32) []byte {

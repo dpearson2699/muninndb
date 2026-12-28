@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/v2/work"
 )
@@ -59,6 +60,19 @@ func TestCausalDescendantsAndDeferredReporting(t *testing.T) {
 	if err := tr.Complete(child1); err != nil {
 		t.Fatalf("Complete(child1): %v", err)
 	}
+
+	blockCtx, blockCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, blockErr := tr.WaitIdle(blockCtx, t1)
+	blockCancel()
+	if !errors.Is(blockErr, context.DeadlineExceeded) {
+		t.Fatalf("WaitIdle(t1) returned early while grandChild1 remained active: err=%v", blockErr)
+	}
+	select {
+	case rep := <-waitDone:
+		t.Fatalf("background WaitIdle(t1) returned before grandChild1 completed: %+v", rep)
+	default:
+	}
+
 	childFinished.Store(true)
 	if err := tr.Complete(grandChild1); err != nil {
 		t.Fatalf("Complete(grandChild1): %v", err)
@@ -89,6 +103,12 @@ func TestCausalDescendantsAndDeferredReporting(t *testing.T) {
 		}
 		close(resumedDone)
 	}()
+	resumeBlockCtx, resumeBlockCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, resumeBlockErr := tr.WaitIdle(resumeBlockCtx, t1)
+	resumeBlockCancel()
+	if !errors.Is(resumeBlockErr, context.DeadlineExceeded) {
+		t.Fatalf("WaitIdle(t1) returned early while resumed deferredChild remained active: err=%v", resumeBlockErr)
+	}
 	if err := tr.Complete(deferredChild); err != nil {
 		t.Fatalf("Complete(deferredChild): %v", err)
 	}
@@ -122,7 +142,11 @@ func TestWaitIdleConcurrentRaceDeterminism(t *testing.T) {
 	tr := work.NewTracker()
 	const roots = 200
 	var completed atomic.Int64
+	var lastGrandDone atomic.Bool
 	var wg sync.WaitGroup
+
+	holdLast := make(chan struct{})
+	lastReady := make(chan struct{})
 
 	tickets := make([]work.Ticket, roots)
 	for i := 0; i < roots; i++ {
@@ -153,15 +177,33 @@ func TestWaitIdleConcurrentRaceDeterminism(t *testing.T) {
 				_ = tr.Defer(tk, work.DeferFutureTimer)
 				return
 			}
+			if idx == roots-1 {
+				close(lastReady)
+				<-holdLast
+				lastGrandDone.Store(true)
+			}
 			completed.Add(1)
 			_ = tr.Complete(tk)
 		}(grand, i)
 	}
 
+	<-lastReady
 	last := tickets[roots-1]
+
+	blockCtx, blockCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, blockErr := tr.WaitIdle(blockCtx, last)
+	blockCancel()
+	if !errors.Is(blockErr, context.DeadlineExceeded) {
+		t.Fatalf("WaitIdle(last) returned before final runnable grandchild completed: err=%v", blockErr)
+	}
+
+	close(holdLast)
 	rep, err := tr.WaitIdle(context.Background(), last)
 	if err != nil {
 		t.Fatalf("WaitIdle(last): %v", err)
+	}
+	if !lastGrandDone.Load() {
+		t.Fatalf("WaitIdle(last) returned before last runnable grandchild finished")
 	}
 	wg.Wait()
 

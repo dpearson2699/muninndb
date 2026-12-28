@@ -471,4 +471,62 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 	if got, err := codec.DecodeNodeRoot(b); err != nil || got != nr {
 		t.Fatalf("NodeRoot mismatch: %+v (%v)", got, err)
 	}
+
+	ds := codec.DigestState{Stage: 1, InputRev: 2, StageRev: 3, Status: 1, UpdatedAtNs: 500, ProviderGen: 4, ClaimToken: "claim-7", LeaderTerm: 9, Detail: "ok"}
+	b, err = codec.EncodeDigestState(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := codec.DecodeDigestState(b); err != nil || got != ds {
+		t.Fatalf("DigestState mismatch: %+v (%v)", got, err)
+	}
+
+	prov := codec.ProvenanceRecord{Event: "fork_decl_withdrawn", LineageID: [16]byte{1}, PredID: [16]byte{2}, SuccID: [16]byte{3}, Actor: "operator", RecordedAtNs: 999, Detail: "unlink"}
+	b, err = codec.EncodeProvenance(prov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := codec.DecodeProvenance(b); err != nil || got != prov {
+		t.Fatalf("ProvenanceRecord mismatch: %+v (%v)", got, err)
+	}
+
+	job := codec.WorkJob{Stage: 2, SpaceID: [32]byte{5}, EngramID: [16]byte{6}, InputRev: 3, ClaimToken: "tok-1", ProviderGen: 2, LeaderTerm: 4, ClaimedAtNs: 1234}
+	b, err = codec.EncodeWorkJob(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := codec.DecodeWorkJob(b); err != nil || got != job {
+		t.Fatalf("WorkJob mismatch: %+v (%v)", got, err)
+	}
+
+	cp := codec.ReplicationChainProof{Seq: 12, Term: 3, HistoryID: [16]byte{7}, PrevDigest: [32]byte{8}, EntryDigest: [32]byte{9}}
+	b, err = codec.EncodeReplicationChainProof(cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := codec.DecodeReplicationChainProof(b); err != nil || got != cp {
+		t.Fatalf("ReplicationChainProof mismatch: %+v (%v)", got, err)
+	}
+
+	if err := codec.ValidateEnvelope(b); err != nil {
+		t.Fatalf("ValidateEnvelope valid failed: %v", err)
+	}
+	if err := codec.ValidateEnvelope([]byte("raw-non-m2-bytes")); err == nil {
+		t.Fatalf("ValidateEnvelope must reject non-M2 bytes")
+	}
+	badKind, _ := codec.EncodeEnvelope(0xFE, codec.CurrentVersion, nil)
+	if err := codec.ValidateEnvelope(badKind); !errors.Is(err, codec.ErrPrefixKindMismatch) {
+		t.Fatalf("ValidateEnvelope unregistered kind: got %v, want ErrPrefixKindMismatch", err)
+	}
+
+	overflowLease := codec.AdvisoryLease{Owner: "agent-a", HeartbeatNs: 100, TTLNs: math.MaxInt64}
+	if !overflowLease.Live(200) {
+		t.Fatalf("P2-13: lease with MaxInt64 TTL must remain live at now=200 (must not wrap negative)")
+	}
+	if !overflowLease.Live(math.MaxInt64) {
+		t.Fatalf("P2-13: lease with Heartbeat=100 + MaxInt64 TTL must remain live at MaxInt64")
+	}
+	if overflowLease.ExpiresAtNs() != math.MaxInt64 {
+		t.Fatalf("ExpiresAtNs overflow must saturate to MaxInt64, got %d", overflowLease.ExpiresAtNs())
+	}
 }

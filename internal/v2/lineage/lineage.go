@@ -21,6 +21,7 @@ var (
 	ErrInvalidAction          = errors.New("lineage: invalid resolve fork action")
 	ErrMissingRetireConsent   = errors.New("lineage: retire_other requires explicit consent for all unchosen branches")
 	ErrInvalidRequest         = errors.New("lineage: invalid declaration request")
+	ErrIdentityConflict       = errors.New("lineage: successor identity already exists or is hard-deleted")
 )
 
 type SupersededError struct {
@@ -176,6 +177,7 @@ type DeclKey struct {
 type StoreReader interface {
 	LeaseLookup
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
+	IsHardDeleted(id [16]byte) (bool, error)
 	GetLineageMember(id [16]byte) (*codec.LineageMember, bool, error)
 	GetLineageHead(lineageID [16]byte) (*codec.LineageHead, bool, error)
 	GetLineageConflict(lineageID [16]byte) (*codec.LineageConflict, bool, error)
@@ -250,8 +252,19 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 		seenPreds[pred] = struct{}{}
 	}
 
+	if hardDeleted, err := r.IsHardDeleted(req.SuccessorID); err != nil {
+		return Plan{}, err
+	} else if hardDeleted {
+		return Plan{}, ErrIdentityConflict
+	}
+
 	var succHeader *codec.HeaderV2
 	if req.SuccessorHeader != nil {
+		if _, exists, err := r.GetHeader(req.SuccessorID); err != nil {
+			return Plan{}, err
+		} else if exists {
+			return Plan{}, ErrIdentityConflict
+		}
 		succHeader = req.SuccessorHeader
 	} else {
 		h, found, err := r.GetHeader(req.SuccessorID)
@@ -293,6 +306,11 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 	predHeads := make(map[[16]byte]*codec.LineageHead)
 
 	for _, pred := range req.PredecessorIDs {
+		if hardDeleted, err := r.IsHardDeleted(pred); err != nil {
+			return Plan{}, err
+		} else if hardDeleted {
+			return Plan{}, ErrTargetNotFound
+		}
 		if req.Kind == codec.SupersedeKindLink {
 			if existing, ok, err := r.GetSupersedeDecl(pred, req.SuccessorID); err != nil {
 				return Plan{}, err
@@ -955,39 +973,62 @@ func planResolveForkRetireOther(
 		return Plan{}, ErrMissingRetireConsent
 	}
 
-	retireConsent := make(map[[16]byte]bool, len(req.RetireBranchIDs))
-	for _, id := range req.RetireBranchIDs {
-		if id == zeroID {
-			return Plan{}, ErrInvalidRequest
-		}
-		if id == req.KeepBranchID {
-			return Plan{}, ErrInvalidRequest
-		}
-		retireConsent[id] = true
-	}
-
+	memberSet := collectMembers(oldPaths, allDecls)
+	eligibleRivals := make(map[[16]byte]bool, len(conflict.BranchIDs))
 	keepKnown := false
 	for _, b := range conflict.BranchIDs {
+		if !memberSet[b] {
+			return Plan{}, ErrInvalidRequest
+		}
 		if b == req.KeepBranchID {
 			keepKnown = true
 			continue
 		}
+		eligibleRivals[b] = true
+	}
+	if !keepKnown || len(eligibleRivals) == 0 {
+		return Plan{}, ErrInvalidRequest
+	}
+
+	retireConsent := make(map[[16]byte]bool, len(req.RetireBranchIDs))
+	for _, id := range req.RetireBranchIDs {
+		if id == zeroID || id == req.KeepBranchID || !eligibleRivals[id] || retireConsent[id] {
+			return Plan{}, ErrInvalidRequest
+		}
+		retireConsent[id] = true
+	}
+	for b := range eligibleRivals {
 		if !retireConsent[b] {
 			return Plan{}, ErrMissingRetireConsent
 		}
 	}
-	if !keepKnown {
-		return Plan{}, ErrInvalidRequest
-	}
 
 	fwd := make(map[[16]byte][][16]byte)
+	rev := make(map[[16]byte][][16]byte)
 	for _, d := range allDecls {
 		fwd[d.PredID] = append(fwd[d.PredID], d.SuccID)
+		rev[d.SuccID] = append(rev[d.SuccID], d.PredID)
+	}
+
+	keepProtected := map[[16]byte]bool{req.KeepBranchID: true}
+	ancQ := [][16]byte{req.KeepBranchID}
+	for len(ancQ) > 0 {
+		cur := ancQ[0]
+		ancQ = ancQ[1:]
+		for _, p := range rev[cur] {
+			if !keepProtected[p] {
+				keepProtected[p] = true
+				ancQ = append(ancQ, p)
+			}
+		}
 	}
 
 	retiredSet := make(map[[16]byte]bool)
 	queue := make([][16]byte, 0, len(req.RetireBranchIDs))
 	for id := range retireConsent {
+		if keepProtected[id] {
+			return Plan{}, ErrInvalidRequest
+		}
 		retiredSet[id] = true
 		queue = append(queue, id)
 	}
@@ -995,7 +1036,7 @@ func planResolveForkRetireOther(
 		cur := queue[0]
 		queue = queue[1:]
 		for _, nxt := range fwd[cur] {
-			if nxt == req.KeepBranchID || retiredSet[nxt] {
+			if !memberSet[nxt] || keepProtected[nxt] || retiredSet[nxt] {
 				continue
 			}
 			retiredSet[nxt] = true
@@ -1013,7 +1054,6 @@ func planResolveForkRetireOther(
 		}
 	}
 
-	memberSet := collectMembers(oldPaths, allDecls)
 	keptMembers := make(map[[16]byte]bool, len(memberSet))
 	for id := range memberSet {
 		if !retiredSet[id] {

@@ -44,7 +44,7 @@ func (v *pinnedView) Policy() policy.Resolved   { return v.grant.Resolved() }
 
 func (v *pinnedView) Close() error {
 	if v.closed.CompareAndSwap(false, true) {
-		v.store.releaseRoot(v.root)
+		return v.store.releaseRoot(v.root)
 	}
 	return nil
 }
@@ -208,6 +208,35 @@ func (m *viewMemories) GetDigestState(id [16]byte, stage uint8, spaceID [32]byte
 	return ds, decErr == nil, decErr
 }
 
+func (m *viewMemories) ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error) {
+	lo := prefix.ProvenanceEngramPrefix(m.scope, id)
+	it, err := m.root.snap.NewIter(&pebble.IterOptions{
+		LowerBound: lo,
+		UpperBound: prefix.PrefixUpperBound(lo),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []codec.ProvenanceRecord
+	for it.First(); it.Valid(); it.Next() {
+		rec, decErr := codec.DecodeProvenance(it.Value())
+		if decErr != nil {
+			_ = it.Close()
+			return nil, decErr
+		}
+		out = append(out, rec)
+	}
+	iterErr := it.Error()
+	closeErr := it.Close()
+	if iterErr != nil {
+		return nil, iterErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return out, nil
+}
+
 func (m *viewMemories) IsRetired(id [16]byte) (bool, error) {
 	return (*pinnedView)(m).isRetiredByID(id)
 }
@@ -291,6 +320,10 @@ func (l *viewLineage) GetLease(id [16]byte) (codec.AdvisoryLease, bool, error) {
 
 func (l *viewLineage) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error) {
 	return (*viewMemories)(l).GetHeader(id)
+}
+
+func (l *viewLineage) IsHardDeleted(id [16]byte) (bool, error) {
+	return (*viewMemories)(l).IsHardDeleted(id)
 }
 
 func (l *viewLineage) GetLineageMember(id [16]byte) (*codec.LineageMember, bool, error) {
@@ -399,33 +432,35 @@ func (l *viewLineage) ListSupersedeDeclsByPred(predID [16]byte) ([]codec.Superse
 }
 
 func (l *viewLineage) ListSupersedeDeclsByLineage(lineageID [16]byte) ([]codec.SupersedeDecl, error) {
-	rng := prefix.VaultKindRange(prefix.VaultAuthoritative, l.scope, prefix.KindAuthSupersedeDecl)
-	it, err := l.root.snap.NewIter(&pebble.IterOptions{
-		LowerBound: rng.Lower,
-		UpperBound: rng.Upper,
-	})
+	paths, err := l.ScanPath(lineageID)
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[lineage.DeclKey]struct{}, len(paths))
 	var out []codec.SupersedeDecl
-	for it.First(); it.Valid(); it.Next() {
-		d, err := codec.DecodeSupersedeDecl(it.Value())
+	for _, rec := range paths {
+		decls, err := l.ListSupersedeDeclsByPred(rec.MemberID)
 		if err != nil {
-			it.Close()
 			return nil, err
 		}
-		if d.LineageID == lineageID {
+		for _, d := range decls {
+			if d.LineageID != lineageID {
+				continue
+			}
+			dk := lineage.DeclKey{PredID: d.PredID, SuccID: d.SuccID}
+			if _, dup := seen[dk]; dup {
+				continue
+			}
+			seen[dk] = struct{}{}
 			out = append(out, d)
 		}
 	}
-	iterErr := it.Error()
-	closeErr := it.Close()
-	if iterErr != nil {
-		return nil, iterErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
+	sort.Slice(out, func(i, j int) bool {
+		if c := bytes.Compare(out[i].PredID[:], out[j].PredID[:]); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(out[i].SuccID[:], out[j].SuccID[:]) < 0
+	})
 	return out, nil
 }
 
@@ -694,6 +729,19 @@ func (k *viewKeywords) DocLedger(id [16]byte) (codec.FTSDocLedger, bool, error) 
 
 type viewVectors pinnedView
 
+func (v *viewVectors) GetSpaceSpec(spaceID [32]byte) (codec.SpaceSpec, bool, error) {
+	raw, closer, err := v.root.snap.Get(prefix.SpaceSpecKey(v.scope, spaceID))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return codec.SpaceSpec{}, false, nil
+	}
+	if err != nil {
+		return codec.SpaceSpec{}, false, err
+	}
+	spec, decErr := codec.DecodeSpaceSpec(raw)
+	closer.Close()
+	return spec, decErr == nil, decErr
+}
+
 func (v *viewVectors) GetVector(spaceID [32]byte, id [16]byte) (codec.Vector, bool, error) {
 	raw, closer, err := v.root.snap.Get(prefix.VectorKey(v.scope, spaceID, id))
 	if errors.Is(err, pebble.ErrNotFound) {
@@ -711,6 +759,11 @@ func (v *viewVectors) ExactSearch(spaceID [32]byte, query []float32, topK int, s
 	if len(query) == 0 || len(query) > 65535 {
 		return nil, nil, codec.ErrInvalidVector
 	}
+	if spec, found, err := v.GetSpaceSpec(spaceID); err != nil {
+		return nil, nil, err
+	} else if found && int(spec.Dim) != len(query) {
+		return nil, nil, ErrDimensionMismatch
+	}
 	qNorm, err := normalizeFloat32(query)
 	if err != nil {
 		return nil, nil, err
@@ -725,7 +778,11 @@ func (v *viewVectors) ExactSearch(spaceID [32]byte, query []float32, topK int, s
 		return nil, nil, err
 	}
 
-	var scored []ScoredID
+	type scoredCandidate struct {
+		scored  ScoredID
+		retired bool
+	}
+	var candidates []scoredCandidate
 	for it.First(); it.Valid(); it.Next() {
 		_, _, id, parseErr := prefix.ParseVectorKey(it.Key())
 		if parseErr != nil {
@@ -733,10 +790,19 @@ func (v *viewVectors) ExactSearch(spaceID [32]byte, query []float32, topK int, s
 		}
 		vec, decErr := codec.DecodeVector(it.Value())
 		if decErr != nil {
-			it.Close()
+			_ = it.Close()
 			return nil, nil, decErr
 		}
 		if int(vec.Dim) != len(qNorm) {
+			_ = it.Close()
+			return nil, nil, ErrDimensionMismatch
+		}
+		hdr, found, hdrErr := (*viewMemories)(v).GetHeader(id)
+		if hdrErr != nil {
+			_ = it.Close()
+			return nil, nil, hdrErr
+		}
+		if !found || vec.InputRev != hdr.InputRev {
 			continue
 		}
 		f32 := vec.ToFloat32()
@@ -744,7 +810,10 @@ func (v *viewVectors) ExactSearch(spaceID [32]byte, query []float32, topK int, s
 		if !ok {
 			continue
 		}
-		scored = append(scored, ScoredID{ID: id, Score: sim})
+		candidates = append(candidates, scoredCandidate{
+			scored:  ScoredID{ID: id, Score: sim},
+			retired: (*pinnedView)(v).isRetiredByOrdinal(hdr.DenseOrdinal),
+		})
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
@@ -755,22 +824,29 @@ func (v *viewVectors) ExactSearch(spaceID [32]byte, query []float32, topK int, s
 		return nil, nil, closeErr
 	}
 
-	sortScoredIDs(scored)
-
 	if !filterRetired {
-		if topK > 0 && len(scored) > topK {
-			scored = scored[:topK]
+		out := make([]ScoredID, len(candidates))
+		for i, c := range candidates {
+			out[i] = c.scored
 		}
-		return scored, nil, nil
+		sortScoredIDs(out)
+		if topK > 0 && len(out) > topK {
+			out = out[:topK]
+		}
+		return out, nil, nil
 	}
 
+	scoredAll := make([]ScoredID, len(candidates))
+	retiredMap := make(map[[16]byte]bool, len(candidates))
+	for i, c := range candidates {
+		scoredAll[i] = c.scored
+		retiredMap[c.scored.ID] = c.retired
+	}
+	sortScoredIDs(scoredAll)
+
 	var live, shadows []ScoredID
-	for _, r := range scored {
-		isRet, err := (*pinnedView)(v).isRetiredByID(r.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		if isRet {
+	for _, r := range scoredAll {
+		if retiredMap[r.ID] {
 			if len(shadows) < shadowBudget {
 				shadows = append(shadows, r)
 			}

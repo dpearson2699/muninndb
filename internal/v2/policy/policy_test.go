@@ -28,23 +28,40 @@ func TestZeroGrantAndPeerGrantAlwaysDeny(t *testing.T) {
 		t.Fatalf("empty peer ID must fail: %v", err)
 	}
 	pg, err := policy.IssuePeerGrant("peer-1", 2, [16]byte{1})
-	if err != nil || !pg.Valid() || pg.PeerID() != "peer-1" || pg.Term() != 2 {
+	if err != nil || !pg.Valid() || pg.PeerID() != "peer-1" || pg.Term() != 2 || !pg.LiveAt(100) {
 		t.Fatalf("valid PeerGrant failed: %+v (%v)", pg, err)
+	}
+	alive := true
+	pgAuth, err := policy.IssuePeerGrantWithAuthority("peer-1", 2, [16]byte{1}, 500, func(int64) bool { return alive })
+	if err != nil || !pgAuth.LiveAt(499) || pgAuth.LiveAt(500) {
+		t.Fatalf("PeerGrant authority expiry failed: %+v (%v)", pgAuth, err)
+	}
+	alive = false
+	if pgAuth.LiveAt(100) {
+		t.Fatalf("PeerGrant liveCheck=false must deny")
 	}
 }
 
 func TestGrantModeMatrixAndManualClock(t *testing.T) {
 	ds := [16]byte{1}
 	vid := [16]byte{2}
+	inc := [16]byte{3}
 	clock := policy.NewManualClock(1000)
 
-	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeObserve, DatasetID: ds, VaultID: vid, OpClass: policy.OpAppend}); !errors.Is(err, policy.ErrPermissionDenied) {
+	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeFull, DatasetID: ds, VaultID: vid, OpClass: policy.OpMutate}); !errors.Is(err, policy.ErrInvalidGrant) {
+		t.Fatalf("P2-1: vault-scoped grant without incarnation must be rejected, got %v", err)
+	}
+	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeAdmin, DatasetID: ds, OpClass: policy.OpAdmin}); err != nil {
+		t.Fatalf("dataset-level admin grant (VaultID=0) must succeed: %v", err)
+	}
+
+	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeObserve, DatasetID: ds, VaultID: vid, Incarnation: inc, OpClass: policy.OpAppend}); !errors.Is(err, policy.ErrPermissionDenied) {
 		t.Fatalf("Observe mode must not issue OpAppend, got %v", err)
 	}
-	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeAppend, DatasetID: ds, VaultID: vid, OpClass: policy.OpMutate}); !errors.Is(err, policy.ErrPermissionDenied) {
+	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeAppend, DatasetID: ds, VaultID: vid, Incarnation: inc, OpClass: policy.OpMutate}); !errors.Is(err, policy.ErrPermissionDenied) {
 		t.Fatalf("Append mode must not issue OpMutate, got %v", err)
 	}
-	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeWrite, DatasetID: ds, VaultID: vid, OpClass: policy.OpRead}); !errors.Is(err, policy.ErrPermissionDenied) {
+	if _, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeWrite, DatasetID: ds, VaultID: vid, Incarnation: inc, OpClass: policy.OpRead}); !errors.Is(err, policy.ErrPermissionDenied) {
 		t.Fatalf("Write mode must not issue OpRead, got %v", err)
 	}
 
@@ -53,6 +70,7 @@ func TestGrantModeMatrixAndManualClock(t *testing.T) {
 		Mode:        policy.ModeFull,
 		DatasetID:   ds,
 		VaultID:     vid,
+		Incarnation: inc,
 		OpClass:     policy.OpMutate,
 		HasExpiry:   true,
 		ExpiresAtNs: clock.NowUnixNano() + int64(time.Second),
