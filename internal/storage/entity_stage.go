@@ -23,6 +23,10 @@ type EntityStage struct {
 func (ps *PebbleStore) ApplyEntityStage(ctx context.Context, ws [8]byte, id ULID, stage EntityStage) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
+	return ps.ApplyEntityStageLocked(ctx, ws, id, stage)
+}
+
+func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, id ULID, stage EntityStage) error {
 	if err := ps.RequireEngram(ws, id); err != nil {
 		return err
 	}

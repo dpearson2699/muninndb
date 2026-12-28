@@ -173,7 +173,15 @@ func (w *RESTEngineWrapper) GetSession(ctx context.Context, req *GetSessionReque
 	if offset < 0 {
 		offset = 0
 	}
-	res, err := w.engine.SessionPaged(ctx, req.Vault, req.Since, offset, limit)
+	var before *storage.ULID
+	if req.Before != "" {
+		u, err := storage.ParseULID(req.Before)
+		if err != nil {
+			return nil, fmt.Errorf("invalid 'before' cursor: %w", err)
+		}
+		before = &u
+	}
+	res, err := w.engine.SessionPagedBefore(ctx, req.Vault, req.Since, before, offset, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -185,12 +193,23 @@ func (w *RESTEngineWrapper) GetSession(ctx context.Context, req *GetSessionReque
 			CreatedAt: wr.At.Unix(),
 		})
 	}
+	truncated := offset+len(entries) < res.Total
+	nextBefore := ""
+	if truncated && len(entries) > 0 {
+		nextBefore = entries[len(entries)-1].ID
+	}
 	return &GetSessionResponse{
-		Entries: entries,
-		Total:   res.Total,
-		Offset:  offset,
-		Limit:   limit,
+		Entries:    entries,
+		Total:      res.Total,
+		Offset:     offset,
+		Limit:      limit,
+		Truncated:  truncated,
+		NextBefore: nextBefore,
 	}, nil
+}
+
+func (w *RESTEngineWrapper) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, limit int) (*engine.EntityTimeline, error) {
+	return w.engine.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, limit)
 }
 
 func (w *RESTEngineWrapper) GetActivityCounts(ctx context.Context, req *ActivityCountsRequest) (*ActivityCountsResponse, error) {

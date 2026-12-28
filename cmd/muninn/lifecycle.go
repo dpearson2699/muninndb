@@ -1,15 +1,198 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+const (
+	defaultDaemonStartupTimeout   = 15 * time.Second
+	defaultDaemonMigratingTimeout = 6 * time.Hour
+	defaultDaemonPollInterval     = 200 * time.Millisecond
+)
+
+var errDaemonExitedEarly = errors.New("daemon exited before becoming ready")
+
+type healthProbeResult struct {
+	ready     bool
+	migrating bool
+	status    string
+	phase     string
+}
+
+type daemonReadyOptions struct {
+	healthURL        string
+	startupTimeout   time.Duration
+	migratingTimeout time.Duration
+	pollInterval     time.Duration
+	probeFn          func(string) healthProbeResult
+	onMigrating      func(string)
+	nowFn            func() time.Time
+}
+
+func daemonMigratingTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("MUNINN_MIGRATION_WAIT_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultDaemonMigratingTimeout
+}
+
+func probeDaemonHealthOnce(u string, insecure bool) (healthProbeResult, error) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	if insecure {
+		client.Transport = insecureLoopbackTransport
+		client.CheckRedirect = loopbackOnlyRedirect
+	}
+	resp, err := client.Get(u)
+	if err != nil {
+		return healthProbeResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return healthProbeResult{}, nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	var payload struct {
+		Status string `json:"status"`
+		Phase  string `json:"phase"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &payload) == nil && payload.Status != "" {
+		status := strings.ToLower(strings.TrimSpace(payload.Status))
+		switch status {
+		case "migrating":
+			return healthProbeResult{migrating: true, status: status, phase: payload.Phase}, nil
+		case "initializing", "starting", "unhealthy", "error":
+			return healthProbeResult{status: status, phase: payload.Phase}, nil
+		case "ok", "ready", "healthy":
+			return healthProbeResult{ready: true, status: status}, nil
+		default:
+			return healthProbeResult{status: status, phase: payload.Phase}, nil
+		}
+	}
+	return healthProbeResult{ready: true, status: "ok"}, nil
+}
+
+func probeDaemonHealth(u string) healthProbeResult {
+	switch {
+	case strings.HasPrefix(u, "https://"):
+		res, _ := probeDaemonHealthOnce(u, isLoopbackURL(u))
+		return res
+	case strings.HasPrefix(u, "http://"):
+		res, err := probeDaemonHealthOnce(u, false)
+		if err == nil && (res.ready || res.migrating || res.status != "") {
+			return res
+		}
+		httpsURL := "https://" + strings.TrimPrefix(u, "http://")
+		res, _ = probeDaemonHealthOnce(httpsURL, isLoopbackURL(httpsURL))
+		return res
+	default:
+		res, _ := probeDaemonHealthOnce(u, false)
+		return res
+	}
+}
+
+func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-chan error, isAlive func() bool) error {
+	if opts.startupTimeout <= 0 {
+		opts.startupTimeout = defaultDaemonStartupTimeout
+	}
+	if opts.migratingTimeout <= 0 {
+		opts.migratingTimeout = defaultDaemonMigratingTimeout
+	}
+	if opts.pollInterval <= 0 {
+		opts.pollInterval = defaultDaemonPollInterval
+	}
+	if opts.probeFn == nil {
+		opts.probeFn = probeDaemonHealth
+	}
+	nowFn := opts.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	startupDeadline := nowFn().Add(opts.startupTimeout)
+	var migratingDeadline time.Time
+	lastPhase := ""
+	reportedMigrating := false
+
+	checkExited := func() error {
+		select {
+		case err := <-exitCh:
+			if err != nil {
+				return fmt.Errorf("%w: %v", errDaemonExitedEarly, err)
+			}
+			return fmt.Errorf("%w: exited with status 0", errDaemonExitedEarly)
+		default:
+		}
+		if isAlive != nil && !isAlive() {
+			return errDaemonExitedEarly
+		}
+		return nil
+	}
+
+	for {
+		if err := checkExited(); err != nil {
+			return err
+		}
+
+		res := opts.probeFn(opts.healthURL)
+		if err := checkExited(); err != nil {
+			return err
+		}
+
+		if res.ready {
+			return nil
+		}
+
+		now := nowFn()
+		if res.migrating {
+			if migratingDeadline.IsZero() {
+				migratingDeadline = now.Add(opts.migratingTimeout)
+			}
+			if opts.onMigrating != nil && (!reportedMigrating || res.phase != lastPhase) {
+				reportedMigrating = true
+				lastPhase = res.phase
+				opts.onMigrating(res.phase)
+			}
+			if !now.Before(migratingDeadline) {
+				return fmt.Errorf("daemon still migrating after %v", opts.migratingTimeout)
+			}
+		} else {
+			deadline := startupDeadline
+			if !migratingDeadline.IsZero() {
+				deadline = migratingDeadline
+			}
+			if !now.Before(deadline) {
+				return fmt.Errorf("health check timed out")
+			}
+		}
+
+		timer := time.NewTimer(opts.pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case err := <-exitCh:
+			timer.Stop()
+			if err != nil {
+				return fmt.Errorf("%w: %v", errDaemonExitedEarly, err)
+			}
+			return fmt.Errorf("%w: exited with status 0", errDaemonExitedEarly)
+		case <-timer.C:
+		}
+	}
+}
 
 // parseExplicitFlag scans osArgs for an explicit --name value or --name=value
 // occurrence and returns the value. Returns "" if the flag is not present.
@@ -230,30 +413,46 @@ func runStart(webEnabled bool) error {
 		fmt.Fprintf(os.Stderr, "warning: could not write PID file: %v\n", err)
 	}
 
-	// Wait for health check (up to 5s).
-	// Use the actual MCP port from daemon args — may differ from defaultMCPPort
-	// when the user passed --mcp-addr. probeHealth's http→https retry makes the
-	// poll succeed against a TLS deployment with no MUNINNDB_MCP_URL set, so
-	// `muninn start` no longer times out (and boot-loops) under TLS.
+	exitCh := make(chan error, 1)
+	go func() {
+		exitCh <- cmd.Wait()
+	}()
+
 	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPortFromArgs(args)) + "/mcp/health"
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
-		if up, _, _ := probeHealth(mcpHealthURL); up {
-			fmt.Printf("muninn started (pid %d)\n", cmd.Process.Pid)
-			fmt.Println()
-			printStatusDisplay(true)
-			fmt.Println()
-			return nil
-		}
+	readyErr := waitForDaemonReady(context.Background(), daemonReadyOptions{
+		healthURL:        mcpHealthURL,
+		startupTimeout:   defaultDaemonStartupTimeout,
+		migratingTimeout: daemonMigratingTimeout(),
+		pollInterval:     defaultDaemonPollInterval,
+		onMigrating: func(phase string) {
+			if phase != "" {
+				fmt.Printf("muninn migrating database (phase: %s)...\n", phase)
+			} else {
+				fmt.Println("muninn migrating database...")
+			}
+		},
+	}, exitCh, func() bool {
+		return probeProcess(cmd.Process.Pid) != processDead
+	})
+	if readyErr == nil {
+		fmt.Printf("muninn started (pid %d)\n", cmd.Process.Pid)
+		fmt.Println()
+		printStatusDisplay(true)
+		fmt.Println()
+		return nil
 	}
-	fmt.Fprintln(os.Stderr, "muninn started but health check timed out")
+	if errors.Is(readyErr, errDaemonExitedEarly) {
+		_ = os.Remove(pidPath)
+		fmt.Fprintf(os.Stderr, "muninn exited before becoming ready: %v\n", readyErr)
+	} else {
+		fmt.Fprintf(os.Stderr, "muninn started but readiness check failed: %v\n", readyErr)
+	}
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "  Last log entries:")
 	printLastN(logFilePath(), 20, "")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "  For more detail: muninn logs")
-	return fmt.Errorf("health check timed out")
+	return readyErr
 }
 
 // removeSidecars deletes the PID file and the address file that the daemon

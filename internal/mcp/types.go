@@ -423,18 +423,13 @@ type PluginStatusSummary struct {
 }
 
 type SessionEntry struct {
-	ID        string    `json:"id"`
-	Concept   string    `json:"concept"`
-	CreatedAt time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	Concept         string    `json:"concept"`
+	CreatedAt       time.Time `json:"created_at"`
+	TruncatedFields []string  `json:"truncated_fields,omitempty"`
+	Continuation    string    `json:"continuation,omitempty"`
 }
 
-// SessionSummary is the muninn_session response. Writes are live memories
-// (soft-deleted ones excluded) created since Since, NEWEST first, one page of
-// them: Total counts the whole window, Returned this page, and Truncated is
-// true whenever Offset+Returned < Total — so a partial list never reads as the
-// complete answer.
-// SessionRequest is one muninn_session page request. Before (exclusive, an
-// engram ID) is the stable cursor: pass the previous page's NextBefore.
 type SessionRequest struct {
 	Since  time.Time
 	Before string
@@ -443,21 +438,16 @@ type SessionRequest struct {
 }
 
 type SessionSummary struct {
-	Writes []SessionEntry `json:"writes"`
-	// Activations counts recalls since Since that returned at least one result
-	// (read-only recalls and empty recalls leave no record; records are kept 90
-	// days). It is a measured count, not every recall call.
-	Activations int       `json:"activations"`
-	Since       time.Time `json:"since"`
-	Total       int       `json:"total"`
-	Returned    int       `json:"returned"`
-	Truncated   bool      `json:"truncated"`
-	Offset      int       `json:"offset"`
-	Limit       int       `json:"limit"`
-	// NextBefore is the ID of the last write returned, set when more remain:
-	// pass it as `before` (with the same since) for the next page. Unlike
-	// offset it is stable when new writes land between page requests.
-	NextBefore string `json:"next_before,omitempty"`
+	Writes      []SessionEntry `json:"writes"`
+	Activations int            `json:"activations"`
+	Since       time.Time      `json:"since"`
+	Total       int            `json:"total"`
+	Returned    int            `json:"returned"`
+	Truncated   bool           `json:"truncated"`
+	Offset      int            `json:"offset"`
+	Limit       int            `json:"limit"`
+	NextBefore  string         `json:"next_before,omitempty"`
+	NextCursor  string         `json:"next_cursor,omitempty"`
 }
 
 type ConsolidateResult struct {
@@ -484,12 +474,12 @@ type TraverseRequest struct {
 	FollowEntities bool
 }
 
-// TraverseResult is the output of a BFS graph traversal.
 type TraverseResult struct {
 	Nodes          []TraversalNode `json:"nodes"`
 	Edges          []TraversalEdge `json:"edges"`
 	TotalReachable int             `json:"total_reachable"`
 	QueryMs        float64         `json:"query_ms"`
+	Notes          []string        `json:"notes,omitempty"`
 }
 
 // TraversalNode is a single node returned in a traversal.
@@ -588,16 +578,18 @@ type RetryEnrichResult struct {
 
 // EnrichmentCandidate is one memory returned for agent-managed enrichment.
 type EnrichmentCandidate struct {
-	ID            string          `json:"id"`
-	Concept       string          `json:"concept"`
-	Content       string          `json:"content"`
-	Summary       string          `json:"summary,omitempty"`
-	MemoryType    string          `json:"memory_type,omitempty"`
-	TypeLabel     string          `json:"type_label,omitempty"`
-	CreatedAt     string          `json:"created_at"`
-	UpdatedAt     string          `json:"updated_at"`
-	MissingStages []string        `json:"missing_stages"`
-	DigestFlags   map[string]bool `json:"digest_flags"`
+	ID            string            `json:"id"`
+	Concept       string            `json:"concept"`
+	Content       string            `json:"content"`
+	Summary       string            `json:"summary,omitempty"`
+	MemoryType    string            `json:"memory_type,omitempty"`
+	TypeLabel     string            `json:"type_label,omitempty"`
+	CreatedAt     string            `json:"created_at"`
+	UpdatedAt     string            `json:"updated_at"`
+	MissingStages []string          `json:"missing_stages"`
+	DigestFlags   map[string]bool   `json:"digest_flags"`
+	InputRev      uint64            `json:"input_rev,omitempty"`
+	StageRevs     map[string]uint64 `json:"stage_revs,omitempty"`
 }
 
 // EnrichmentCandidatesResult is returned by muninn_get_enrichment_candidates.
@@ -623,10 +615,11 @@ type ApplyEnrichmentRelationship struct {
 	Weight     float32 `json:"weight,omitempty"`
 }
 
-// ApplyEnrichmentRequest contains explicit enrichment output from an MCP agent.
 type ApplyEnrichmentRequest struct {
 	ID                string                        `json:"id"`
-	ExpectedUpdatedAt string                        `json:"expected_updated_at"`
+	ExpectedUpdatedAt string                        `json:"expected_updated_at,omitempty"`
+	ExpectedInputRev  *uint64                       `json:"expected_input_rev,omitempty"`
+	ExpectedStageRev  *uint64                       `json:"expected_stage_rev,omitempty"`
 	Summary           string                        `json:"summary,omitempty"`
 	MemoryType        string                        `json:"memory_type,omitempty"`
 	TypeLabel         string                        `json:"type_label,omitempty"`
@@ -636,13 +629,15 @@ type ApplyEnrichmentRequest struct {
 	Source            string                        `json:"source,omitempty"`
 }
 
-// ApplyEnrichmentResult is returned by muninn_apply_enrichment.
 type ApplyEnrichmentResult struct {
-	ID            string          `json:"id"`
-	Status        string          `json:"status"`
-	AppliedStages []string        `json:"applied_stages"`
-	UpdatedAt     string          `json:"updated_at"`
-	DigestFlags   map[string]bool `json:"digest_flags"`
+	ID            string            `json:"id"`
+	Status        string            `json:"status"`
+	AppliedStages []string          `json:"applied_stages"`
+	UpdatedAt     string            `json:"updated_at"`
+	DigestFlags   map[string]bool   `json:"digest_flags"`
+	InputRev      uint64            `json:"input_rev,omitempty"`
+	StageRevs     map[string]uint64 `json:"stage_revs,omitempty"`
+	Notes         []string          `json:"notes,omitempty"`
 }
 
 // ── Tree types ────────────────────────────────────────────────────────────────

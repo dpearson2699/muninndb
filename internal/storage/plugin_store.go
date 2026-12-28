@@ -134,7 +134,10 @@ func (ps *PebbleStore) ScanPending(ctx context.Context, span PendingRange) *Plug
 func (ps *PebbleStore) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
+	return ps.SetDigestFlagLocked(ctx, id, flag)
+}
 
+func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, id ULID, flag uint16) error {
 	key := keys.DigestFlagsKey(id)
 	previous, err := ps.pointGet(key)
 	if err != nil {

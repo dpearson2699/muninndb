@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/stream"
 )
 
 // EngineAPI is the interface the MBP server requires from the engine.
@@ -69,17 +70,28 @@ type Server struct {
 	// their replies; stallLastWarn rate-limits the log line about it.
 	stalledClosed atomic.Int64
 	stallLastWarn atomic.Int64
+	streams       *stream.Registry
+	activeConnsMu sync.Mutex
+	activeConns   map[net.Conn]struct{}
+}
+
+func (s *Server) SetStreamRegistry(reg *stream.Registry) {
+	if reg != nil {
+		s.streams = reg
+	}
 }
 
 // NewServer creates a new MBP server.
 // tlsConfig, if non-nil, wraps the TCP listener with TLS.
 func NewServer(addr string, engine EngineAPI, authStore *auth.Store, tlsConfig *tls.Config) *Server {
 	return &Server{
-		addr:      addr,
-		engine:    engine,
-		authStore: authStore,
-		shutdown:  make(chan struct{}),
-		tlsConfig: tlsConfig,
+		addr:        addr,
+		engine:      engine,
+		authStore:   authStore,
+		shutdown:    make(chan struct{}),
+		tlsConfig:   tlsConfig,
+		streams:     stream.NewRegistry(stream.DefaultConfig()),
+		activeConns: make(map[net.Conn]struct{}),
 	}
 }
 
@@ -106,7 +118,9 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		s.maxConns = resolveMaxConnections()
 	}
 	slog.Info("mbp: listening", "addr", ln.Addr().String(), "max_connections", s.maxConns, "set_with", maxConnectionsEnv)
+	s.shutdownM.Lock()
 	s.listener = ln
+	s.shutdownM.Unlock()
 	s.startRefusers()
 
 	// Accept connections in a goroutine
@@ -133,6 +147,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 
 	close(s.shutdown)
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindMBPSubscription, "shutdown")
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
 
 	// Wait for goroutines to finish with timeout
 	done := make(chan struct{})
@@ -147,6 +167,35 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (s *Server) Close() error {
+	s.shutdownM.Lock()
+	select {
+	case <-s.shutdown:
+	default:
+		close(s.shutdown)
+	}
+	ln := s.listener
+	s.shutdownM.Unlock()
+
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindMBPSubscription, "shutdown")
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+
+	s.activeConnsMu.Lock()
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
+	s.activeConnsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return nil
 }
 
 // acceptLoop accepts incoming connections.
@@ -227,7 +276,18 @@ func (s *Server) helloDeadline() time.Time {
 
 // handleConnection handles a single client connection.
 func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+	s.activeConnsMu.Lock()
+	if s.activeConns == nil {
+		s.activeConns = make(map[net.Conn]struct{})
+	}
+	s.activeConns[conn] = struct{}{}
+	s.activeConnsMu.Unlock()
+	defer func() {
+		s.activeConnsMu.Lock()
+		delete(s.activeConns, conn)
+		s.activeConnsMu.Unlock()
+		_ = conn.Close()
+	}()
 
 	// Set up connection timeout
 	connCtx, cancel := context.WithCancel(ctx)
@@ -361,6 +421,25 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	// The session exists. From here the connection is not on the handshake's
 	// clock: a client may hold it open and idle between requests.
 	_ = conn.SetDeadline(time.Time{})
+
+	if s.streams != nil {
+		streamHandle, regErr := s.streams.Register(connCtx, stream.StreamMeta{
+			Kind:  stream.KindMBPSubscription,
+			Vault: resolvedVault,
+			AuthCheck: func() error {
+				if ended := s.sessionEnded(connCtx); ended != "" {
+					return errors.New(ended)
+				}
+				return nil
+			},
+		})
+		if regErr != nil {
+			scope.end()
+			return
+		}
+		defer streamHandle.Close()
+		defer context.AfterFunc(streamHandle.Context(), scope.end)()
+	}
 
 	// Start writer goroutine
 	writeCh := make(chan *Frame, replyQueueLen)

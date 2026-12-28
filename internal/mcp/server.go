@@ -4,22 +4,27 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/stream"
 )
 
 // MCPServer serves the MCP JSON-RPC 2.0 protocol on a single HTTP mux.
@@ -43,18 +48,55 @@ type MCPServer struct {
 	sseSessions        map[string]*sseSession
 	streamableSessions map[string]*sseSession
 
-	// THE PUSH (prospective memory) — opt-in via MUNINN_PROSPECTIVE=1.
-	// When false, the notices path on recall/remember is fully inert
-	// (muninn_intend still arms durable intentions). noticeSeen tracks
-	// per-session delivered-notice dedup keys (see prospective.go).
+	streams         *stream.Registry
+	cursors         *app.CursorCodec
+	sseWriteTimeout time.Duration
+
 	prospective bool
 	noticeMu    sync.Mutex
-	noticeSeen  map[string]map[string]struct{} // sessionKey → delivered dedup keys
+	noticeSeen  map[string]map[string]struct{}
+}
+
+type sseMessage struct {
+	data   []byte
+	permit *stream.Permit
 }
 
 type sseSession struct {
-	ch    chan []byte
-	token string
+	ch     chan sseMessage
+	token  string
+	handle *stream.Handle
+}
+
+func (sess *sseSession) drainPermits() {
+	for {
+		select {
+		case msg, ok := <-sess.ch:
+			if !ok {
+				return
+			}
+			msg.permit.Release()
+		default:
+			return
+		}
+	}
+}
+
+func (s *MCPServer) SetStreamRegistry(reg *stream.Registry) {
+	if reg != nil {
+		s.streams = reg
+	}
+}
+
+func (s *MCPServer) SetCursorSecret(secret []byte) {
+	s.cursors = app.NewCursorCodec(secret, 0, nil)
+}
+
+func (s *MCPServer) effectiveSSEWriteTimeout() time.Duration {
+	if s.sseWriteTimeout > 0 {
+		return s.sseWriteTimeout
+	}
+	return 5 * time.Second
 }
 
 // New creates an MCPServer. addr is the listen address (e.g., ":8750").
@@ -73,6 +115,8 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 		agentVaultCreate:   agentVaultCreate,
 		sseSessions:        make(map[string]*sseSession),
 		streamableSessions: make(map[string]*sseSession),
+		streams:            stream.NewRegistry(stream.DefaultConfig()),
+		cursors:            app.NewCursorCodec(nil, 0, nil),
 		prospective:        os.Getenv("MUNINN_PROSPECTIVE") == "1",
 		noticeSeen:         make(map[string]map[string]struct{}),
 		tlsConfig:          tlsConfig,
@@ -115,12 +159,15 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 	return s
 }
 
-// Serve starts listening. Blocks until the server is stopped.
 func (s *MCPServer) Serve() error {
 	ln, err := net.Listen("tcp", s.srv.Addr)
 	if err != nil {
 		return err
 	}
+	return s.ServeListener(ln)
+}
+
+func (s *MCPServer) ServeListener(ln net.Listener) error {
 	if s.tlsConfig != nil {
 		ln = tls.NewListener(ln, s.tlsConfig)
 		slog.Info("mcp: TLS enabled", "addr", ln.Addr().String())
@@ -128,8 +175,19 @@ func (s *MCPServer) Serve() error {
 	return s.srv.Serve(ln)
 }
 
-// Shutdown gracefully stops the server.
-func (s *MCPServer) Shutdown(ctx context.Context) error { return s.srv.Shutdown(ctx) }
+func (s *MCPServer) Shutdown(ctx context.Context) error {
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindMCPSSE, "shutdown")
+	}
+	return s.srv.Shutdown(ctx)
+}
+
+func (s *MCPServer) Close() error {
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindMCPSSE, "shutdown")
+	}
+	return s.srv.Close()
+}
 
 // withMiddleware wraps a handler with: body size limit → auth check.
 func (s *MCPServer) withMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -490,8 +548,6 @@ func registeredToolNames() []string {
 	return names
 }
 
-// handleSSE establishes an SSE stream per the MCP SSE transport spec.
-// Sends an "endpoint" event with the POST URL, then streams responses.
 func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -499,7 +555,6 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Auth check
 	a := authFromRequest(r, s.token, s.authKeys, s.capKeys)
 	if !a.Authorized {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -511,12 +566,51 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	if a.Token != "" {
 		streamID = r.Header.Get(mcpSessionHeader)
 	}
-	sess := &sseSession{ch: make(chan []byte, 64), token: a.Token}
+
+	var principalKey string
+	if a.Token != "" {
+		sum := sha256.Sum256([]byte(a.Token))
+		principalKey = hex.EncodeToString(sum[:16])
+	}
+	var authCheck func() error
+	if a.IsAPIKey || a.IsCapability {
+		tok := a.Token
+		authCheck = func() error {
+			refreshed := authFromToken(tok, s.token, s.authKeys, s.capKeys)
+			if !refreshed.Authorized {
+				return errors.New("credential no longer valid")
+			}
+			return nil
+		}
+	}
+
+	handle, err := s.streams.Register(r.Context(), stream.StreamMeta{
+		Kind:         stream.KindMCPSSE,
+		SessionID:    sessionID,
+		Vault:        a.Vault,
+		PrincipalKey: principalKey,
+		AuthCheck:    authCheck,
+	})
+	if err != nil {
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+
+	queueCap := s.streams.Config().SessionMaxItems
+	if queueCap < 1 {
+		queueCap = stream.DefaultSessionMaxItems
+	}
+	sess := &sseSession{
+		ch:     make(chan sseMessage, queueCap),
+		token:  a.Token,
+		handle: handle,
+	}
 
 	s.sseSessionsMu.Lock()
 	if streamID != "" {
 		if s.streamableSessions[streamID] != nil {
 			s.sseSessionsMu.Unlock()
+			handle.Close()
 			http.Error(w, "session already streaming", http.StatusConflict)
 			return
 		}
@@ -528,8 +622,12 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.sseSessionsMu.Lock()
 		delete(s.sseSessions, sessionID)
-		delete(s.streamableSessions, streamID)
+		if streamID != "" && s.streamableSessions[streamID] == sess {
+			delete(s.streamableSessions, streamID)
+		}
 		s.sseSessionsMu.Unlock()
+		handle.Close()
+		sess.drainPermits()
 	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -537,31 +635,66 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	// Send the endpoint event — tells the client where to POST messages
+	rc := http.NewResponseController(w)
 	msgEndpoint := fmt.Sprintf("/mcp/message?sessionId=%s", sessionID)
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", msgEndpoint)
 	flusher.Flush()
 
 	slog.Info("mcp: SSE stream open", "session", sessionID[:8])
-	ctx := r.Context()
+	ctx := handle.Context()
 	keepalive := time.NewTicker(30 * time.Second)
 	defer keepalive.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			slog.Info("mcp: SSE stream closed", "session", sessionID[:8])
+			reason := handle.CloseReason()
+			if reason != "" && reason != "closed" && r.Context().Err() == nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q,\"reconnect\":true}\n\n", reason)
+				flusher.Flush()
+			}
+			slog.Info("mcp: SSE stream closed", "session", sessionID[:8], "reason", reason)
 			return
 		case <-keepalive.C:
-			fmt.Fprintf(w, ": keepalive\n\n")
+			if err := handle.CheckAuth(); err != nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"unauthorized\",\"reason\":\"auth_revoked\"}\n\n")
+				flusher.Flush()
+				return
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(s.effectiveSSEWriteTimeout()))
+			_, wErr := fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
-		case data, ok := <-sess.ch:
+			_ = rc.SetWriteDeadline(time.Time{})
+			if wErr != nil {
+				handle.Cancel("wedged")
+				return
+			}
+		case msg, ok := <-sess.ch:
 			if !ok {
 				slog.Info("mcp: SSE channel closed", "session", sessionID[:8])
 				return
 			}
-			fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
+			if err := handle.CheckAuth(); err != nil {
+				msg.permit.Release()
+				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"unauthorized\",\"reason\":\"auth_revoked\"}\n\n")
+				flusher.Flush()
+				return
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(s.effectiveSSEWriteTimeout()))
+			_, wErr := fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg.data)
 			flusher.Flush()
-			slog.Info("mcp: SSE flushed event", "session", sessionID[:8], "bytes", len(data))
+			_ = rc.SetWriteDeadline(time.Time{})
+			msg.permit.Release()
+			if wErr != nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = fmt.Fprintf(w, "event: close\ndata: {\"reason\":\"slow_consumer\",\"reconnect\":true}\n\n")
+				flusher.Flush()
+				handle.Cancel("wedged")
+				return
+			}
+			slog.Info("mcp: SSE flushed event", "session", sessionID[:8], "bytes", len(msg.data))
 		}
 	}
 }
@@ -627,17 +760,53 @@ func (w *sseResponse) Write(data []byte) (int, error) {
 }
 
 func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, sess *sseSession) {
-	response := &sseResponse{ResponseWriter: w}
-	s.handleRPC(response, r.WithContext(context.WithoutCancel(r.Context())))
-	if response.body.Len() == 0 {
+	estBytes := r.ContentLength
+	if estBytes < 256 {
+		estBytes = 256
+	}
+	if estBytes > 64*1024 {
+		estBytes = 64 * 1024
+	}
+
+	permit, err := sess.handle.Reserve(r.Context(), estBytes)
+	if err != nil {
+		var overload *stream.OverloadError
+		if errors.As(err, &overload) {
+			w.Header().Set("Retry-After", strconv.Itoa(overload.RetryAfterSeconds()))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			sendError(w, nil, app.MCPCodeOverloaded, overload.Error())
+			return
+		}
+		if errors.Is(err, stream.ErrAuthRevoked) {
+			unauthorized(w)
+			return
+		}
+		http.Error(w, "stream closed", http.StatusServiceUnavailable)
 		return
 	}
 
-	data := response.body.Bytes()
+	rpcCtx, cancelRPC := context.WithCancel(context.WithoutCancel(r.Context()))
+	stopCancel := context.AfterFunc(sess.handle.Context(), cancelRPC)
+	defer func() {
+		stopCancel()
+		cancelRPC()
+	}()
+
+	response := &sseResponse{ResponseWriter: w}
+	s.handleRPC(response, r.WithContext(rpcCtx))
+	if response.body.Len() == 0 {
+		permit.Release()
+		return
+	}
+
+	data := append([]byte(nil), response.body.Bytes()...)
+	permit.Adjust(int64(len(data)))
+
 	select {
-	case sess.ch <- data:
-	default:
-		slog.Warn("mcp: SSE channel full, dropping response")
+	case sess.ch <- sseMessage{data: data, permit: permit}:
+	case <-sess.handle.Context().Done():
+		permit.Release()
 	}
 	if _, err := w.Write(data); err != nil {
 		slog.Warn("mcp: POST body write failed", "err", err)

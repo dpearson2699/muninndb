@@ -16,6 +16,7 @@ type pluginStoreAdapter struct {
 	hnsw     *hnswpkg.Registry
 	source   string
 	explicit bool
+	locked   bool
 }
 
 // NewStoreAdapter returns a PluginStore backed by the given PebbleStore and HNSW registry.
@@ -35,6 +36,14 @@ func PersistManualEnrichment(ctx context.Context, store *storage.PebbleStore, re
 	return persistEnrichmentResult(ctx, adapter, ref, AllEnrichmentStages, result, adapter.explicit)
 }
 
+func PersistManualEnrichmentLocked(ctx context.Context, store *storage.PebbleStore, ref EngramRef, source string, result *EnrichmentResult) error {
+	if source == "" {
+		source = "mcp_agent"
+	}
+	adapter := &pluginStoreAdapter{store: store, source: source, explicit: true, locked: true}
+	return persistEnrichmentResult(ctx, adapter, ref, AllEnrichmentStages, result, adapter.explicit)
+}
+
 func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
 	return a.store.PendingEngrams(ctx, exclude, limit)
 }
@@ -44,6 +53,9 @@ func (a *pluginStoreAdapter) ScanPending(ctx context.Context, span storage.Pendi
 }
 
 func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {
+	if a.locked {
+		return a.store.SetDigestFlagLocked(ctx, id, flag)
+	}
 	return a.store.SetDigestFlag(ctx, id, flag)
 }
 
@@ -70,6 +82,9 @@ func (a *pluginStoreAdapter) UpdateDigest(ctx context.Context, ref EngramRef, re
 	if result == nil {
 		return fmt.Errorf("UpdateDigest: nil enrichment result")
 	}
+	if a.locked {
+		return a.store.UpdateDigestLocked(ctx, ref.WS, ref.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel)
+	}
 	return a.store.UpdateDigest(ctx, ref.WS, ref.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel)
 }
 
@@ -78,7 +93,11 @@ func (a *pluginStoreAdapter) StoreEntities(ctx context.Context, ref EngramRef, e
 	for i, entity := range entities {
 		records[i] = storage.EntityRecord{Name: entity.Name, Type: entity.Type, Confidence: entity.Confidence}
 	}
-	return a.store.ApplyEntityStage(ctx, ref.WS, ref.ID, storage.EntityStage{Records: records, Source: a.source, Explicit: a.explicit})
+	stage := storage.EntityStage{Records: records, Source: a.source, Explicit: a.explicit}
+	if a.locked {
+		return a.store.ApplyEntityStageLocked(ctx, ref.WS, ref.ID, stage)
+	}
+	return a.store.ApplyEntityStage(ctx, ref.WS, ref.ID, stage)
 }
 
 func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error {

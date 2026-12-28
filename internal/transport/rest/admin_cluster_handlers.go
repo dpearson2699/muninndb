@@ -10,6 +10,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/replication"
+	"github.com/scrypster/muninndb/internal/stream"
 )
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -362,6 +363,15 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, "streaming not supported")
 		return
 	}
+	handle, regErr := s.streams.Register(r.Context(), stream.StreamMeta{
+		Kind: stream.KindRESTClusterEvents,
+	})
+	if regErr != nil {
+		s.sendError(r, w, http.StatusServiceUnavailable, ErrShardUnavailable, "server shutting down")
+		return
+	}
+	defer handle.Close()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -372,14 +382,22 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		flusher.Flush()
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	ch, unsub := s.coordinator.RepLog().Subscribe()
 	defer unsub()
 
-	ctx := r.Context()
+	ctx := handle.Context()
 	var lastSeq uint64
 	for {
 		select {
 		case <-ctx.Done():
+			reason := handle.CloseReason()
+			if reason != "" && reason != "closed" && r.Context().Err() == nil {
+				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+				flusher.Flush()
+			}
 			return
 		case <-ch:
 			entries, err := s.coordinator.RepLog().ReadSince(lastSeq, 50)

@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,6 +45,7 @@ import (
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/tlsutil"
 	grpcpkg "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -1230,6 +1231,27 @@ func runServer() {
 		os.Exit(1)
 	}
 
+	listenerSpecs := []listenerSpec{
+		{name: "mbp", addr: *mbpAddr},
+		{name: "rest", addr: *restAddr},
+		{name: "grpc", addr: *grpcAddr},
+		{name: "mcp", addr: *mcpAddr},
+		{name: "ui", addr: *uiAddr},
+	}
+	if clusterCfg.Enabled && clusterCfg.BindAddr != "" {
+		listenerSpecs = append(listenerSpecs, listenerSpec{name: "cluster", addr: clusterCfg.BindAddr})
+	}
+	if *metricsAddr != "" {
+		listenerSpecs = append(listenerSpecs, listenerSpec{name: "metrics", addr: *metricsAddr})
+	}
+	bound, err := preBindListeners(context.Background(), listenerSpecs, defaultListenerBindRetries, defaultListenerBindDelay, nil)
+	if err != nil {
+		slog.Error("failed to pre-bind server listeners", "err", err)
+		_ = db.Close()
+		os.Exit(1)
+	}
+	defer bound.CloseAll()
+
 	// Wire ClusterCoordinator when cluster mode is enabled.
 	var coordinator *replication.ClusterCoordinator
 	var repLog *replication.ReplicationLog
@@ -1569,14 +1591,18 @@ func runServer() {
 		}
 	}
 
+	streamRegistry := stream.NewRegistry(stream.DefaultConfig())
+
 	// Build transport servers
 	mbpServer := mbp.NewServer(*mbpAddr, eng, authStore, clientTLS)
+	mbpServer.SetStreamRegistry(streamRegistry)
 	corsOrigins := parseCORSOrigins(*corsOriginsFlag)
 	enrichInfo := resolveEnrichInfo(savedPluginCfg)
 	restServer := rest.NewServer(*restAddr, restWrapper, authStore, sessionSecret, corsOrigins, embedInfo, enrichInfo, pluginRegistry, *dataDir, clientTLS, rest.MCPInfo{
 		Addr:     *mcpAddr,
 		HasToken: *mcpToken != "",
 	})
+	restServer.SetStreamRegistry(streamRegistry)
 	restServer.SetVersion(muninnVersion())
 
 	auditLogger := buildAuditLogger(*dataDir)
@@ -1597,6 +1623,8 @@ func runServer() {
 	// authenticate on every transport and muninn_create_workflow_vault (opt-in
 	// via MUNINN_AGENT_VAULT_CREATE) can mint workflow capabilities (RFC #597).
 	mcpServer := mcp.New(*mcpAddr, mcpAdapter, *mcpToken, authStore, authStore, clientTLS)
+	mcpServer.SetStreamRegistry(streamRegistry)
+	mcpServer.SetCursorSecret(sessionSecret)
 	// muninn_status health folds in the same storage-writability probe that
 	// REST /api/health reports as db_writable.
 	mcpServer.SetStorageWritableProbe(restServer.DBWritable)
@@ -1604,6 +1632,7 @@ func runServer() {
 	// Build gRPC server
 	grpcAdapter := grpcpkg.NewEngineAdapter(eng)
 	grpcServer := grpcpkg.NewServer(*grpcAddr, grpcAdapter, authStore, clientTLS)
+	grpcServer.SetStreamRegistry(streamRegistry)
 
 	// Signal handling. SIGHUP (#850) reopens the log file when --log-file/
 	// MUNINN_LOG_FILE is configured (reopener above) and does not affect
@@ -1635,25 +1664,21 @@ func runServer() {
 		}
 	}()
 
-	// Start Prometheus metrics server (if configured).
-	// Register per-vault engram count collector and start the HTTP listener.
-	if *metricsAddr != "" {
+	var metricsSrv *http.Server
+	if metricsLn := bound.Take("metrics"); metricsLn != nil {
 		prometheus.MustRegister(metrics.NewVaultEngramCollector(store))
-		metrics.Serve(ctx, *metricsAddr)
-		slog.Info("metrics server starting", "addr", *metricsAddr)
+		metricsSrv = metrics.ServeListener(ctx, metricsLn)
+		slog.Info("metrics server starting", "addr", metricsLn.Addr().String())
 	}
 
-	// startCoordinator starts the TCP listener and coordinator.Run goroutines
-	// for the given coordinator. Captures server-lifetime ctx from outer scope.
-	startCoordinator := func(coord *replication.ClusterCoordinator, bindAddr string) {
+	startCoordinator := func(coord *replication.ClusterCoordinator, ln net.Listener) {
 		go func() {
-			ln, err := net.Listen("tcp", bindAddr)
-			if err != nil {
-				log.Printf("[cluster] failed to listen on %s: %v", bindAddr, err)
-				return
-			}
 			defer ln.Close()
-			slog.Info("[cluster] TCP listener started", "addr", bindAddr)
+			go func() {
+				<-ctx.Done()
+				_ = ln.Close()
+			}()
+			slog.Info("[cluster] TCP listener started", "addr", ln.Addr().String())
 			for {
 				conn, err := ln.Accept()
 				if err != nil {
@@ -1676,9 +1701,10 @@ func runServer() {
 		}()
 	}
 
-	// Start cluster coordinator when enabled at startup.
 	if coordinator != nil {
-		startCoordinator(coordinator, clusterCfg.BindAddr)
+		if clusterLn := bound.Take("cluster"); clusterLn != nil {
+			startCoordinator(coordinator, clusterLn)
+		}
 	}
 
 	// Wire coordinator to REST server so admin cluster endpoints work.
@@ -1806,63 +1832,55 @@ func runServer() {
 	}
 	eng.SetRetroactiveProcessors(activeRetroProcs...)
 
-	// Start servers
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 5)
+	mbpLn := bound.Take("mbp")
+	restLn := bound.Take("rest")
+	grpcLn := bound.Take("grpc")
+	mcpLn := bound.Take("mcp")
+	uiLn := bound.Take("ui")
 
 	go func() {
-		slog.Info("MBP server starting", "addr", *mbpAddr)
-		if err := mbpServer.Serve(ctx); err != nil {
+		slog.Info("MBP server starting", "addr", mbpLn.Addr().String())
+		if err := mbpServer.ServeListener(ctx, mbpLn); err != nil {
 			errCh <- err
 		}
 	}()
 
 	go func() {
-		slog.Info("REST server starting", "addr", *restAddr)
-		if err := restServer.Serve(ctx); err != nil {
+		slog.Info("REST server starting", "addr", restLn.Addr().String())
+		if err := restServer.ServeListener(ctx, restLn); err != nil {
 			errCh <- err
 		}
 	}()
 
 	go func() {
-		slog.Info("gRPC server starting", "addr", *grpcAddr)
-		if err := grpcServer.Serve(ctx); err != nil {
+		slog.Info("gRPC server starting", "addr", grpcLn.Addr().String())
+		if err := grpcServer.ServeListener(ctx, grpcLn); err != nil {
 			slog.Error("gRPC server error", "err", err)
 		}
 	}()
 
 	go func() {
-		slog.Info("mcp listening", "addr", *mcpAddr)
-		if err := mcpServer.Serve(); err != nil && err != http.ErrServerClosed {
+		slog.Info("mcp listening", "addr", mcpLn.Addr().String())
+		if err := mcpServer.ServeListener(mcpLn); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
 
-	// Start UI server
 	uiSrv, err := ui.NewServer(webFS, restWrapper, restServer.Handler(), authStore, sessionSecret, ring, clientTLS, corsOrigins)
 	if err != nil {
 		slog.Error("create ui server", "err", err)
 		os.Exit(1)
 	}
+	uiSrv.SetStreamRegistry(streamRegistry)
 	if auditLogger != nil {
 		uiSrv.SetAuditLogger(auditLogger)
 	}
-	// Wire broadcast callback now that uiSrv is available.
-	ring.SetOnAdd(func(e logging.LogEntry) {
-		data, _ := json.Marshal(map[string]any{
-			"type":  "log_entry",
-			"seq":   e.Seq,
-			"level": e.Level,
-			"time":  e.Time.Format(time.RFC3339),
-			"msg":   e.Msg,
-			"attrs": e.Attrs,
-		})
-		uiSrv.Broadcast(data)
-	})
-	if err := uiSrv.Start(ctx, *uiAddr); err != nil {
+	if err := uiSrv.StartListener(ctx, uiLn); err != nil {
 		slog.Error("start ui server", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("UI server listening", "addr", *uiAddr)
+	slog.Info("UI server listening", "addr", uiLn.Addr().String())
 
 	logUnconfiguredVaults(store.ListVaultNames, authStore.UnconfiguredVaults)
 
@@ -1902,67 +1920,59 @@ func runServer() {
 	}
 
 	slog.Info("shutting down")
-	shutdownDone := make(chan struct{})
-	go func() {
-		defer close(shutdownDone)
-		if retroProcessor != nil {
-			retroProcessor.Stop()
+	transports := []transportShutdown{
+		{name: "mbp", shutdown: mbpServer.Shutdown, forceClose: mbpServer.Close},
+		{name: "rest", shutdown: restServer.Shutdown, forceClose: restServer.Close},
+		{name: "grpc", shutdown: grpcServer.Shutdown, forceClose: func() error { grpcServer.ForceStop(); return nil }},
+		{name: "mcp", shutdown: mcpServer.Shutdown, forceClose: mcpServer.Close},
+		{name: "ui", shutdown: uiSrv.Stop, forceClose: uiSrv.Close},
+	}
+	if metricsSrv != nil {
+		transports = append(transports, transportShutdown{
+			name:       "metrics",
+			shutdown:   metricsSrv.Shutdown,
+			forceClose: metricsSrv.Close,
+		})
+	}
+	var bgWorkers []namedStop
+	if retroProcessor != nil {
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_embed", stop: func() error { retroProcessor.Stop(); return nil }})
+	}
+	if enrichProcessor != nil {
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_enrich", stop: func() error { enrichProcessor.Stop(); return nil }})
+	}
+	if enrichPlugin != nil {
+		if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
+			bgWorkers = append(bgWorkers, namedStop{name: "enrich_plugin", stop: closer.Close})
 		}
-		if enrichProcessor != nil {
-			enrichProcessor.Stop()
+	}
+	if coordinator != nil {
+		bgWorkers = append(bgWorkers, namedStop{name: "cluster_coordinator", stop: coordinator.Stop})
+	}
+	plan := shutdownPlan{
+		markNotReady:      func() { restServer.SetReady(false) },
+		streamRegistry:    streamRegistry,
+		cancelServer:      cancel,
+		transports:        transports,
+		backgroundWorkers: bgWorkers,
+		stopEngine:        eng.Stop,
+		cognitiveWorkers: []namedStop{
+			{name: "hebbian", stop: func() error { hebbianWorkerImpl.Stop(); return nil }},
+			{name: "transition", stop: func() error { transitionWorkerImpl.Stop(); return nil }},
+		},
+		closeStore:      store.Close,
+		stopGroupCommit: gc.Stop,
+	}
+	if auditLogger != nil {
+		plan.closeAudit = auditLogger.Close
+	}
+	if err := runGracefulShutdown(plan); err != nil {
+		if errors.Is(err, errShutdownPhase4Timeout) {
+			slog.Error("shutdown timed out in phase 4; forcing exit")
+			os.Exit(1)
 		}
-		if enrichPlugin != nil {
-			if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
-		netShutCtx, netShutCancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer netShutCancel()
-		mbpServer.Shutdown(netShutCtx)
-		restServer.Shutdown(netShutCtx)
-		if err := grpcServer.Shutdown(netShutCtx); err != nil {
-			slog.Error("gRPC shutdown error", "err", err)
-		}
-		if err := mcpServer.Shutdown(netShutCtx); err != nil {
-			slog.Error("mcp shutdown error", "err", err)
-		}
-		if err := uiSrv.Stop(netShutCtx); err != nil {
-			slog.Error("ui server shutdown error", "err", err)
-		}
-		if auditLogger != nil {
-			_ = auditLogger.Close()
-		}
-		// Stop cluster coordinator before closing the DB (coordinator holds DB references).
-		if coordinator != nil {
-			if err := coordinator.Stop(); err != nil {
-				slog.Error("[cluster] coordinator stop error", "err", err)
-			}
-		}
-		// Stop cognitive workers: eng.Stop() flushes the coherence counters (final flush) and
-		// stops the autoAssoc worker. HebbianWorker must be stopped AFTER eng.Stop() so any
-		// buffered Hebbian writes enqueued by the engine are not lost.
-		//
-		// contradictWorkerImpl and confidenceWorkerImpl are Worker[T] types started
-		// with `go worker.Run(ctx)`. They exit when ctx is cancelled (signal handler
-		// or errCh path above). No explicit Stop() is needed — the 30s shutdown
-		// timeout below provides the hard deadline if they stall.
-		eng.Stop()
-		hebbianWorkerImpl.Stop()
-		transitionWorkerImpl.Stop()
-		// Close the storage layer (flushes TransitionCache, counter flush,
-		// provenance worker, WAL sync, and then closes Pebble). Must happen
-		// after cognitive workers have stopped writing, but before the
-		// GroupCommitter is torn down.
-		if err := store.Close(); err != nil {
-			slog.Error("store close error", "err", err)
-		}
-		gc.Stop()
-	}()
-	select {
-	case <-shutdownDone:
+		slog.Error("shutdown completed with errors", "err", err)
+	} else {
 		slog.Info("shutdown complete")
-	case <-time.After(30 * time.Second):
-		slog.Error("shutdown timed out after 30s; forcing exit")
-		os.Exit(1)
 	}
 }

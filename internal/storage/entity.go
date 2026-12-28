@@ -776,24 +776,19 @@ const (
 func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
+	return ps.UpdateDigestLocked(ctx, ws, id, summary, keyPoints, memoryType, typeLabel)
+}
 
-	// A private, committed copy: GetEngramUncached decodes straight from
-	// Pebble and shares nothing with the L1 cache (STO-20), so no Clone.
-	// WithoutCancel: GetEngramUncached checks ctx and the GetEngram it
-	// replaced did not — a digest computed before the caller's ctx was
-	// cancelled is still written (TestReplayEnrichment_ContextCancellation).
+func (ps *PebbleStore) UpdateDigestLocked(ctx context.Context, ws [8]byte, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
 	eng, err := ps.GetEngramUncached(context.WithoutCancel(ctx), ws, id)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: get engram: %w", err)
 	}
 
-	// Only overwrite fields that were provided (non-empty).
 	if summary != "" {
 		eng.Summary = summary
 	}
 	if len(keyPoints) > 0 {
-		// Copy rather than alias: the caller still owns keyPoints, and this
-		// slice becomes a field of the record re-cached below.
 		eng.KeyPoints = append([]string(nil), keyPoints...)
 	}
 	if memoryType != "" {
@@ -804,7 +799,11 @@ func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, su
 	if typeLabel != "" {
 		eng.TypeLabel = typeLabel
 	}
-	eng.UpdatedAt = time.Now()
+	now := time.Now()
+	if !now.After(eng.UpdatedAt) {
+		now = eng.UpdatedAt.Add(time.Nanosecond)
+	}
+	eng.UpdatedAt = now
 
 	erfBytes, err := encodeRecordV2(eng)
 	if err != nil {

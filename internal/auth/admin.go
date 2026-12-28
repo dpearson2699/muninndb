@@ -2,12 +2,15 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 	"golang.org/x/crypto/bcrypt"
 )
+
+var ErrAdminNotFound = errors.New("admin user not found")
 
 // Store provides auth persistence on top of the shared Pebble database.
 type Store struct {
@@ -72,7 +75,10 @@ func (s *Store) ChangeAdminPassword(username, newPassword string) error {
 	key := adminUserKey(username)
 	val, closer, err := s.db.Get(key)
 	if err != nil {
-		return fmt.Errorf("admin user not found: %w", err)
+		if errors.Is(err, pebble.ErrNotFound) {
+			return fmt.Errorf("%w: %s", ErrAdminNotFound, username)
+		}
+		return fmt.Errorf("read admin user: %w", err)
 	}
 	var u AdminUser
 	if jsonErr := json.Unmarshal(val, &u); jsonErr != nil {

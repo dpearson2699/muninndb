@@ -2,12 +2,15 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -31,7 +34,6 @@ type ReplayEnrichmentResult struct {
 	DryRun    bool
 }
 
-// EnrichmentCandidate is one active engram that still needs enrichment.
 type EnrichmentCandidate struct {
 	ID            storage.ULID
 	Concept       string
@@ -43,18 +45,19 @@ type EnrichmentCandidate struct {
 	UpdatedAt     time.Time
 	MissingStages []string
 	DigestFlags   uint16
+	InputRev      uint64
+	StageRevs     map[string]uint64
 }
 
-// EnrichmentApplyEntity is one externally generated entity result.
 type EnrichmentApplyEntity = plugin.ExtractedEntity
 
-// EnrichmentApplyRelationship is one externally generated relationship result.
 type EnrichmentApplyRelationship = plugin.ExtractedRelation
 
-// EnrichmentApplyRequest contains explicit agent-generated enrichment output.
 type EnrichmentApplyRequest struct {
 	ID                string
 	ExpectedUpdatedAt time.Time
+	ExpectedInputRev  *uint64
+	ExpectedStageRev  *uint64
 	Summary           string
 	MemoryType        string
 	TypeLabel         string
@@ -64,12 +67,13 @@ type EnrichmentApplyRequest struct {
 	Source            string
 }
 
-// EnrichmentApplyResult is returned after explicit enrichment persistence.
 type EnrichmentApplyResult struct {
 	ID            storage.ULID
 	AppliedStages []string
 	UpdatedAt     time.Time
 	DigestFlags   uint16
+	InputRev      uint64
+	StageRevs     map[string]uint64
 }
 
 // defaultReplayStages are used when no stages param is provided.
@@ -295,6 +299,8 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				UpdatedAt:     eng.UpdatedAt,
 				MissingStages: stageNames(validStages, missing),
 				DigestFlags:   flags,
+				InputRev:      enrichmentInputRev(eng),
+				StageRevs:     enrichmentStageRevs(flags),
 			})
 			candidatesThisBatch++
 			lastCheckedID = id
@@ -321,7 +327,6 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 	return candidates, validStages, cursor, nil
 }
 
-// ApplyEnrichment persists explicit agent-generated enrichment output.
 func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *EnrichmentApplyRequest) (*EnrichmentApplyResult, error) {
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
@@ -332,24 +337,17 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	if req.ID == "" {
 		return nil, fmt.Errorf("apply enrichment: id is required")
 	}
-	if req.ExpectedUpdatedAt.IsZero() {
-		return nil, fmt.Errorf("apply enrichment: expected_updated_at is required")
+	hasRevCAS := req.ExpectedInputRev != nil || req.ExpectedStageRev != nil
+	if req.ExpectedUpdatedAt.IsZero() && !hasRevCAS {
+		return nil, fmt.Errorf("apply enrichment: expected_updated_at or (expected_input_rev, expected_stage_rev) is required")
+	}
+	if hasRevCAS && (req.ExpectedInputRev == nil || req.ExpectedStageRev == nil) {
+		return nil, fmt.Errorf("apply enrichment: expected_input_rev and expected_stage_rev must be provided together")
 	}
 
 	id, err := storage.ParseULID(req.ID)
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: parse id: %w", err)
-	}
-	ws := e.store.ResolveVaultPrefix(vault)
-	eng, err := e.store.GetEngram(ctx, ws, id)
-	if err != nil {
-		return nil, fmt.Errorf("apply enrichment: get engram: %w", err)
-	}
-	if !eng.UpdatedAt.UTC().Equal(req.ExpectedUpdatedAt.UTC()) {
-		return nil, fmt.Errorf("%w: engram updated at %s, expected %s",
-			ErrEnrichmentConflict,
-			eng.UpdatedAt.UTC().Format(time.RFC3339Nano),
-			req.ExpectedUpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
 
 	var completed plugin.EnrichmentStages
@@ -382,17 +380,53 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		return nil, fmt.Errorf("apply enrichment: at least one enrichment field or completed stage is required")
 	}
 
+	ws := e.store.ResolveVaultPrefix(vault)
+	unlock := e.store.LockEngram(id)
+	defer unlock()
+
+	eng, err := e.store.GetEngramUncached(ctx, ws, id)
+	if err != nil {
+		return nil, fmt.Errorf("apply enrichment: get engram: %w", err)
+	}
+	currentFlags, flagsErr := e.store.GetDigestFlags(ctx, id)
+	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+		return nil, fmt.Errorf("apply enrichment: get digest flags: %w", flagsErr)
+	}
+
+	if !req.ExpectedUpdatedAt.IsZero() && !eng.UpdatedAt.UTC().Equal(req.ExpectedUpdatedAt.UTC()) {
+		return nil, fmt.Errorf("%w: engram updated at %s, expected %s",
+			ErrEnrichmentConflict,
+			eng.UpdatedAt.UTC().Format(time.RFC3339Nano),
+			req.ExpectedUpdatedAt.UTC().Format(time.RFC3339Nano))
+	}
+	if req.ExpectedInputRev != nil {
+		curInputRev := enrichmentInputRev(eng)
+		if curInputRev != *req.ExpectedInputRev {
+			return nil, fmt.Errorf("%w: engram input_rev %d, expected %d",
+				ErrEnrichmentConflict, curInputRev, *req.ExpectedInputRev)
+		}
+	}
+	if req.ExpectedStageRev != nil {
+		for _, name := range stageNames(defaultReplayStages, applied) {
+			curStageRev := enrichmentStageRev(currentFlags, plugin.EnrichmentStage(name))
+			if curStageRev != *req.ExpectedStageRev {
+				return nil, fmt.Errorf("%w: stage %s rev %d, expected %d",
+					ErrEnrichmentConflict, name, curStageRev, *req.ExpectedStageRev)
+			}
+		}
+	}
+
 	ref := plugin.EngramRef{WS: ws, ID: id}
-	if err := plugin.PersistManualEnrichment(ctx, e.store, ref, req.Source, result); err != nil {
+	if err := plugin.PersistManualEnrichmentLocked(ctx, e.store, ref, req.Source, result); err != nil {
 		return nil, fmt.Errorf("apply enrichment: %w", err)
 	}
 	if empty := completed &^ produced; empty != 0 {
-		if err := e.store.SetDigestFlag(ctx, id, uint16(empty)); err != nil {
+		if err := e.store.SetDigestFlagLocked(ctx, id, uint16(empty)); err != nil {
 			return nil, fmt.Errorf("apply enrichment: mark empty stages complete: %w", err)
 		}
 	}
 
-	updated, err := e.GetEngram(ctx, vault, id)
+	updated, err := e.store.GetEngramUncached(ctx, ws, id)
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: reload engram: %w", err)
 	}
@@ -406,7 +440,41 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		AppliedStages: stageNames(defaultReplayStages, applied),
 		UpdatedAt:     updated.UpdatedAt,
 		DigestFlags:   flags,
+		InputRev:      enrichmentInputRev(updated),
+		StageRevs:     enrichmentStageRevs(flags),
 	}, nil
+}
+
+func enrichmentInputRev(eng *storage.Engram) uint64 {
+	if eng == nil {
+		return 0
+	}
+	h := sha256.New()
+	h.Write([]byte(eng.Concept))
+	h.Write([]byte{0})
+	h.Write([]byte(eng.Content))
+	sum := h.Sum(nil)
+	rev := binary.BigEndian.Uint64(sum[:8])
+	if rev == 0 {
+		rev = 1
+	}
+	return rev
+}
+
+func enrichmentStageRev(flags uint16, stage plugin.EnrichmentStages) uint64 {
+	if flags&uint16(stage) != 0 {
+		return 1
+	}
+	return 0
+}
+
+func enrichmentStageRevs(flags uint16) map[string]uint64 {
+	return map[string]uint64{
+		"entities":       enrichmentStageRev(flags, plugin.DigestEntities),
+		"relationships":  enrichmentStageRev(flags, plugin.DigestRelationships),
+		"classification": enrichmentStageRev(flags, plugin.DigestClassified),
+		"summary":        enrichmentStageRev(flags, plugin.DigestSummarized),
+	}
 }
 
 // countNonNilEngrams returns the number of non-nil entries in a slice of engram pointers.

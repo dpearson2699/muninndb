@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	plugincfg "github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/engine"
@@ -308,7 +309,8 @@ func (s *Server) handleChangeAdminPassword(authStore *auth.Store) http.HandlerFu
 			return
 		}
 		if err := authStore.ChangeAdminPassword(req.Username, req.NewPassword); err != nil {
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+			mapped := app.ToREST(err)
+			s.sendError(r, w, mapped.HTTPStatus, ErrorCode(mapped.WireCode), mapped.Message)
 			return
 		}
 		s.sendJSON(w, http.StatusOK, map[string]string{"status": "ok"})

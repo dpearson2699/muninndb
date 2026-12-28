@@ -84,7 +84,7 @@ var appendReadOnly = map[string]bool{
 	"ContradictionDebt":       true,
 	"GetEngram":               true,
 	"GetEnrichmentCandidates": true, "GetEnrichmentMode": true, "GetEntityAggregate": true,
-	"GetEntityClusters": true, "GetEntityTimeline": true, "GetNoveltyDrops": true,
+	"GetEntityClusters": true, "GetEntityTimeline": true, "GetEntityTimelinePage": true, "GetNoveltyDrops": true,
 	"GetProcessorStats": true, "GetProvenance": true, "GetVaultEmbedDim": true, "GetVaultJob": true,
 	"Hello": true, "ListDeleted": true, "ListEngrams": true, "ListEntities": true, "ListVaults": true,
 	"Read": true, "RecallTree": true, "ReevaluatePushOnEmbed": true, "ResolveVaultPlasticity": true,

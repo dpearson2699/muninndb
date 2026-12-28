@@ -510,6 +510,10 @@ func (a *mcpEngineAdapter) GetEntityTimeline(ctx context.Context, vault, entityN
 	return a.eng.GetEntityTimeline(ctx, vault, entityName, limit)
 }
 
+func (a *mcpEngineAdapter) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, limit int) (*engine.EntityTimeline, error) {
+	return a.eng.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, limit)
+}
+
 func (a *mcpEngineAdapter) GetEntityClusters(ctx context.Context, vault string, minCount, topN int) ([]EntityClusterResult, error) {
 	clusters, err := a.eng.GetEntityClusters(ctx, vault, minCount, topN)
 	if err != nil {
@@ -627,6 +631,8 @@ func (a *mcpEngineAdapter) GetEnrichmentCandidates(ctx context.Context, vault st
 				"classification": c.DigestFlags&plugin.DigestClassified != 0,
 				"summary":        c.DigestFlags&plugin.DigestSummarized != 0,
 			},
+			InputRev:  c.InputRev,
+			StageRevs: c.StageRevs,
 		}
 	}
 
@@ -648,13 +654,19 @@ func (a *mcpEngineAdapter) ApplyEnrichment(ctx context.Context, vault string, re
 	if req == nil {
 		return nil, fmt.Errorf("apply enrichment: request is required")
 	}
-	expectedUpdatedAt, err := time.Parse(time.RFC3339Nano, req.ExpectedUpdatedAt)
-	if err != nil {
-		return nil, fmt.Errorf("apply enrichment: parse expected_updated_at: %w", err)
+	var expectedUpdatedAt time.Time
+	if req.ExpectedUpdatedAt != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, req.ExpectedUpdatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("apply enrichment: parse expected_updated_at: %w", err)
+		}
+		expectedUpdatedAt = parsed
 	}
 	engineReq := &engine.EnrichmentApplyRequest{
 		ID:                req.ID,
 		ExpectedUpdatedAt: expectedUpdatedAt,
+		ExpectedInputRev:  req.ExpectedInputRev,
+		ExpectedStageRev:  req.ExpectedStageRev,
 		Summary:           req.Summary,
 		MemoryType:        req.MemoryType,
 		TypeLabel:         req.TypeLabel,
@@ -693,6 +705,8 @@ func (a *mcpEngineAdapter) ApplyEnrichment(ctx context.Context, vault string, re
 			"classification": result.DigestFlags&plugin.DigestClassified != 0,
 			"summary":        result.DigestFlags&plugin.DigestSummarized != 0,
 		},
+		InputRev:  result.InputRev,
+		StageRevs: result.StageRevs,
 	}, nil
 }
 
