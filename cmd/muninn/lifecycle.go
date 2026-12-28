@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,10 +30,15 @@ type healthProbeResult struct {
 	migrating bool
 	status    string
 	phase     string
+	pid       int
+	bootNonce string
+	validJSON bool
 }
 
 type daemonReadyOptions struct {
 	healthURL        string
+	expectedPID      int
+	expectedNonce    string
 	startupTimeout   time.Duration
 	migratingTimeout time.Duration
 	pollInterval     time.Duration
@@ -65,23 +72,29 @@ func probeDaemonHealthOnce(u string, insecure bool) (healthProbeResult, error) {
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var payload struct {
-		Status string `json:"status"`
-		Phase  string `json:"phase"`
+		Status    string `json:"status"`
+		Phase     string `json:"phase"`
+		PID       int    `json:"pid"`
+		BootNonce string `json:"boot_nonce"`
 	}
-	if len(body) > 0 && json.Unmarshal(body, &payload) == nil && payload.Status != "" {
-		status := strings.ToLower(strings.TrimSpace(payload.Status))
-		switch status {
-		case "migrating":
-			return healthProbeResult{migrating: true, status: status, phase: payload.Phase}, nil
-		case "initializing", "starting", "unhealthy", "error":
-			return healthProbeResult{status: status, phase: payload.Phase}, nil
-		case "ok", "ready", "healthy":
-			return healthProbeResult{ready: true, status: status}, nil
-		default:
-			return healthProbeResult{status: status, phase: payload.Phase}, nil
-		}
+	if len(body) == 0 || json.Unmarshal(body, &payload) != nil || strings.TrimSpace(payload.Status) == "" {
+		return healthProbeResult{}, nil
 	}
-	return healthProbeResult{ready: true, status: "ok"}, nil
+	status := strings.ToLower(strings.TrimSpace(payload.Status))
+	res := healthProbeResult{
+		status:    status,
+		phase:     payload.Phase,
+		pid:       payload.PID,
+		bootNonce: payload.BootNonce,
+		validJSON: true,
+	}
+	switch status {
+	case "migrating":
+		res.migrating = true
+	case "ok", "ready", "healthy":
+		res.ready = true
+	}
+	return res, nil
 }
 
 func probeDaemonHealth(u string) healthProbeResult {
@@ -151,12 +164,20 @@ func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-c
 			return err
 		}
 
-		if res.ready {
+		matchedChild := true
+		if opts.expectedPID > 0 && res.pid != opts.expectedPID {
+			matchedChild = false
+		}
+		if opts.expectedNonce != "" && res.bootNonce != opts.expectedNonce {
+			matchedChild = false
+		}
+
+		if matchedChild && res.ready {
 			return nil
 		}
 
 		now := nowFn()
-		if res.migrating {
+		if matchedChild && res.migrating {
 			if migratingDeadline.IsZero() {
 				migratingDeadline = now.Add(opts.migratingTimeout)
 			}
@@ -370,30 +391,24 @@ func runStart(webEnabled bool) error {
 		args = append(args, "--no-web")
 	}
 
+	var nonceBuf [16]byte
+	_, _ = rand.Read(nonceBuf[:])
+	bootNonce := hex.EncodeToString(nonceBuf[:])
+
 	cmd := exec.Command(os.Args[0], args...)
 	cmd.SysProcAttr = daemonSysProcAttr()
 	daemonExtraSetup(cmd)
 	cmd.Stdout = nil
 	logPath := logFilePath()
 	lf, logErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	env := append(os.Environ(), "MUNINN_BOOT_NONCE="+bootNonce)
 	if logErr == nil {
 		cmd.Stderr = lf
-		// Also tell the child its own log path via MUNINN_LOG_FILE (rather
-		// than relying on the redirected stderr fd above) so the daemon
-		// opens an independent, reopenable descriptor on the same file
-		// (#850) and records it as its authoritative log destination
-		// (#852) — the same file `muninn logs` already reads by default,
-		// now confirmed rather than assumed. An explicit --log-file/
-		// MUNINN_LOG_FILE the user already set takes priority (buildDaemonArgs
-		// doesn't forward it, so only an inherited env value could compete,
-		// and Environ() below overwrites it with logPath either way — if a
-		// user wants a different daemon log path they invoke the daemon
-		// directly rather than through `muninn start`, same as any other
-		// flag `checkStartArgs` refuses).
-		cmd.Env = append(os.Environ(), "MUNINN_LOG_FILE="+logPath)
+		env = append(env, "MUNINN_LOG_FILE="+logPath)
 	} else {
 		cmd.Stderr = nil
 	}
+	cmd.Env = env
 	cmd.Stdin = nil
 	if err := cmd.Start(); err != nil {
 		if lf != nil {
@@ -421,6 +436,8 @@ func runStart(webEnabled bool) error {
 	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPortFromArgs(args)) + "/mcp/health"
 	readyErr := waitForDaemonReady(context.Background(), daemonReadyOptions{
 		healthURL:        mcpHealthURL,
+		expectedPID:      cmd.Process.Pid,
+		expectedNonce:    bootNonce,
 		startupTimeout:   defaultDaemonStartupTimeout,
 		migratingTimeout: daemonMigratingTimeout(),
 		pollInterval:     defaultDaemonPollInterval,

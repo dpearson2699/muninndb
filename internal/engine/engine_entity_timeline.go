@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
@@ -28,13 +29,14 @@ type EntityTimeline struct {
 	Total        int             `json:"total,omitempty"`
 	Truncated    bool            `json:"truncated,omitempty"`
 	NextCursor   string          `json:"next_cursor,omitempty"`
+	HighKey      string          `json:"-"`
 }
 
 func (e *Engine) GetEntityTimeline(ctx context.Context, vault string, entityName string, limit int) (*EntityTimeline, error) {
-	return e.GetEntityTimelinePage(ctx, vault, entityName, time.Time{}, "", limit)
+	return e.GetEntityTimelinePage(ctx, vault, entityName, time.Time{}, "", time.Time{}, "", limit)
 }
 
-func (e *Engine) GetEntityTimelinePage(ctx context.Context, vault string, entityName string, afterCreatedAt time.Time, afterID string, limit int) (*EntityTimeline, error) {
+func (e *Engine) GetEntityTimelinePage(ctx context.Context, vault string, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*EntityTimeline, error) {
 	if entityName == "" {
 		return nil, fmt.Errorf("entity_name is required")
 	}
@@ -43,6 +45,9 @@ func (e *Engine) GetEntityTimelinePage(ctx context.Context, vault string, entity
 	}
 	if limit > 50 {
 		limit = 50
+	}
+	if auth.ObserveFromContext(ctx) {
+		ctx = storage.ContextWithNoAccessCacheStamp(ctx)
 	}
 
 	ws := e.store.ResolveVaultPrefix(vault)
@@ -92,6 +97,21 @@ func (e *Engine) GetEntityTimelinePage(ctx context.Context, vault string, entity
 		return entries[i].EngramID < entries[j].EngramID
 	})
 
+	var highKey string
+	if !maxCreatedAt.IsZero() || maxID != "" {
+		bounded := entries[:0]
+		for _, entry := range entries {
+			if entry.CreatedAt.Before(maxCreatedAt) || (entry.CreatedAt.Equal(maxCreatedAt) && entry.EngramID <= maxID) {
+				bounded = append(bounded, entry)
+			}
+		}
+		entries = bounded
+		highKey = fmt.Sprintf("%d:%s", maxCreatedAt.UTC().UnixNano(), maxID)
+	} else if len(entries) > 0 {
+		last := entries[len(entries)-1]
+		highKey = fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID)
+	}
+
 	total := len(entries)
 	if !afterCreatedAt.IsZero() || afterID != "" {
 		filtered := entries[:0]
@@ -123,5 +143,6 @@ func (e *Engine) GetEntityTimelinePage(ctx context.Context, vault string, entity
 		Count:        len(entries),
 		Total:        total,
 		Truncated:    truncated,
+		HighKey:      highKey,
 	}, nil
 }

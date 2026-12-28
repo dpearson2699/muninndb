@@ -55,13 +55,14 @@ func ReadContinuation(id string) string {
 }
 
 type PageSpec[T any, E any] struct {
-	Items         []T
-	HasMoreAfter  bool
-	MaxBytes      int
-	BuildEnvelope func(items []T, nextCursor string, truncated bool) E
-	MakeCursor    func(lastItem T) (string, error)
-	ShrinkRow     func(item T, previewBytes int) T
-	MeasureWire   func(env E) (int, error)
+	Items          []T
+	HasMoreAfter   bool
+	MaxBytes       int
+	BuildEnvelope  func(items []T, nextCursor string, truncated bool) E
+	MakeCursor     func(lastItem T) (string, error)
+	ShrinkRow      func(item T, previewBytes int) T
+	ShrinkEnvelope func(env E, maxFieldBytes int) E
+	MeasureWire    func(env E) (int, error)
 }
 
 type EncodedPage[T any, E any] struct {
@@ -83,9 +84,49 @@ func EncodePage[T any, E any](spec PageSpec[T, E]) (EncodedPage[T, E], error) {
 			return len(b), nil
 		}
 	}
+	fitEnvelope := func(env E, n int) (E, int, error) {
+		if spec.MaxBytes <= 0 || n <= spec.MaxBytes {
+			return env, n, nil
+		}
+		if spec.ShrinkEnvelope == nil {
+			var zero E
+			return zero, n, NewError(CodeTooLarge, fmt.Sprintf("response envelope (%d bytes) exceeds byte budget (%d)", n, spec.MaxBytes))
+		}
+		eLo, eHi := 0, spec.MaxBytes
+		var fitEnv E
+		fitBytes := n
+		found := false
+		for eLo <= eHi {
+			mid := eLo + (eHi-eLo)/2
+			cand := spec.ShrinkEnvelope(env, mid)
+			cn, cErr := measure(cand)
+			if cErr != nil {
+				var zero E
+				return zero, 0, cErr
+			}
+			if cn <= spec.MaxBytes {
+				found = true
+				fitEnv = cand
+				fitBytes = cn
+				eLo = mid + 1
+			} else {
+				eHi = mid - 1
+			}
+		}
+		if !found {
+			var zero E
+			return zero, fitBytes, NewError(CodeTooLarge, fmt.Sprintf("response envelope (%d bytes) exceeds byte budget (%d)", fitBytes, spec.MaxBytes))
+		}
+		return fitEnv, fitBytes, nil
+	}
+
 	if len(spec.Items) == 0 {
 		env := spec.BuildEnvelope(spec.Items, "", false)
 		n, err := measure(env)
+		if err != nil {
+			return EncodedPage[T, E]{}, err
+		}
+		env, n, err = fitEnvelope(env, n)
 		if err != nil {
 			return EncodedPage[T, E]{}, err
 		}
@@ -168,6 +209,10 @@ func EncodePage[T any, E any](spec PageSpec[T, E]) (EncodedPage[T, E], error) {
 		if mErr != nil {
 			return EncodedPage[T, E]{}, mErr
 		}
+		env, n, mErr = fitEnvelope(env, n)
+		if mErr != nil {
+			return EncodedPage[T, E]{}, mErr
+		}
 		return EncodedPage[T, E]{
 			Envelope:   env,
 			Items:      row,
@@ -205,6 +250,10 @@ func EncodePage[T any, E any](spec PageSpec[T, E]) (EncodedPage[T, E], error) {
 		bestMinRow = spec.ShrinkRow(spec.Items[0], 0)
 		var mErr error
 		bestEnv, bestCursor, bestBytes, mErr = buildAndMeasure([]T{bestMinRow}, more)
+		if mErr != nil {
+			return EncodedPage[T, E]{}, mErr
+		}
+		bestEnv, bestBytes, mErr = fitEnvelope(bestEnv, bestBytes)
 		if mErr != nil {
 			return EncodedPage[T, E]{}, mErr
 		}

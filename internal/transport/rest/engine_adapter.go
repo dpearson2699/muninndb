@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
@@ -177,7 +178,7 @@ func (w *RESTEngineWrapper) GetSession(ctx context.Context, req *GetSessionReque
 	if req.Before != "" {
 		u, err := storage.ParseULID(req.Before)
 		if err != nil {
-			return nil, fmt.Errorf("invalid 'before' cursor: %w", err)
+			return nil, app.InvalidArgument(fmt.Sprintf("invalid 'before' cursor: %v", err), "before")
 		}
 		before = &u
 	}
@@ -208,8 +209,12 @@ func (w *RESTEngineWrapper) GetSession(ctx context.Context, req *GetSessionReque
 	}, nil
 }
 
-func (w *RESTEngineWrapper) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, limit int) (*engine.EntityTimeline, error) {
-	return w.engine.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, limit)
+func (w *RESTEngineWrapper) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error) {
+	return w.engine.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+}
+
+func (w *RESTEngineWrapper) VaultIncarnation(vault string) string {
+	return w.engine.VaultIncarnation(vault)
 }
 
 func (w *RESTEngineWrapper) GetActivityCounts(ctx context.Context, req *ActivityCountsRequest) (*ActivityCountsResponse, error) {
@@ -370,7 +375,11 @@ func (w *RESTEngineWrapper) Restore(ctx context.Context, vault, engramID string)
 
 func (w *RESTEngineWrapper) Traverse(ctx context.Context, vault string, req *TraverseRequest) (*TraverseResponse, error) {
 	start := time.Now()
-	nodes, edges, err := w.engine.Traverse(ctx, vault, req.StartID, req.MaxHops, req.MaxNodes, req.FollowEntities)
+	rels := req.RelTypes
+	if len(rels) == 0 {
+		rels = req.Relations
+	}
+	nodes, edges, err := w.engine.Traverse(ctx, vault, req.StartID, req.MaxHops, req.MaxNodes, req.FollowEntities, rels...)
 	if err != nil {
 		return nil, err
 	}
@@ -388,9 +397,10 @@ func (w *RESTEngineWrapper) Traverse(ctx context.Context, vault string, req *Tra
 	restEdges := make([]TraversalEdge, len(edges))
 	for i, e := range edges {
 		restEdges[i] = TraversalEdge{
-			FromID: e.From.String(),
-			ToID:   e.To.String(),
-			Weight: e.Weight,
+			FromID:  e.From.String(),
+			ToID:    e.To.String(),
+			RelType: e.RelType.Name(),
+			Weight:  e.Weight,
 		}
 	}
 	return &TraverseResponse{

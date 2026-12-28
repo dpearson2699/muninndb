@@ -134,7 +134,7 @@ func (rb *RingBuffer) ReadAfter(afterSeq uint64, max int) ([]LogEntry, uint64, u
 	}
 	oldestSeq := rb.entries[start].Seq
 	var dropped uint64
-	if afterSeq > 0 && oldestSeq > afterSeq+1 {
+	if oldestSeq > afterSeq+1 {
 		dropped = oldestSeq - (afterSeq + 1)
 	}
 

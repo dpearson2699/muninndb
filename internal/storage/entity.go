@@ -823,20 +823,27 @@ func (ps *PebbleStore) UpdateDigestLocked(ctx context.Context, ws [8]byte, id UL
 	}
 	batch.Set(metaKey, metaSlice, nil)
 
-	flags, flagsErr := ps.getDigestFlagsRaw([16]byte(id))
+	flags, revs, flagsErr := ps.getDigestStateRaw([16]byte(id))
 	if flagsErr != nil {
 		if !errors.Is(flagsErr, pebble.ErrNotFound) {
 			return fmt.Errorf("UpdateDigest: read digest flags: %w", flagsErr)
 		}
 		flags = 0
+		revs = DigestStageRevs{}
 	}
 	if summary != "" || len(keyPoints) > 0 {
 		flags |= digestSummarizedFlag
+		if revs.Summary == 0 {
+			revs.Summary = 1
+		}
 	}
 	if memoryType != "" || typeLabel != "" {
 		flags |= digestClassifiedFlag
+		if revs.Classification == 0 {
+			revs.Classification = 1
+		}
 	}
-	batch.Set(keys.DigestFlagsKey([16]byte(id)), encodeDigestFlags(flags), nil)
+	batch.Set(keys.DigestFlagsKey([16]byte(id)), encodeDigestState(flags, revs), nil)
 
 	testRMWPoint("UpdateDigest", ws, id)
 

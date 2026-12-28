@@ -1223,6 +1223,10 @@ components:
           format: int64
         db_writable:
           type: boolean
+        pid:
+          type: integer
+        boot_nonce:
+          type: string
 
     ReadyResponse:
       type: object

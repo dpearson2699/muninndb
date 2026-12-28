@@ -20,7 +20,10 @@ const (
 	defaultShutdownPhase4Timeout  = 10 * time.Second
 )
 
-var errShutdownPhase4Timeout = errors.New("shutdown phase 4 exceeded reserved storage close budget")
+var (
+	errShutdownPhase4Timeout = errors.New("shutdown phase 4 exceeded reserved storage close budget")
+	errShutdownIncomplete    = errors.New("shutdown incomplete: active handlers or workers did not stop within budget")
+)
 
 type transportShutdown struct {
 	name       string
@@ -77,13 +80,26 @@ func (p *shutdownPlan) withDefaults() shutdownPlan {
 
 func runGracefulShutdown(plan shutdownPlan) error {
 	p := plan.withDefaults()
-	runShutdownPhase1(p)
-	runShutdownPhase2(p)
-	runShutdownPhase3(p)
+	p1Clean := runShutdownPhase1(p)
+	p2Clean := runShutdownPhase2(p)
+	p3Clean := runShutdownPhase3(p)
+	if !p1Clean || !p2Clean || !p3Clean {
+		slog.Error("shutdown incomplete: skipping Pebble close to avoid closing DB under live writers",
+			"phase1_clean", p1Clean, "phase2_clean", p2Clean, "phase3_clean", p3Clean)
+		var errs []error
+		errs = append(errs, fmt.Errorf("%w (phase1=%v phase2=%v phase3=%v)", errShutdownIncomplete, p1Clean, p2Clean, p3Clean))
+		if p.closeAudit != nil {
+			if err := p.closeAudit(); err != nil {
+				slog.Error("audit logger close error", "err", err)
+				errs = append(errs, fmt.Errorf("audit close: %w", err))
+			}
+		}
+		return errors.Join(errs...)
+	}
 	return runShutdownPhase4(p)
 }
 
-func runShutdownPhase1(p shutdownPlan) {
+func runShutdownPhase1(p shutdownPlan) bool {
 	if p.markNotReady != nil {
 		p.markNotReady()
 	}
@@ -91,7 +107,7 @@ func runShutdownPhase1(p shutdownPlan) {
 		p.streamRegistry.SealAndCancel("shutdown")
 	}
 	if len(p.transports) == 0 {
-		return
+		return true
 	}
 
 	gracefulCtx, gracefulCancel := context.WithTimeout(context.Background(), p.phase1Graceful)
@@ -132,7 +148,7 @@ func runShutdownPhase1(p shutdownPlan) {
 	for {
 		select {
 		case <-done:
-			return
+			return true
 		case <-graceTimer.C:
 			for i, tr := range p.transports {
 				if !finished[i].Load() && tr.forceClose != nil {
@@ -141,18 +157,18 @@ func runShutdownPhase1(p shutdownPlan) {
 				}
 			}
 		case <-hardTimer.C:
-			slog.Warn("shutdown phase 1 exceeded budget; advancing to phase 2", "budget", p.phase1Total)
-			return
+			slog.Error("shutdown phase 1 exceeded budget; straggler transports still running", "budget", p.phase1Total)
+			return false
 		}
 	}
 }
 
-func runShutdownPhase2(p shutdownPlan) {
+func runShutdownPhase2(p shutdownPlan) bool {
 	if p.cancelServer != nil {
 		p.cancelServer()
 	}
 	if len(p.backgroundWorkers) == 0 {
-		return
+		return true
 	}
 	var g errgroup.Group
 	for _, w := range p.backgroundWorkers {
@@ -178,14 +194,16 @@ func runShutdownPhase2(p shutdownPlan) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
-		slog.Warn("shutdown phase 2 exceeded budget; advancing to phase 3", "budget", p.phase2Timeout)
+		slog.Error("shutdown phase 2 exceeded budget; background workers still running", "budget", p.phase2Timeout)
+		return false
 	}
 }
 
-func runShutdownPhase3(p shutdownPlan) {
+func runShutdownPhase3(p shutdownPlan) bool {
 	if p.stopEngine == nil && len(p.cognitiveWorkers) == 0 {
-		return
+		return true
 	}
 	done := make(chan struct{})
 	go func() {
@@ -213,8 +231,10 @@ func runShutdownPhase3(p shutdownPlan) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
-		slog.Warn("shutdown phase 3 exceeded budget; advancing to phase 4", "budget", p.phase3Timeout)
+		slog.Error("shutdown phase 3 exceeded budget; engine or cognitive workers still running", "budget", p.phase3Timeout)
+		return false
 	}
 }
 

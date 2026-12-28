@@ -783,7 +783,7 @@ func (s *MCPServer) handleRead(ctx context.Context, w http.ResponseWriter, id js
 
 	resp, err := s.engine.Read(ctx, &mbp.ReadRequest{ID: engramID, Vault: vault, ReadOnly: readOnly})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	sendResult(w, id, textContent(mustJSON(readResponseToMemory(resp))))
@@ -869,7 +869,7 @@ func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id js
 		Vault:    vault,
 	})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	if !known || len(relRes.Notes) > 0 {
@@ -1203,17 +1203,25 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 		sendArgError(w, id, argRejectConflictingAlias, app.FormatConflictMessage("cursor", "before"))
 		return
 	}
+	if before != "" {
+		if _, err := storage.ParseULID(before); err != nil {
+			sendError(w, id, -32602, "invalid params: 'before' must be a memory id (the next_before of a previous page)")
+			return
+		}
+	}
 
 	callerScope := s.cursorScopeHash(ctx, vault)
+	incarnation := s.vaultIncarnation(vault)
 	filterHash := app.HashCursorField(since.UTC().Format(time.RFC3339Nano))
 	var highKey string
 	if cursorStr != "" {
 		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
-			Vault:      vault,
-			Op:         "session",
-			ScopeHash:  callerScope,
-			FilterHash: filterHash,
-			Dir:        "desc",
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "session",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "desc",
 		})
 		if vErr != nil {
 			sendError(w, id, -32602, vErr.Error())
@@ -1225,7 +1233,7 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 
 	result, err := s.engine.Session(ctx, vault, SessionRequest{Since: since, Before: before, Offset: offset, Limit: limit})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	if highKey == "" && len(result.Writes) > 0 {
@@ -1256,13 +1264,15 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 		},
 		MakeCursor: func(last SessionEntry) (string, error) {
 			return s.cursors.Sign(app.CursorPayload{
-				Vault:      vault,
-				Op:         "session",
-				ScopeHash:  callerScope,
-				FilterHash: filterHash,
-				Dir:        "desc",
-				HighKey:    highKey,
-				LastKey:    last.ID,
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "session",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "desc",
+				Cutoff:      since.UTC().Format(time.RFC3339Nano),
+				HighKey:     highKey,
+				LastKey:     last.ID,
 			})
 		},
 		ShrinkRow: func(item SessionEntry, previewBytes int) SessionEntry {
@@ -1283,10 +1293,31 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 		},
 	})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	sendResult(w, id, textContent(mustJSON(page.Envelope)))
+}
+
+type vaultIncarnationProvider interface {
+	VaultIncarnation(vault string) string
+}
+
+func (s *MCPServer) vaultIncarnation(vault string) string {
+	if p, ok := s.engine.(vaultIncarnationProvider); ok {
+		if inc := p.VaultIncarnation(vault); inc != "" {
+			return inc
+		}
+	}
+	return "v0:" + vault
+}
+
+func sendMappedError(w http.ResponseWriter, id json.RawMessage, err error) {
+	code, msg := app.ToMCP(err)
+	if code == app.MCPCodeInternal {
+		msg = "tool error: " + msg
+	}
+	sendError(w, id, code, msg)
 }
 
 func (s *MCPServer) cursorScopeHash(ctx context.Context, vault string) string {
@@ -2692,17 +2723,32 @@ func uint64Arg(args map[string]any, key string) (*uint64, bool, string) {
 		return nil, false, ""
 	}
 	switch v := raw.(type) {
-	case float64:
-		if v < 0 || v != float64(uint64(v)) {
+	case json.Number:
+		u, err := strconv.ParseUint(strings.TrimSpace(v.String()), 10, 64)
+		if err != nil {
 			return nil, false, key + " must be a non-negative integer"
 		}
-		u := uint64(v)
 		return &u, true, ""
 	case string:
 		u, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
 		if err != nil {
 			return nil, false, key + " must be a non-negative integer"
 		}
+		return &u, true, ""
+	case uint64:
+		u := v
+		return &u, true, ""
+	case int64:
+		if v < 0 {
+			return nil, false, key + " must be a non-negative integer"
+		}
+		u := uint64(v)
+		return &u, true, ""
+	case float64:
+		if v < 0 || v > float64(uint64(1)<<53) || v != float64(uint64(v)) {
+			return nil, false, key + " must be a non-negative integer"
+		}
+		u := uint64(v)
 		return &u, true, ""
 	default:
 		return nil, false, key + " must be a non-negative integer"
@@ -3228,7 +3274,7 @@ func (s *MCPServer) handleEntities(ctx context.Context, w http.ResponseWriter, i
 }
 
 type entityTimelinePager interface {
-	GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, limit int) (*engine.EntityTimeline, error)
+	GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error)
 }
 
 func parseTimelineCursorKey(lastKey string) (time.Time, string, error) {
@@ -3273,17 +3319,21 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 	}
 
 	callerScope := s.cursorScopeHash(ctx, vault)
+	incarnation := s.vaultIncarnation(vault)
 	filterHash := app.HashCursorField(strings.ToLower(strings.TrimSpace(entityName)))
 	var afterCreatedAt time.Time
 	var afterID string
+	var maxCreatedAt time.Time
+	var maxID string
 	var highKey string
 	if cursorStr != "" {
 		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
-			Vault:      vault,
-			Op:         "entity_timeline",
-			ScopeHash:  callerScope,
-			FilterHash: filterHash,
-			Dir:        "asc",
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "entity_timeline",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "asc",
 		})
 		if vErr != nil {
 			sendError(w, id, -32602, vErr.Error())
@@ -3296,27 +3346,45 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 			return
 		}
 		highKey = payload.HighKey
+		if highKey != "" {
+			maxCreatedAt, maxID, pErr = parseTimelineCursorKey(highKey)
+			if pErr != nil {
+				sendError(w, id, -32602, pErr.Error())
+				return
+			}
+		}
 	}
 
 	var timeline *engine.EntityTimeline
 	var err error
 	if pager, ok := s.engine.(entityTimelinePager); ok {
-		timeline, err = pager.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, limit)
+		timeline, err = pager.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
 	} else {
 		timeline, err = s.engine.GetEntityTimeline(ctx, vault, entityName, limit)
-		if err == nil && timeline != nil && (!afterCreatedAt.IsZero() || afterID != "") {
-			filtered := make([]engine.TimelineEntry, 0, len(timeline.Entries))
-			for _, e := range timeline.Entries {
-				if e.CreatedAt.After(afterCreatedAt) || (e.CreatedAt.Equal(afterCreatedAt) && e.EngramID > afterID) {
-					filtered = append(filtered, e)
+		if err == nil && timeline != nil {
+			if !maxCreatedAt.IsZero() || maxID != "" {
+				bounded := make([]engine.TimelineEntry, 0, len(timeline.Entries))
+				for _, e := range timeline.Entries {
+					if e.CreatedAt.Before(maxCreatedAt) || (e.CreatedAt.Equal(maxCreatedAt) && e.EngramID <= maxID) {
+						bounded = append(bounded, e)
+					}
 				}
+				timeline.Entries = bounded
 			}
-			timeline.Entries = filtered
-			timeline.Count = len(filtered)
+			if !afterCreatedAt.IsZero() || afterID != "" {
+				filtered := make([]engine.TimelineEntry, 0, len(timeline.Entries))
+				for _, e := range timeline.Entries {
+					if e.CreatedAt.After(afterCreatedAt) || (e.CreatedAt.Equal(afterCreatedAt) && e.EngramID > afterID) {
+						filtered = append(filtered, e)
+					}
+				}
+				timeline.Entries = filtered
+				timeline.Count = len(filtered)
+			}
 		}
 	}
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	if timeline == nil {
@@ -3331,29 +3399,32 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 	if !timeline.Exists && (len(timeline.Entries) > 0 || timeline.MentionCount > 0 || !timeline.FirstSeen.IsZero()) {
 		timeline.Exists = true
 	}
-	if !timeline.Exists {
-		sendResult(w, id, textContent(mustJSON(engine.EntityTimeline{
-			Entity:       entityName,
-			Exists:       false,
-			MentionCount: 0,
-			Entries:      []engine.TimelineEntry{},
-			Count:        0,
-		})))
-		return
-	}
-	if highKey == "" && len(timeline.Entries) > 0 {
-		first := timeline.Entries[0]
-		highKey = fmt.Sprintf("%d:%s", first.CreatedAt.UTC().UnixNano(), first.EngramID)
+	if highKey == "" {
+		if timeline.HighKey != "" {
+			highKey = timeline.HighKey
+		} else if len(timeline.Entries) > 0 {
+			last := timeline.Entries[len(timeline.Entries)-1]
+			highKey = fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID)
+		}
 	}
 
 	budget := app.ResolveMCPBudget(maxBytes)
 	page, err := app.EncodePage(app.PageSpec[engine.TimelineEntry, engine.EntityTimeline]{
 		Items:        timeline.Entries,
-		HasMoreAfter: timeline.Truncated,
+		HasMoreAfter: timeline.Exists && timeline.Truncated,
 		MaxBytes:     budget,
 		BuildEnvelope: func(items []engine.TimelineEntry, nextCursor string, truncated bool) engine.EntityTimeline {
 			if items == nil {
 				items = []engine.TimelineEntry{}
+			}
+			if !timeline.Exists {
+				return engine.EntityTimeline{
+					Entity:       entityName,
+					Exists:       false,
+					MentionCount: 0,
+					Entries:      []engine.TimelineEntry{},
+					Count:        0,
+				}
 			}
 			out := *timeline
 			out.Entries = items
@@ -3364,13 +3435,14 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 		},
 		MakeCursor: func(last engine.TimelineEntry) (string, error) {
 			return s.cursors.Sign(app.CursorPayload{
-				Vault:      vault,
-				Op:         "entity_timeline",
-				ScopeHash:  callerScope,
-				FilterHash: filterHash,
-				Dir:        "asc",
-				HighKey:    highKey,
-				LastKey:    fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID),
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "entity_timeline",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "asc",
+				HighKey:     highKey,
+				LastKey:     fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID),
 			})
 		},
 		ShrinkRow: func(item engine.TimelineEntry, previewBytes int) engine.TimelineEntry {
@@ -3397,12 +3469,17 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 			}
 			return out
 		},
+		ShrinkEnvelope: func(env engine.EntityTimeline, maxFieldBytes int) engine.EntityTimeline {
+			truncatedName, _ := app.TruncateUTF8Runes(env.Entity, maxFieldBytes)
+			env.Entity = truncatedName
+			return env
+		},
 		MeasureWire: func(env engine.EntityTimeline) (int, error) {
 			return mcpWireBytes(id, env)
 		},
 	})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	sendResult(w, id, textContent(mustJSON(page.Envelope)))

@@ -319,7 +319,7 @@ func (m *MockEngine) GetGuide(ctx context.Context, vault string) (string, error)
 	return "MuninnDB Guide for vault \"default\"\n\nThis vault has 100 memories.", nil
 }
 
-func (m *MockEngine) GetEntityTimelinePage(_ context.Context, _ string, entityName string, _ time.Time, _ string, _ int) (*engine.EntityTimeline, error) {
+func (m *MockEngine) GetEntityTimelinePage(_ context.Context, _ string, entityName string, _ time.Time, _ string, _ time.Time, _ string, _ int) (*engine.EntityTimeline, error) {
 	return &engine.EntityTimeline{
 		Entity:       entityName,
 		Exists:       false,

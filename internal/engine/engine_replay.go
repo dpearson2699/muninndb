@@ -22,7 +22,7 @@ const maxReplayFails = 3
 
 // ErrEnrichmentConflict is returned when an explicit enrichment apply request
 // targets an engram that changed after the caller fetched it.
-var ErrEnrichmentConflict = errors.New("enrichment conflict")
+var ErrEnrichmentConflict error = typedSentinelError{msg: "enrichment conflict", conflict: true}
 
 // ReplayEnrichmentResult holds the outcome of a replay enrichment run.
 type ReplayEnrichmentResult struct {
@@ -282,7 +282,7 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				lastCheckedID = id
 				continue
 			}
-			flags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(eng.ID))
+			flags, revs, _ := e.store.GetDigestState(ctx, eng.ID)
 			missing := stageMask &^ plugin.EnrichmentStages(flags)
 			if missing == 0 {
 				lastCheckedID = id
@@ -300,7 +300,7 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				MissingStages: stageNames(validStages, missing),
 				DigestFlags:   flags,
 				InputRev:      enrichmentInputRev(eng),
-				StageRevs:     enrichmentStageRevs(flags),
+				StageRevs:     enrichmentStageRevs(revs),
 			})
 			candidatesThisBatch++
 			lastCheckedID = id
@@ -388,7 +388,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: get engram: %w", err)
 	}
-	currentFlags, flagsErr := e.store.GetDigestFlags(ctx, id)
+	_, currentRevs, flagsErr := e.store.GetDigestState(ctx, id)
 	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
 		return nil, fmt.Errorf("apply enrichment: get digest flags: %w", flagsErr)
 	}
@@ -408,7 +408,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	}
 	if req.ExpectedStageRev != nil {
 		for _, name := range stageNames(defaultReplayStages, applied) {
-			curStageRev := enrichmentStageRev(currentFlags, plugin.EnrichmentStage(name))
+			curStageRev := stageRevFor(currentRevs, plugin.EnrichmentStage(name))
 			if curStageRev != *req.ExpectedStageRev {
 				return nil, fmt.Errorf("%w: stage %s rev %d, expected %d",
 					ErrEnrichmentConflict, name, curStageRev, *req.ExpectedStageRev)
@@ -416,23 +416,41 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		}
 	}
 
-	ref := plugin.EngramRef{WS: ws, ID: id}
-	if err := plugin.PersistManualEnrichmentLocked(ctx, e.store, ref, req.Source, result); err != nil {
-		return nil, fmt.Errorf("apply enrichment: %w", err)
+	write := storage.ManualEnrichmentWrite{
+		Summary:    result.Summary,
+		KeyPoints:  result.KeyPoints,
+		MemoryType: result.MemoryType,
+		TypeLabel:  result.TypeLabel,
+		Source:     req.Source,
+		StageFlags: uint16(applied),
+		BumpStages: uint16(applied),
 	}
-	if empty := completed &^ produced; empty != 0 {
-		if err := e.store.SetDigestFlagLocked(ctx, id, uint16(empty)); err != nil {
-			return nil, fmt.Errorf("apply enrichment: mark empty stages complete: %w", err)
+	if len(result.Entities) > 0 {
+		write.Entities = make([]storage.EntityRecord, len(result.Entities))
+		for i, entity := range result.Entities {
+			write.Entities[i] = storage.EntityRecord{
+				Name:       entity.Name,
+				Type:       entity.Type,
+				Confidence: entity.Confidence,
+			}
+		}
+	}
+	if len(result.Relationships) > 0 {
+		write.Relationships = make([]storage.RelationshipRecord, len(result.Relationships))
+		for i, rel := range result.Relationships {
+			write.Relationships[i] = storage.RelationshipRecord{
+				FromEntity: rel.FromEntity,
+				ToEntity:   rel.ToEntity,
+				RelType:    rel.RelType,
+				Weight:     rel.Weight,
+				Source:     req.Source,
+			}
 		}
 	}
 
-	updated, err := e.store.GetEngramUncached(ctx, ws, id)
+	updated, flags, revs, err := e.store.ApplyManualEnrichmentLocked(ctx, ws, id, write)
 	if err != nil {
-		return nil, fmt.Errorf("apply enrichment: reload engram: %w", err)
-	}
-	flags, err := e.store.GetDigestFlags(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("apply enrichment: reload digest flags: %w", err)
+		return nil, fmt.Errorf("apply enrichment: %w", err)
 	}
 
 	return &EnrichmentApplyResult{
@@ -441,7 +459,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		UpdatedAt:     updated.UpdatedAt,
 		DigestFlags:   flags,
 		InputRev:      enrichmentInputRev(updated),
-		StageRevs:     enrichmentStageRevs(flags),
+		StageRevs:     enrichmentStageRevs(revs),
 	}, nil
 }
 
@@ -461,19 +479,27 @@ func enrichmentInputRev(eng *storage.Engram) uint64 {
 	return rev
 }
 
-func enrichmentStageRev(flags uint16, stage plugin.EnrichmentStages) uint64 {
-	if flags&uint16(stage) != 0 {
-		return 1
+func stageRevFor(revs storage.DigestStageRevs, stage plugin.EnrichmentStages) uint64 {
+	switch stage {
+	case plugin.DigestEntities:
+		return revs.Entities
+	case plugin.DigestRelationships:
+		return revs.Relationships
+	case plugin.DigestClassified:
+		return revs.Classification
+	case plugin.DigestSummarized:
+		return revs.Summary
+	default:
+		return 0
 	}
-	return 0
 }
 
-func enrichmentStageRevs(flags uint16) map[string]uint64 {
+func enrichmentStageRevs(revs storage.DigestStageRevs) map[string]uint64 {
 	return map[string]uint64{
-		"entities":       enrichmentStageRev(flags, plugin.DigestEntities),
-		"relationships":  enrichmentStageRev(flags, plugin.DigestRelationships),
-		"classification": enrichmentStageRev(flags, plugin.DigestClassified),
-		"summary":        enrichmentStageRev(flags, plugin.DigestSummarized),
+		"entities":       revs.Entities,
+		"relationships":  revs.Relationships,
+		"classification": revs.Classification,
+		"summary":        revs.Summary,
 	}
 }
 

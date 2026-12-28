@@ -780,9 +780,11 @@ func TestApplyEnrichment_ExplicitStagesAndRepeatedLinks(t *testing.T) {
 	}
 	req.StagesCompleted = []string{"summary", "entities", "summary"}
 	empty, err := eng.ApplyEnrichment(ctx, vault, req)
-	if err != nil || empty.DigestFlags != plugin.DigestEntities|plugin.DigestSummarized || !slices.Equal(empty.AppliedStages, []string{"entities", "summary"}) {
+	if err != nil || empty.DigestFlags != plugin.DigestEntities|plugin.DigestSummarized || !slices.Equal(empty.AppliedStages, []string{"entities", "summary"}) || !empty.UpdatedAt.After(before.UpdatedAt) {
 		t.Fatalf("explicit empty completion = %+v, err=%v", empty, err)
 	}
+	prevUpdatedAt := empty.UpdatedAt
+	req.ExpectedUpdatedAt = prevUpdatedAt
 	req.StagesCompleted = nil
 	req.Entities = []EnrichmentApplyEntity{{Name: "app"}, {Name: "database", Type: "tool"}}
 	for _, tc := range []struct{ source, entityType, wantSource string }{
@@ -792,9 +794,11 @@ func TestApplyEnrichment_ExplicitStagesAndRepeatedLinks(t *testing.T) {
 		req.Source = tc.source
 		req.Entities[0].Type = tc.entityType
 		applied, err := eng.ApplyEnrichment(ctx, vault, req)
-		if err != nil || !slices.Equal(applied.AppliedStages, []string{"entities"}) || !applied.UpdatedAt.Equal(before.UpdatedAt) {
+		if err != nil || !slices.Equal(applied.AppliedStages, []string{"entities"}) || !applied.UpdatedAt.After(prevUpdatedAt) {
 			t.Fatalf("graph update = %+v, err=%v", applied, err)
 		}
+		prevUpdatedAt = applied.UpdatedAt
+		req.ExpectedUpdatedAt = prevUpdatedAt
 		record, err := eng.store.GetEntityRecord(ctx, ws, "app")
 		if err != nil || record == nil || record.Type != tc.entityType || record.Source != tc.wantSource || record.MentionCount != 1 {
 			t.Fatalf("updated entity = %+v, err=%v", record, err)

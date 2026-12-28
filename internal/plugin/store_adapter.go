@@ -29,19 +29,48 @@ func NewEnrichmentStore(store *storage.PebbleStore, source string) EnrichmentSto
 }
 
 func PersistManualEnrichment(ctx context.Context, store *storage.PebbleStore, ref EngramRef, source string, result *EnrichmentResult) error {
-	if source == "" {
-		source = "mcp_agent"
-	}
-	adapter := &pluginStoreAdapter{store: store, source: source, explicit: true}
-	return persistEnrichmentResult(ctx, adapter, ref, AllEnrichmentStages, result, adapter.explicit)
+	unlock := store.LockEngram(storage.ULID(ref.ID))
+	defer unlock()
+	return PersistManualEnrichmentLocked(ctx, store, ref, source, result)
 }
 
 func PersistManualEnrichmentLocked(ctx context.Context, store *storage.PebbleStore, ref EngramRef, source string, result *EnrichmentResult) error {
+	if result == nil {
+		return fmt.Errorf("enrich returned nil result")
+	}
 	if source == "" {
 		source = "mcp_agent"
 	}
-	adapter := &pluginStoreAdapter{store: store, source: source, explicit: true, locked: true}
-	return persistEnrichmentResult(ctx, adapter, ref, AllEnrichmentStages, result, adapter.explicit)
+	stages := result.CompletedStages()
+	w := storage.ManualEnrichmentWrite{
+		Summary:    result.Summary,
+		KeyPoints:  result.KeyPoints,
+		MemoryType: result.MemoryType,
+		TypeLabel:  result.TypeLabel,
+		Source:     source,
+		StageFlags: uint16(stages),
+		BumpStages: uint16(stages),
+	}
+	if len(result.Entities) > 0 {
+		w.Entities = make([]storage.EntityRecord, len(result.Entities))
+		for i, entity := range result.Entities {
+			w.Entities[i] = storage.EntityRecord{Name: entity.Name, Type: entity.Type, Confidence: entity.Confidence}
+		}
+	}
+	if len(result.Relationships) > 0 {
+		w.Relationships = make([]storage.RelationshipRecord, len(result.Relationships))
+		for i, rel := range result.Relationships {
+			w.Relationships[i] = storage.RelationshipRecord{
+				FromEntity: rel.FromEntity,
+				ToEntity:   rel.ToEntity,
+				RelType:    rel.RelType,
+				Weight:     rel.Weight,
+				Source:     source,
+			}
+		}
+	}
+	_, _, _, err := store.ApplyManualEnrichmentLocked(ctx, ref.WS, storage.ULID(ref.ID), w)
+	return err
 }
 
 func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {

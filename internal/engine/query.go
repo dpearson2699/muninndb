@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
@@ -503,11 +504,27 @@ const entityHopWeight = 0.1
 // entity links: for each engram dequeued at depth d, all entities it mentions
 // are looked up, and every other engram in the same vault that also mentions
 // those entities is enqueued at depth d+1 (with entityHopWeight).
-func (e *Engine) Traverse(ctx context.Context, vault, startID string, maxHops, maxNodes int, followEntities bool) ([]TraversalNode, []TraversalEdge, error) {
+func (e *Engine) Traverse(ctx context.Context, vault, startID string, maxHops, maxNodes int, followEntities bool, relations ...string) ([]TraversalNode, []TraversalEdge, error) {
 	ws := e.store.ResolveVaultPrefix(vault)
 	start, err := storage.ParseULID(startID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse start id: %w", err)
+	}
+
+	var allowedRels map[storage.RelType]struct{}
+	filterRels := false
+	if len(relations) > 0 {
+		allowedRels = make(map[storage.RelType]struct{}, len(relations))
+		for _, raw := range relations {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			filterRels = true
+			if rt, known := storage.LookupRelType(trimmed); known {
+				allowedRels[rt] = struct{}{}
+			}
+		}
 	}
 
 	visited := map[storage.ULID]struct{}{start: {}}
@@ -543,6 +560,11 @@ func (e *Engine) Traverse(ctx context.Context, vault, startID string, maxHops, m
 				}
 			}
 			for _, assoc := range assocMap[src] {
+				if filterRels {
+					if _, ok := allowedRels[assoc.RelType]; !ok {
+						continue
+					}
+				}
 				edges = append(edges, TraversalEdge{From: src, To: assoc.TargetID, RelType: assoc.RelType, Weight: assoc.Weight})
 				if _, seen := visited[assoc.TargetID]; !seen {
 					visited[assoc.TargetID] = struct{}{}

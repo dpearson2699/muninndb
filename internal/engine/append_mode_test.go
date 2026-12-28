@@ -90,7 +90,7 @@ var appendReadOnly = map[string]bool{
 	"Read": true, "RecallTree": true, "ReevaluatePushOnEmbed": true, "ResolveVaultPlasticity": true,
 	"VaultPlasticityConfig": true,
 	"Session":               true, "SessionPaged": true, "SessionPagedBefore": true, "Stat": true, "Subscribe": true, "SubscribeWithDeliver": true,
-	"Traverse": true, "Unsubscribe": true, "VaultNameExists": true, "WhereLeftOff": true, "WorkerStats": true,
+	"Traverse": true, "Unsubscribe": true, "VaultIncarnation": true, "VaultNameExists": true, "WhereLeftOff": true, "WorkerStats": true,
 	// EmbedHealth is two atomic loads of recall-observed embed outcomes.
 	"EmbedHealth": true,
 	// NoticesFor* are read/query surfaces with ONE recorded residual write: on

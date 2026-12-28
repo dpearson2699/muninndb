@@ -62,6 +62,11 @@ type Server struct {
 func (s *Server) SetStreamRegistry(reg *streampkg.Registry) {
 	if reg != nil {
 		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
 	}
 }
 
@@ -186,6 +191,12 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, tlsConfig *
 		authStore: authStore,
 		tlsConfig: tlsConfig,
 		streams:   streampkg.NewRegistry(streampkg.DefaultConfig()),
+	}
+	if authStore != nil {
+		reg := server.streams
+		authStore.RegisterRevocationHook(server, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
 	}
 
 	opts := []grpc.ServerOption{
@@ -717,10 +728,11 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 	defer s.engine.Unsubscribe(context.Background(), subID)
 
 	streamHandle, regErr := s.streams.Register(ctx, streampkg.StreamMeta{
-		Kind:      streampkg.KindGRPCSubscribe,
-		SessionID: subID,
-		Vault:     vault,
-		AuthCheck: stillAuthorized,
+		Kind:         streampkg.KindGRPCSubscribe,
+		SessionID:    subID,
+		Vault:        vault,
+		PrincipalKey: auth.PrincipalKeyFromContext(ctx),
+		AuthCheck:    stillAuthorized,
 	})
 	if regErr != nil {
 		return status.Error(codes.Unavailable, "server shutting down")
@@ -747,6 +759,12 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 		case <-ctx.Done():
 			return nil
 		case <-streamHandle.Context().Done():
+			if errors.Is(context.Cause(streamHandle.Context()), streampkg.ErrAuthRevoked) {
+				if err := subscriptionEnded(stillAuthorized(), vault); err != nil {
+					return err
+				}
+				return status.Error(codes.Unauthenticated, auth.ErrKeyNoLongerValid.Error())
+			}
 			reason := streamHandle.CloseReason()
 			if reason == "" {
 				reason = "shutdown"

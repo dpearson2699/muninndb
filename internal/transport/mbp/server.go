@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/stream"
 )
@@ -78,6 +79,11 @@ type Server struct {
 func (s *Server) SetStreamRegistry(reg *stream.Registry) {
 	if reg != nil {
 		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
 	}
 }
 
@@ -423,9 +429,14 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(time.Time{})
 
 	if s.streams != nil {
+		var principalKey string
+		if scope.key != nil {
+			principalKey = auth.APIKeyPrincipal(scope.key.StorageHash)
+		}
 		streamHandle, regErr := s.streams.Register(connCtx, stream.StreamMeta{
-			Kind:  stream.KindMBPSubscription,
-			Vault: resolvedVault,
+			Kind:         stream.KindMBPSubscription,
+			Vault:        resolvedVault,
+			PrincipalKey: principalKey,
 			AuthCheck: func() error {
 				if ended := s.sessionEnded(connCtx); ended != "" {
 					return errors.New(ended)
@@ -571,6 +582,19 @@ func (s *Server) handleWrite(ctx context.Context, corrID uint64, payload []byte,
 	if err := DecodeMsgpack(payload, &req); err != nil {
 		s.queueErrorFrame(ctx, writeCh, corrID, ErrInvalidEngram, "invalid write request")
 		return
+	}
+
+	for i := range req.Relationships {
+		r := &req.Relationships[i]
+		res, aliasErr := app.ResolveInlineRelationStrings(r.Relation, r.RelType)
+		if aliasErr != nil {
+			s.queueErrorFrame(ctx, writeCh, corrID, ErrInvalidEngram, aliasErr.Error())
+			return
+		}
+		if res.Found {
+			r.Relation = res.Value
+		}
+		r.RelType = ""
 	}
 
 	resolved, err := s.scopeVault(ctx, req.Vault)

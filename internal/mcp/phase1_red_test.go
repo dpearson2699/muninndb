@@ -503,17 +503,25 @@ func TestEntityTimeline_16KiBWireBudgetAndUnknownEntity(t *testing.T) {
 		t.Fatalf("unknown entity must not return JSON-RPC error, got %+v", respUnknown.Error)
 	}
 	unknownInner := extractInnerJSON(t, respUnknown)
-	if exists, _ := unknownInner["exists"].(bool); exists {
-		t.Fatalf("expected exists=false, got %+v", unknownInner)
+	existsRaw, hasExists := unknownInner["exists"]
+	exists, okExists := existsRaw.(bool)
+	if !hasExists || !okExists || exists {
+		t.Fatalf("expected explicit exists=false, got %+v", unknownInner)
 	}
-	if mc, _ := unknownInner["mention_count"].(float64); mc != 0 {
-		t.Fatalf("expected mention_count=0, got %+v", unknownInner)
+	mcRaw, hasMC := unknownInner["mention_count"]
+	mc, okMC := mcRaw.(float64)
+	if !hasMC || !okMC || mc != 0 {
+		t.Fatalf("expected explicit mention_count=0, got %+v", unknownInner)
 	}
-	if cnt, _ := unknownInner["count"].(float64); cnt != 0 {
-		t.Fatalf("expected count=0, got %+v", unknownInner)
+	cntRaw, hasCnt := unknownInner["count"]
+	cnt, okCnt := cntRaw.(float64)
+	if !hasCnt || !okCnt || cnt != 0 {
+		t.Fatalf("expected explicit count=0, got %+v", unknownInner)
 	}
-	if ents, ok := unknownInner["entries"].([]any); !ok || len(ents) != 0 {
-		t.Fatalf("expected empty entries array, got %+v", unknownInner)
+	entsRaw, hasEnts := unknownInner["entries"]
+	ents, okEnts := entsRaw.([]any)
+	if !hasEnts || !okEnts || len(ents) != 0 {
+		t.Fatalf("expected explicit empty entries array, got %+v", unknownInner)
 	}
 }
 

@@ -1,0 +1,773 @@
+package rest
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/engine"
+	"github.com/scrypster/muninndb/internal/engine/activation"
+	"github.com/scrypster/muninndb/internal/engine/trigger"
+	"github.com/scrypster/muninndb/internal/index/fts"
+	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/stream"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
+)
+
+type realRESTEnv struct {
+	srv       *Server
+	eng       *engine.Engine
+	pstore    *storage.PebbleStore
+	authStore *auth.Store
+	reg       *stream.Registry
+	secret    []byte
+}
+
+func newRealRESTEnv(t *testing.T, publicDefault bool) *realRESTEnv {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
+	if err != nil {
+		t.Fatalf("open pebble: %v", err)
+	}
+	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
+	t.Cleanup(func() { _ = pstore.Close() })
+	authStore := auth.NewStore(db)
+	if err := authStore.CreateAdmin("admin", "admin-password-123"); err != nil {
+		t.Fatalf("CreateAdmin: %v", err)
+	}
+	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: publicDefault}); err != nil {
+		t.Fatalf("SetVaultConfig: %v", err)
+	}
+	ftsIdx := fts.New(db)
+	hnswReg := hnswpkg.NewRegistry(db)
+	embedder := activation.NewNoopEmbedder()
+	triggers := trigger.New(pstore, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
+	trigCtx, trigCancel := context.WithCancel(context.Background())
+	go triggers.Start(trigCtx)
+	t.Cleanup(trigCancel)
+	eng := engine.NewEngine(engine.EngineConfig{
+		Store:            pstore,
+		AuthStore:        authStore,
+		FTSIndex:         ftsIdx,
+		ActivationEngine: activation.New(pstore, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), embedder),
+		TriggerSystem:    triggers,
+		Embedder:         embedder,
+		HNSWRegistry:     hnswReg,
+	})
+	t.Cleanup(eng.Stop)
+
+	secret := []byte("rest-remediation-secret-32-byte!")
+	reg := stream.NewRegistry(stream.DefaultConfig())
+	srv := NewServer("127.0.0.1:0", NewEngineWrapper(eng, hnswReg), authStore, secret, nil, EmbedInfo{}, EnrichInfo{}, nil, dir, nil)
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.SetStreamRegistry(reg)
+	return &realRESTEnv{
+		srv:       srv,
+		eng:       eng,
+		pstore:    pstore,
+		authStore: authStore,
+		reg:       reg,
+		secret:    secret,
+	}
+}
+
+func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
+	t.Run("logout immediately drops open cluster events stream and blocks replay", func(t *testing.T) {
+		env := newRealRESTEnv(t, false)
+		env.srv.SetCoordinator(newTestCoordinator(t))
+		tok, err := auth.NewSessionToken("admin", env.secret)
+		if err != nil {
+			t.Fatalf("NewSessionToken: %v", err)
+		}
+
+		ts := httptest.NewServer(env.srv.Handler())
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/admin/cluster/events: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/admin/cluster/events = %d, want 200", resp.StatusCode)
+		}
+
+		done := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			done <- out.String()
+		}()
+
+		start := time.Now()
+		if _, ok := env.authStore.RevokeAdminSession(tok, env.secret); !ok {
+			t.Fatal("RevokeAdminSession returned false")
+		}
+		select {
+		case body := <-done:
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("cluster events revocation took %v, want <500ms", time.Since(start))
+			}
+			if !strings.Contains(body, "event: error") {
+				t.Fatalf("expected error event on revoked admin cluster stream, got %q", body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("/api/admin/cluster/events did not close on logout")
+		}
+
+		replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
+		replayReq.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		replayResp, err := ts.Client().Do(replayReq)
+		if err != nil {
+			t.Fatalf("replay GET: %v", err)
+		}
+		replayResp.Body.Close()
+		if replayResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("replayed logged-out cookie on /api/admin/cluster/events = %d, want 401", replayResp.StatusCode)
+		}
+	})
+
+	t.Run("24h session expiry drops live cluster events stream", func(t *testing.T) {
+		env := newRealRESTEnv(t, false)
+		env.srv.SetCoordinator(newTestCoordinator(t))
+		env.srv.sseKeepalive = 15 * time.Millisecond
+
+		now := time.Now().UTC()
+		var mu sync.Mutex
+		env.authStore.SetClock(func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		})
+		tok, err := auth.NewSessionTokenWithTTL("admin", env.secret, 24*time.Hour)
+		if err != nil {
+			t.Fatalf("NewSessionTokenWithTTL: %v", err)
+		}
+
+		ts := httptest.NewServer(env.srv.Handler())
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/admin/cluster/events: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		done := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			done <- out.String()
+		}()
+
+		mu.Lock()
+		now = now.Add(25 * time.Hour)
+		mu.Unlock()
+
+		select {
+		case body := <-done:
+			if !strings.Contains(body, "event: error") {
+				t.Fatalf("expected error event on expired admin cluster stream, got %q", body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("/api/admin/cluster/events did not close on 24h expiry")
+		}
+	})
+}
+
+func TestRESTSubscribe_ImmediateRevocationOfAPIKeyAndAdminLogout(t *testing.T) {
+	t.Run("API key revocation cancels idle /api/subscribe immediately", func(t *testing.T) {
+		env := newRealRESTEnv(t, false)
+		token, key, err := env.authStore.GenerateAPIKey("default", "sub-key", auth.ModeFull, nil)
+		if err != nil {
+			t.Fatalf("GenerateAPIKey: %v", err)
+		}
+
+		ts := httptest.NewServer(env.srv.Handler())
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/subscribe?vault=default", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/subscribe: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/subscribe = %d, want 200", resp.StatusCode)
+		}
+
+		done := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			done <- out.String()
+		}()
+
+		deadline := time.Now().Add(time.Second)
+		for env.reg.ActiveCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		start := time.Now()
+		if err := env.authStore.RevokeAPIKey("default", key.ID); err != nil {
+			t.Fatalf("RevokeAPIKey: %v", err)
+		}
+		select {
+		case body := <-done:
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("revocation took %v, want <500ms", time.Since(start))
+			}
+			if !strings.Contains(body, "event: error") {
+				t.Fatalf("expected error event on revoked /api/subscribe, got %q", body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("idle /api/subscribe did not drop promptly upon RevokeAPIKey")
+		}
+	})
+
+	t.Run("admin logout cancels idle /api/subscribe immediately", func(t *testing.T) {
+		env := newRealRESTEnv(t, false)
+		tok, err := auth.NewSessionToken("admin", env.secret)
+		if err != nil {
+			t.Fatalf("NewSessionToken: %v", err)
+		}
+
+		ts := httptest.NewServer(env.srv.Handler())
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/subscribe?vault=default", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/subscribe: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/subscribe = %d, want 200", resp.StatusCode)
+		}
+
+		done := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			done <- out.String()
+		}()
+
+		deadline := time.Now().Add(time.Second)
+		for env.reg.ActiveCount() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		start := time.Now()
+		if _, ok := env.authStore.RevokeAdminSession(tok, env.secret); !ok {
+			t.Fatal("RevokeAdminSession returned false")
+		}
+		select {
+		case body := <-done:
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("admin logout revocation took %v, want <500ms", time.Since(start))
+			}
+			if !strings.Contains(body, "event: error") {
+				t.Fatalf("expected error event on admin-logout /api/subscribe, got %q", body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("idle /api/subscribe did not drop promptly on admin logout")
+		}
+	})
+}
+
+func TestRESTShutdown_AwaitsInFlightHandlerAndFailsOnDeadline(t *testing.T) {
+	t.Run("waits for active handler to complete", func(t *testing.T) {
+		srv := newTestServer(t, nil)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		srv.mux.HandleFunc("GET /test-slow", func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		})
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		addr := ln.Addr().String()
+		serveCtx, serveCancel := context.WithCancel(context.Background())
+		defer serveCancel()
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.ServeListener(serveCtx, ln) }()
+
+		reqDone := make(chan int, 1)
+		go func() {
+			resp, err := http.Get("http://" + addr + "/test-slow")
+			if err != nil {
+				reqDone <- -1
+				return
+			}
+			resp.Body.Close()
+			reqDone <- resp.StatusCode
+		}()
+
+		<-started
+		shutDone := make(chan error, 1)
+		go func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			shutDone <- srv.Shutdown(shutCtx)
+		}()
+
+		select {
+		case err := <-shutDone:
+			t.Fatalf("Shutdown returned early (%v) while handler was still running", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-shutDone; err != nil {
+			t.Fatalf("Shutdown after handler finished returned error: %v", err)
+		}
+		if code := <-reqDone; code != http.StatusOK {
+			t.Fatalf("in-flight request code = %d, want 200", code)
+		}
+		<-serveDone
+	})
+
+	t.Run("returns deadline error when handler outlives budget", func(t *testing.T) {
+		srv := newTestServer(t, nil)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		srv.mux.HandleFunc("GET /test-stuck", func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+		})
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		addr := ln.Addr().String()
+		serveCtx, serveCancel := context.WithCancel(context.Background())
+		defer serveCancel()
+		go func() { _ = srv.ServeListener(serveCtx, ln) }()
+
+		go func() {
+			resp, err := http.Get("http://" + addr + "/test-stuck")
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+
+		<-started
+		shutCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err = srv.Shutdown(shutCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown err = %v, want context.DeadlineExceeded", err)
+		}
+		_ = srv.Close()
+	})
+}
+
+func TestRESTSession_DefaultParamsTwoPageCursor(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+	for i := range 3 {
+		if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "default",
+			Concept: fmt.Sprintf("session-item-%d", i),
+			Content: fmt.Sprintf("Body text for session page test %d.", i),
+		}); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	seen := make(map[string]bool)
+	cursor := ""
+	for page := range 5 {
+		path := "/api/session?limit=1"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		env.srv.mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("page %d GET %s = HTTP %d (%q), want 200", page, path, w.Code, w.Body.String())
+		}
+		var resp GetSessionResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal page %d: %v", page, err)
+		}
+		for _, entry := range resp.Entries {
+			if seen[entry.ID] {
+				t.Fatalf("duplicate entry %s on page %d", entry.ID, page)
+			}
+			seen[entry.ID] = true
+		}
+		if resp.NextCursor == "" {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+	if len(seen) != 3 {
+		t.Fatalf("default-param REST session cursor walk visited %d entries, want 3", len(seen))
+	}
+}
+
+func TestRESTCursors_InvalidatedOnVaultClearAndRecreate(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+	for i := range 2 {
+		if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+			Vault:    "default",
+			Concept:  fmt.Sprintf("incarnation-mem-%d", i),
+			Content:  fmt.Sprintf("Incarnation test content %d for VaultAlpha.", i),
+			Entities: []mbp.InlineEntity{{Name: "VaultAlpha", Type: "service"}},
+		}); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	wSess := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wSess, httptest.NewRequest(http.MethodGet, "/api/session?limit=1", nil))
+	if wSess.Code != http.StatusOK {
+		t.Fatalf("session page 1 = %d", wSess.Code)
+	}
+	var sessResp GetSessionResponse
+	_ = json.Unmarshal(wSess.Body.Bytes(), &sessResp)
+	if sessResp.NextCursor == "" {
+		t.Fatal("expected non-empty session cursor on page 1")
+	}
+
+	wTL := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wTL, httptest.NewRequest(http.MethodGet, "/api/entities/VaultAlpha/timeline?limit=1", nil))
+	if wTL.Code != http.StatusOK {
+		t.Fatalf("timeline page 1 = %d", wTL.Code)
+	}
+	var tlResp map[string]any
+	_ = json.Unmarshal(wTL.Body.Bytes(), &tlResp)
+	tlCursor, _ := tlResp["next_cursor"].(string)
+	if tlCursor == "" {
+		t.Fatalf("expected non-empty timeline cursor, got %+v", tlResp)
+	}
+
+	if err := env.eng.ClearVault(ctx, "default"); err != nil {
+		t.Fatalf("ClearVault: %v", err)
+	}
+	if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+		Vault:    "default",
+		Concept:  "new-incarnation",
+		Content:  "Fresh memory after vault clear mentioning VaultAlpha.",
+		Entities: []mbp.InlineEntity{{Name: "VaultAlpha", Type: "service"}},
+	}); err != nil {
+		t.Fatalf("Write after clear: %v", err)
+	}
+
+	wSessReplay := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wSessReplay, httptest.NewRequest(http.MethodGet, "/api/session?limit=1&cursor="+url.QueryEscape(sessResp.NextCursor), nil))
+	if wSessReplay.Code != http.StatusBadRequest {
+		t.Fatalf("stale session cursor after ClearVault = HTTP %d (%q), want 400", wSessReplay.Code, wSessReplay.Body.String())
+	}
+
+	wTLReplay := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wTLReplay, httptest.NewRequest(http.MethodGet, "/api/entities/VaultAlpha/timeline?limit=1&cursor="+url.QueryEscape(tlCursor), nil))
+	if wTLReplay.Code != http.StatusBadRequest {
+		t.Fatalf("stale timeline cursor after ClearVault = HTTP %d (%q), want 400", wTLReplay.Code, wTLReplay.Body.String())
+	}
+}
+
+func TestRESTEntityTimeline_UpperBoundPreventsEndlessPagination(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+	writeEnt := func(concept string) string {
+		r, err := env.eng.Write(ctx, &mbp.WriteRequest{
+			Vault:    "default",
+			Concept:  concept,
+			Content:  "Timeline entry body for " + concept,
+			Entities: []mbp.InlineEntity{{Name: "BoundedEntity", Type: "service"}},
+		})
+		if err != nil {
+			t.Fatalf("Write %s: %v", concept, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+		return r.ID
+	}
+	idA := writeEnt("row-A")
+	idB := writeEnt("row-B")
+
+	w1 := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/api/entities/BoundedEntity/timeline?limit=1", nil))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("page 1 = %d (%q)", w1.Code, w1.Body.String())
+	}
+	var p1 map[string]any
+	_ = json.Unmarshal(w1.Body.Bytes(), &p1)
+	cursor1, _ := p1["next_cursor"].(string)
+	if cursor1 == "" {
+		t.Fatalf("page 1 missing next_cursor: %+v", p1)
+	}
+
+	idC := writeEnt("row-C-appended-after-page-1")
+
+	w2 := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/api/entities/BoundedEntity/timeline?limit=1&cursor="+url.QueryEscape(cursor1), nil))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("page 2 = %d (%q)", w2.Code, w2.Body.String())
+	}
+	var p2 map[string]any
+	_ = json.Unmarshal(w2.Body.Bytes(), &p2)
+	entries2, _ := p2["entries"].([]any)
+	if len(entries2) != 1 {
+		t.Fatalf("page 2 len(entries) = %d, want 1 (%+v)", len(entries2), p2)
+	}
+	row2, _ := entries2[0].(map[string]any)
+	if gotID := row2["engram_id"]; gotID != idB {
+		t.Fatalf("page 2 entry = %v, want %s (A=%s, C=%s)", gotID, idB, idA, idC)
+	}
+	if nc, _ := p2["next_cursor"].(string); nc != "" {
+		t.Fatalf("page 2 should terminate at page1 highKey, got next_cursor=%q", nc)
+	}
+	if trunc, _ := p2["truncated"].(bool); trunc {
+		t.Fatalf("page 2 should report truncated=false, got %+v", p2)
+	}
+}
+
+func TestRESTWireBytes_IncludesTrailingNewlineAndCapsUnknownEntity(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+	for i := range 25 {
+		if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+			Vault:    "default",
+			Concept:  fmt.Sprintf("wire-cap-%02d-%s", i, strings.Repeat("x", 120)),
+			Content:  fmt.Sprintf("Wire cap content %d %s", i, strings.Repeat("y", 150)),
+			Entities: []mbp.InlineEntity{{Name: "WireEntity", Type: "service"}},
+		}); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+
+	wSess := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wSess, httptest.NewRequest(http.MethodGet, "/api/session?max_bytes=2048", nil))
+	if wSess.Code != http.StatusOK {
+		t.Fatalf("GET /api/session?max_bytes=2048 = %d (%q)", wSess.Code, wSess.Body.String())
+	}
+	if got := len(wSess.Body.Bytes()); got > 2048 {
+		t.Fatalf("REST session body = %d bytes (including newline), exceeds max_bytes=2048", got)
+	}
+
+	wTL := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wTL, httptest.NewRequest(http.MethodGet, "/api/entities/WireEntity/timeline?max_bytes=2048", nil))
+	if wTL.Code != http.StatusOK {
+		t.Fatalf("GET timeline?max_bytes=2048 = %d (%q)", wTL.Code, wTL.Body.String())
+	}
+	if got := len(wTL.Body.Bytes()); got > 2048 {
+		t.Fatalf("REST timeline body = %d bytes (including newline), exceeds max_bytes=2048", got)
+	}
+
+	hugeUnknown := strings.Repeat("z", 5000)
+	wHuge := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(wHuge, httptest.NewRequest(http.MethodGet, "/api/entities/"+hugeUnknown+"/timeline?max_bytes=2048", nil))
+	if wHuge.Code != http.StatusOK {
+		t.Fatalf("huge unknown entity = %d (%q)", wHuge.Code, wHuge.Body.String())
+	}
+	if got := len(wHuge.Body.Bytes()); got > 2048 {
+		t.Fatalf("huge unknown entity REST body = %d bytes, exceeds max_bytes=2048", got)
+	}
+}
+
+func TestRESTEntityTimeline_ObserveModeDoesNotMutateLastAccessed(t *testing.T) {
+	env := newRealRESTEnv(t, false)
+	ctx := context.Background()
+	wResp, err := env.eng.Write(ctx, &mbp.WriteRequest{
+		Vault:    "default",
+		Concept:  "observe-timeline-target",
+		Content:  "Memory mentioning ObserveEntity for COG-11 check.",
+		Entities: []mbp.InlineEntity{{Name: "ObserveEntity", Type: "service"}},
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	id, err := storage.ParseULID(wResp.ID)
+	if err != nil {
+		t.Fatalf("ParseULID: %v", err)
+	}
+	ws := env.pstore.ResolveVaultPrefix("default")
+	if ns := env.pstore.EngramLastAccessNs(ws, id); ns != 0 {
+		t.Fatalf("expected initial EngramLastAccessNs == 0, got %d", ns)
+	}
+
+	obsToken, _, err := env.authStore.GenerateAPIKey("default", "obs-reader", auth.ModeObserve, nil)
+	if err != nil {
+		t.Fatalf("GenerateAPIKey observe: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/entities/ObserveEntity/timeline", nil)
+	req.Header.Set("Authorization", "Bearer "+obsToken)
+	w := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("observe timeline = %d (%q), want 200", w.Code, w.Body.String())
+	}
+	if ns := env.pstore.EngramLastAccessNs(ws, id); ns != 0 {
+		t.Fatalf("observe-mode REST timeline stamped L1 EngramLastAccessNs=%d, want 0 (COG-11 violation)", ns)
+	}
+}
+
+func TestRESTTraverse_FiltersByRelations(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+	writeNode := func(name string) string {
+		r, err := env.eng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "default",
+			Concept: name,
+			Content: "Content for node " + name,
+		})
+		if err != nil {
+			t.Fatalf("Write %s: %v", name, err)
+		}
+		return r.ID
+	}
+	idA := writeNode("node-A")
+	idB := writeNode("node-B")
+	idC := writeNode("node-C")
+
+	if _, err := env.eng.Link(ctx, &mbp.LinkRequest{
+		Vault: "default", SourceID: idA, TargetID: idB, RelType: uint16(storage.RelSupports), Weight: 0.9,
+	}); err != nil {
+		t.Fatalf("Link supports: %v", err)
+	}
+	if _, err := env.eng.Link(ctx, &mbp.LinkRequest{
+		Vault: "default", SourceID: idA, TargetID: idC, RelType: uint16(storage.RelContradicts), Weight: 0.9,
+	}); err != nil {
+		t.Fatalf("Link contradicts: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"start_id":  idA,
+		"max_hops":  2,
+		"relations": []string{"supports"},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/traverse", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/traverse = %d (%q), want 200", w.Code, w.Body.String())
+	}
+	var resp TraverseResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal traverse: %v", err)
+	}
+	var sawB, sawC bool
+	for _, n := range resp.Nodes {
+		if n.ID == idB {
+			sawB = true
+		}
+		if n.ID == idC {
+			sawC = true
+		}
+	}
+	if !sawB || sawC {
+		t.Fatalf("supports-only REST traverse nodes: sawB=%v sawC=%v (nodes=%+v, edges=%+v)", sawB, sawC, resp.Nodes, resp.Edges)
+	}
+	for _, e := range resp.Edges {
+		if e.RelType == "contradicts" || e.ToID == idC {
+			t.Fatalf("contradicts edge leaked into supports-only traverse: %+v", e)
+		}
+	}
+}
+
+func TestRESTTypedErrors_BadBefore400AndCortex421Header(t *testing.T) {
+	t.Run("invalid before returns 400", func(t *testing.T) {
+		env := newRealRESTEnv(t, true)
+		w := httptest.NewRecorder()
+		env.srv.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/session?before=not-a-ulid", nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET /api/session?before=not-a-ulid = %d (%q), want 400", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("withCortexWrite and admin password change demotion emit X-Muninn-Cortex on 421", func(t *testing.T) {
+		store := newTestAuthStore(t)
+		if err := store.CreateAdmin("admin", "old-password-123"); err != nil {
+			t.Fatalf("CreateAdmin: %v", err)
+		}
+		notCortexErr := &mbp.NotLeaderError{
+			LeaderID:   "cortex-1",
+			LeaderAddr: "10.0.0.10:8475",
+		}
+		store.SetWriteGate(func() error { return notCortexErr })
+
+		srv := newTestServer(t, store)
+		srv.SetWriteGate(func() error { return notCortexErr })
+
+		writeBody := `{"concept":"x","content":"y"}`
+		reqWrite := httptest.NewRequest(http.MethodPost, "/api/engrams", strings.NewReader(writeBody))
+		reqWrite.Header.Set("Content-Type", "application/json")
+		wWrite := httptest.NewRecorder()
+		srv.withCortexWrite(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})(wWrite, reqWrite)
+		if wWrite.Code != http.StatusMisdirectedRequest {
+			t.Fatalf("withCortexWrite = %d, want 421", wWrite.Code)
+		}
+		if got := wWrite.Header().Get("X-Muninn-Cortex"); got != "10.0.0.10:8475" {
+			t.Fatalf("withCortexWrite X-Muninn-Cortex = %q, want 10.0.0.10:8475", got)
+		}
+
+		pwBody, _ := json.Marshal(map[string]string{
+			"username":     "admin",
+			"new_password": "new-strong-password-456",
+		})
+		reqPW := httptest.NewRequest(http.MethodPut, "/api/admin/password", bytes.NewReader(pwBody))
+		reqPW.Header.Set("Content-Type", "application/json")
+		wPW := httptest.NewRecorder()
+		srv.mux.ServeHTTP(wPW, reqPW)
+		if wPW.Code != http.StatusMisdirectedRequest {
+			t.Fatalf("PUT /api/admin/password on demoted leader = %d (%q), want 421", wPW.Code, wPW.Body.String())
+		}
+		if got := wPW.Header().Get("X-Muninn-Cortex"); got != "10.0.0.10:8475" {
+			t.Fatalf("PUT /api/admin/password X-Muninn-Cortex = %q, want 10.0.0.10:8475", got)
+		}
+	})
+}

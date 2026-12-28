@@ -2,11 +2,8 @@ package ui
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -26,28 +23,32 @@ import (
 )
 
 type Server struct {
-	engine          rest.EngineAPI
-	webFS           fs.FS
-	tmplFS          fs.FS
-	staticFS        fs.FS
-	hub             *sseHub
-	mux             *http.ServeMux
-	server          *http.Server
-	authStore       *auth.Store
-	sessionSecret   []byte
-	ring            *logging.RingBuffer
-	tlsConfig       *tls.Config
-	corsOrigins     []string
-	ln              net.Listener
-	auditLog        *audit.Logger
-	streams         *stream.Registry
-	revokedMu       sync.RWMutex
-	revokedSessions map[string]struct{}
+	engine        rest.EngineAPI
+	webFS         fs.FS
+	tmplFS        fs.FS
+	staticFS      fs.FS
+	hub           *sseHub
+	mux           *http.ServeMux
+	server        *http.Server
+	authStore     *auth.Store
+	sessionSecret []byte
+	ring          *logging.RingBuffer
+	tlsConfig     *tls.Config
+	corsOrigins   []string
+	ln            net.Listener
+	auditLog      *audit.Logger
+	streams       *stream.Registry
+	sseHeartbeat  time.Duration
 }
 
 func (s *Server) SetStreamRegistry(reg *stream.Registry) {
 	if reg != nil {
 		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
 	}
 }
 
@@ -109,18 +110,23 @@ func NewServer(webFS fs.FS, engine rest.EngineAPI, apiHandler http.Handler, auth
 	}
 
 	s := &Server{
-		engine:          engine,
-		webFS:           webFS,
-		tmplFS:          tmplFS,
-		staticFS:        staticFS,
-		hub:             newHub(),
-		authStore:       authStore,
-		sessionSecret:   sessionSecret,
-		ring:            ring,
-		tlsConfig:       tlsConfig,
-		corsOrigins:     corsOrigins,
-		streams:         stream.NewRegistry(stream.DefaultConfig()),
-		revokedSessions: make(map[string]struct{}),
+		engine:        engine,
+		webFS:         webFS,
+		tmplFS:        tmplFS,
+		staticFS:      staticFS,
+		hub:           newHub(),
+		authStore:     authStore,
+		sessionSecret: sessionSecret,
+		ring:          ring,
+		tlsConfig:     tlsConfig,
+		corsOrigins:   corsOrigins,
+		streams:       stream.NewRegistry(stream.DefaultConfig()),
+	}
+	if s.authStore != nil {
+		reg := s.streams
+		s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
 	}
 
 	mux := http.NewServeMux()
@@ -132,10 +138,10 @@ func NewServer(webFS fs.FS, engine rest.EngineAPI, apiHandler http.Handler, auth
 		w.Write([]byte(`{"ok":true}`))
 	})
 	if s.authStore != nil && len(s.sessionSecret) > 0 {
-		mux.HandleFunc("GET /api/auth/check", s.withActiveSession(s.authStore.AdminAPIMiddleware(s.sessionSecret, authCheckHandler)))
-		mux.HandleFunc("GET /logs", s.withActiveSession(s.authStore.AdminAPIMiddleware(s.sessionSecret, s.handleLogs)))
-		mux.HandleFunc("DELETE /logs", s.withActiveSession(s.authStore.AdminAPIMiddleware(s.sessionSecret, s.handleClearLogs)))
-		mux.HandleFunc("/events", s.withActiveSession(s.authStore.AdminAPIMiddleware(s.sessionSecret, s.handleSSE)))
+		mux.HandleFunc("GET /api/auth/check", s.authStore.AdminAPIMiddleware(s.sessionSecret, authCheckHandler))
+		mux.HandleFunc("GET /logs", s.authStore.AdminAPIMiddleware(s.sessionSecret, s.handleLogs))
+		mux.HandleFunc("DELETE /logs", s.authStore.AdminAPIMiddleware(s.sessionSecret, s.handleClearLogs))
+		mux.HandleFunc("/events", s.authStore.AdminAPIMiddleware(s.sessionSecret, s.handleSSE))
 	} else {
 		mux.HandleFunc("GET /api/auth/check", authCheckHandler)
 		mux.HandleFunc("GET /logs", s.handleLogs)
@@ -211,38 +217,6 @@ func (s *Server) Close() error {
 		s.streams.CancelByKind(stream.KindUIEvents, "shutdown")
 	}
 	return s.server.Close()
-}
-
-func hashAdminSession(token string) string {
-	if token == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:16])
-}
-
-func (s *Server) isSessionRevoked(principalKey string) bool {
-	if principalKey == "" {
-		return false
-	}
-	s.revokedMu.RLock()
-	_, revoked := s.revokedSessions[principalKey]
-	s.revokedMu.RUnlock()
-	return revoked
-}
-
-func (s *Server) withActiveSession(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
-			if s.isSessionRevoked(hashAdminSession(cookie.Value)) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`{"error":{"code":"AUTH_FAILED","message":"admin session revoked"}}`))
-				return
-			}
-		}
-		next(w, r)
-	}
 }
 
 // Broadcast sends data to all connected SSE clients. Used for log tail wiring.
@@ -329,14 +303,11 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	var principalKey string
 	var authCheck func() error
 	if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
-		principalKey = hashAdminSession(cookie.Value)
+		principalKey = auth.AdminSessionPrincipal(cookie.Value)
 		if s.authStore != nil && len(s.sessionSecret) > 0 {
-			key := principalKey
+			tok := cookie.Value
 			authCheck = func() error {
-				if s.isSessionRevoked(key) {
-					return errors.New("admin session logged out")
-				}
-				return nil
+				return s.authStore.ValidateAdminSession(tok, s.sessionSecret)
 			}
 		}
 	}
@@ -377,8 +348,22 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		for {
+			select {
+			case <-handle.Context().Done():
+				reason := handle.CloseReason()
+				if reason == "" {
+					reason = "closed"
+				}
+				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+				flusher.Flush()
+				return false
+			default:
+			}
 			entries, dropped, nextSeq := s.ring.ReadAfter(logCursor, 64)
 			if dropped == 0 && len(entries) == 0 {
+				if nextSeq > logCursor {
+					logCursor = nextSeq
+				}
 				return true
 			}
 			if err := handle.CheckAuth(); err != nil {
@@ -416,10 +401,26 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ticker := time.NewTicker(20 * time.Second)
+	heartbeat := 20 * time.Second
+	if s.sseHeartbeat > 0 {
+		heartbeat = s.sseHeartbeat
+	}
+	ticker := time.NewTicker(heartbeat)
 	defer ticker.Stop()
 
 	for {
+		select {
+		case <-handle.Context().Done():
+			reason := handle.CloseReason()
+			if reason == "" {
+				reason = "closed"
+			}
+			_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+			flusher.Flush()
+			return
+		default:
+		}
+
 		var ringWait <-chan struct{}
 		if s.ring != nil {
 			ringWait = s.ring.WaitCh()
@@ -526,12 +527,14 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
-		principalKey := hashAdminSession(cookie.Value)
-		s.revokedMu.Lock()
-		s.revokedSessions[principalKey] = struct{}{}
-		s.revokedMu.Unlock()
-		if s.streams != nil {
-			s.streams.CancelByPrincipal(principalKey, "logout")
+		if s.authStore != nil && len(s.sessionSecret) > 0 {
+			if principalKey, ok := s.authStore.RevokeAdminSession(cookie.Value, s.sessionSecret); ok && s.streams != nil {
+				s.streams.CancelByPrincipal(principalKey, "logout")
+			}
+		} else if len(s.sessionSecret) > 0 {
+			if _, err := auth.ParseSessionToken(cookie.Value, s.sessionSecret); err == nil && s.streams != nil {
+				s.streams.CancelByPrincipal(auth.AdminSessionPrincipal(cookie.Value), "logout")
+			}
 		}
 	}
 	if s.auditLog != nil {

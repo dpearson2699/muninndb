@@ -682,9 +682,9 @@ func allToolDefinitions() []ToolDefinition {
 				"properties": map[string]any{
 					"vault":               vaultProp,
 					"id":                  map[string]any{"type": "string", "description": "ID of the memory to update."},
-					"expected_updated_at": map[string]any{"type": "string", "description": "RFC3339Nano timestamp from the candidate response. Prevents stale overwrites."},
-					"expected_input_rev":  map[string]any{"type": "integer", "description": "Optional v2 input revision from the candidate response (pair with expected_stage_rev)."},
-					"expected_stage_rev":  map[string]any{"type": "integer", "description": "Optional v2 target stage revision from the candidate response (pair with expected_input_rev)."},
+					"expected_updated_at": map[string]any{"type": "string", "description": "RFC3339Nano timestamp from the candidate response. Required unless paired (expected_input_rev, expected_stage_rev) are provided."},
+					"expected_input_rev":  map[string]any{"type": "string", "description": "Optional v2 uint64 input revision string from the candidate response (pair with expected_stage_rev)."},
+					"expected_stage_rev":  map[string]any{"type": "string", "description": "Optional v2 uint64 target stage revision string from the candidate response (pair with expected_input_rev)."},
 					"summary":             map[string]any{"type": "string", "description": "Optional generated summary."},
 					"memory_type":         map[string]any{"type": "string", "description": "Optional generated memory type."},
 					"type_label":          map[string]any{"type": "string", "description": "Optional generated free-form type label."},
@@ -722,7 +722,7 @@ func allToolDefinitions() []ToolDefinition {
 					},
 					"source": map[string]any{"type": "string", "description": "Optional provenance/source label for the applied enrichment (default: mcp_agent)."},
 				},
-				"required": []string{"id", "expected_updated_at"},
+				"required": []string{"id"},
 			},
 		},
 		{

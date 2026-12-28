@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -47,10 +46,12 @@ type MCPServer struct {
 	sseSessionsMu      sync.RWMutex
 	sseSessions        map[string]*sseSession
 	streamableSessions map[string]*sseSession
+	revokedSessionIDs  map[string]time.Time
 
 	streams         *stream.Registry
 	cursors         *app.CursorCodec
 	sseWriteTimeout time.Duration
+	bootNonce       string
 
 	prospective bool
 	noticeMu    sync.Mutex
@@ -85,11 +86,20 @@ func (sess *sseSession) drainPermits() {
 func (s *MCPServer) SetStreamRegistry(reg *stream.Registry) {
 	if reg != nil {
 		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
 	}
 }
 
 func (s *MCPServer) SetCursorSecret(secret []byte) {
 	s.cursors = app.NewCursorCodec(secret, 0, nil)
+}
+
+func (s *MCPServer) SetBootNonce(nonce string) {
+	s.bootNonce = nonce
 }
 
 func (s *MCPServer) effectiveSSEWriteTimeout() time.Duration {
@@ -115,6 +125,7 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 		agentVaultCreate:   agentVaultCreate,
 		sseSessions:        make(map[string]*sseSession),
 		streamableSessions: make(map[string]*sseSession),
+		revokedSessionIDs:  make(map[string]time.Time),
 		streams:            stream.NewRegistry(stream.DefaultConfig()),
 		cursors:            app.NewCursorCodec(nil, 0, nil),
 		prospective:        os.Getenv("MUNINN_PROSPECTIVE") == "1",
@@ -123,6 +134,14 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 	}
 	if as, ok := capAuth.(*auth.Store); ok {
 		s.authStore = as
+	} else if as, ok := keyAuth.(*auth.Store); ok {
+		s.authStore = as
+	}
+	if s.authStore != nil {
+		reg := s.streams
+		s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
 	}
 	mux := http.NewServeMux()
 	post := s.withMiddleware(s.handleStreamablePost)
@@ -352,12 +371,19 @@ func (s *MCPServer) dispatchToolCall(ctx context.Context, w http.ResponseWriter,
 			return
 		}
 		defer release()
-		if a.IsCapability {
-			cap, err := s.authStore.ValidateCapability(a.Token)
-			if err != nil || cap.Vault != vault {
-				sendError(w, req.ID, -32001, "forbidden: invalid capability")
-				return
-			}
+	}
+	if a.IsAPIKey && s.authKeys != nil {
+		key, err := s.authKeys.ValidateAPIKey(a.Token)
+		if err != nil || key.Vault != vault || key.Mode != a.Mode {
+			sendError(w, req.ID, -32001, "forbidden: invalid api key")
+			return
+		}
+	}
+	if a.IsCapability && s.capKeys != nil {
+		cap, err := s.capKeys.ValidateCapability(a.Token)
+		if err != nil || cap.Vault != vault || cap.Mode != a.Mode {
+			sendError(w, req.ID, -32001, "forbidden: invalid capability")
+			return
 		}
 	}
 
@@ -567,11 +593,7 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		streamID = r.Header.Get(mcpSessionHeader)
 	}
 
-	var principalKey string
-	if a.Token != "" {
-		sum := sha256.Sum256([]byte(a.Token))
-		principalKey = hex.EncodeToString(sum[:16])
-	}
+	principalKey := auth.TokenPrincipal(a.Token)
 	var authCheck func() error
 	if a.IsAPIKey || a.IsCapability {
 		tok := a.Token
@@ -620,10 +642,30 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	s.sseSessionsMu.Unlock()
 
 	defer func() {
+		wasRevoked := errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked)
 		s.sseSessionsMu.Lock()
 		delete(s.sseSessions, sessionID)
 		if streamID != "" && s.streamableSessions[streamID] == sess {
 			delete(s.streamableSessions, streamID)
+		}
+		if wasRevoked {
+			now := time.Now()
+			if len(s.revokedSessionIDs) >= 1024 {
+				for k, exp := range s.revokedSessionIDs {
+					if now.After(exp) {
+						delete(s.revokedSessionIDs, k)
+					}
+				}
+				if len(s.revokedSessionIDs) >= 1024 {
+					for k := range s.revokedSessionIDs {
+						delete(s.revokedSessionIDs, k)
+						if len(s.revokedSessionIDs) < 512 {
+							break
+						}
+					}
+				}
+			}
+			s.revokedSessionIDs[sessionID] = now.Add(5 * time.Minute)
 		}
 		s.sseSessionsMu.Unlock()
 		handle.Close()
@@ -648,7 +690,11 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			reason := handle.CloseReason()
-			if reason != "" && reason != "closed" && r.Context().Err() == nil {
+			if errors.Is(context.Cause(ctx), stream.ErrAuthRevoked) && r.Context().Err() == nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"unauthorized\",\"reason\":\"auth_revoked\"}\n\n")
+				flusher.Flush()
+			} else if reason != "" && reason != "closed" && r.Context().Err() == nil {
 				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q,\"reconnect\":true}\n\n", reason)
 				flusher.Flush()
@@ -675,26 +721,31 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 				slog.Info("mcp: SSE channel closed", "session", sessionID[:8])
 				return
 			}
-			if err := handle.CheckAuth(); err != nil {
-				msg.permit.Release()
-				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
-				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"unauthorized\",\"reason\":\"auth_revoked\"}\n\n")
+			keepGoing := func(m sseMessage) bool {
+				defer m.permit.Release()
+				if err := handle.CheckAuth(); err != nil {
+					_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+					_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"unauthorized\",\"reason\":\"auth_revoked\"}\n\n")
+					flusher.Flush()
+					return false
+				}
+				_ = rc.SetWriteDeadline(time.Now().Add(s.effectiveSSEWriteTimeout()))
+				_, wErr := fmt.Fprintf(w, "event: message\ndata: %s\n\n", m.data)
 				flusher.Flush()
+				_ = rc.SetWriteDeadline(time.Time{})
+				if wErr != nil {
+					_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+					_, _ = fmt.Fprintf(w, "event: close\ndata: {\"reason\":\"slow_consumer\",\"reconnect\":true}\n\n")
+					flusher.Flush()
+					handle.Cancel("wedged")
+					return false
+				}
+				slog.Info("mcp: SSE flushed event", "session", sessionID[:8], "bytes", len(m.data))
+				return true
+			}(msg)
+			if !keepGoing {
 				return
 			}
-			_ = rc.SetWriteDeadline(time.Now().Add(s.effectiveSSEWriteTimeout()))
-			_, wErr := fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg.data)
-			flusher.Flush()
-			_ = rc.SetWriteDeadline(time.Time{})
-			msg.permit.Release()
-			if wErr != nil {
-				_ = rc.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
-				_, _ = fmt.Fprintf(w, "event: close\ndata: {\"reason\":\"slow_consumer\",\"reconnect\":true}\n\n")
-				flusher.Flush()
-				handle.Cancel("wedged")
-				return
-			}
-			slog.Info("mcp: SSE flushed event", "session", sessionID[:8], "bytes", len(msg.data))
 		}
 	}
 }
@@ -710,8 +761,13 @@ func (s *MCPServer) handleSSEMessage(w http.ResponseWriter, r *http.Request) {
 
 	s.sseSessionsMu.RLock()
 	sess, exists := s.sseSessions[sessionID]
+	revokedExp, wasRevoked := s.revokedSessionIDs[sessionID]
 	s.sseSessionsMu.RUnlock()
 	if !exists {
+		if wasRevoked && time.Now().Before(revokedExp) {
+			unauthorized(w)
+			return
+		}
 		http.Error(w, "unknown session", http.StatusNotFound)
 		return
 	}
@@ -752,7 +808,14 @@ func (s *MCPServer) handleStreamablePost(w http.ResponseWriter, r *http.Request)
 
 type sseResponse struct {
 	http.ResponseWriter
-	body bytes.Buffer
+	status int
+	body   bytes.Buffer
+}
+
+func (w *sseResponse) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
 }
 
 func (w *sseResponse) Write(data []byte) (int, error) {
@@ -760,12 +823,16 @@ func (w *sseResponse) Write(data []byte) (int, error) {
 }
 
 func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, sess *sseSession) {
-	estBytes := r.ContentLength
-	if estBytes < 256 {
-		estBytes = 256
+	baseline := int64(app.MCPMaxPageBytes)
+	if maxSess := s.streams.Config().SessionMaxBytes; maxSess > 0 && baseline > maxSess/2 {
+		baseline = maxSess / 2
+		if baseline < 256 {
+			baseline = 256
+		}
 	}
-	if estBytes > 64*1024 {
-		estBytes = 64 * 1024
+	estBytes := r.ContentLength
+	if estBytes < baseline {
+		estBytes = baseline
 	}
 
 	permit, err := sess.handle.Reserve(r.Context(), estBytes)
@@ -785,6 +852,12 @@ func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, se
 		http.Error(w, "stream closed", http.StatusServiceUnavailable)
 		return
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			permit.Release()
+		}
+	}()
 
 	rpcCtx, cancelRPC := context.WithCancel(context.WithoutCancel(r.Context()))
 	stopCancel := context.AfterFunc(sess.handle.Context(), cancelRPC)
@@ -796,17 +869,43 @@ func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, se
 	response := &sseResponse{ResponseWriter: w}
 	s.handleRPC(response, r.WithContext(rpcCtx))
 	if response.body.Len() == 0 {
-		permit.Release()
+		if response.status != 0 {
+			w.WriteHeader(response.status)
+		}
 		return
 	}
 
 	data := append([]byte(nil), response.body.Bytes()...)
-	permit.Adjust(int64(len(data)))
+	if adjErr := permit.TryAdjust(int64(len(data))); adjErr != nil {
+		var overload *stream.OverloadError
+		if errors.As(adjErr, &overload) {
+			sess.handle.Cancel("reply_cap_exceeded")
+			w.Header().Set("Retry-After", strconv.Itoa(overload.RetryAfterSeconds()))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			sendError(w, nil, app.MCPCodeOverloaded, overload.Error())
+			return
+		}
+		if response.status != 0 {
+			w.WriteHeader(response.status)
+		}
+		if _, err := w.Write(data); err != nil {
+			slog.Warn("mcp: POST body write failed", "err", err)
+		}
+		return
+	}
 
 	select {
-	case sess.ch <- sseMessage{data: data, permit: permit}:
 	case <-sess.handle.Context().Done():
-		permit.Release()
+	default:
+		select {
+		case sess.ch <- sseMessage{data: data, permit: permit}:
+			handedOff = true
+		case <-sess.handle.Context().Done():
+		}
+	}
+	if response.status != 0 {
+		w.WriteHeader(response.status)
 	}
 	if _, err := w.Write(data); err != nil {
 		slog.Warn("mcp: POST body write failed", "err", err)
@@ -842,7 +941,14 @@ func (s *MCPServer) handleListTools(w http.ResponseWriter, r *http.Request) {
 func (s *MCPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"ok"}`))
+	payload := map[string]any{
+		"status": "ok",
+		"pid":    os.Getpid(),
+	}
+	if s.bootNonce != "" {
+		payload["boot_nonce"] = s.bootNonce
+	}
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 // sendResult writes a successful JSON-RPC response.

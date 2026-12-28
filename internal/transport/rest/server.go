@@ -128,10 +128,12 @@ type Server struct {
 	dbWritable      atomic.Bool
 	subsystemsReady atomic.Bool
 
-	shutdown  chan struct{}
-	ready     chan struct{}
-	wg        sync.WaitGroup
-	shutdownM sync.Mutex
+	shutdown     chan struct{}
+	shutdownDone chan struct{}
+	ready        chan struct{}
+	wg           sync.WaitGroup
+	shutdownM    sync.Mutex
+	bootNonce    string
 
 	streams *stream.Registry
 	cursors *app.CursorCodec
@@ -142,11 +144,20 @@ type Server struct {
 func (s *Server) SetStreamRegistry(reg *stream.Registry) {
 	if reg != nil {
 		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
 	}
 }
 
 func (s *Server) SetReady(ready bool) {
 	s.subsystemsReady.Store(ready)
+}
+
+func (s *Server) SetBootNonce(nonce string) {
+	s.bootNonce = nonce
 }
 
 // EmbedInfo carries static embedder metadata set at server construction time.
@@ -191,6 +202,7 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 		tlsConfig:                tlsConfig,
 		startTime:                time.Now(),
 		shutdown:                 make(chan struct{}),
+		shutdownDone:             make(chan struct{}),
 		ready:                    make(chan struct{}),
 		streams:                  stream.NewRegistry(stream.DefaultConfig()),
 		cursors:                  app.NewCursorCodec(sessionSecret, 0, nil),
@@ -198,11 +210,17 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	}
 	// Subsystems are considered ready immediately unless explicitly marked otherwise.
 	s.subsystemsReady.Store(true)
+	if s.authStore != nil {
+		reg := s.streams
+		s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
+	}
 	if len(mcpInfo) > 0 {
 		s.mcpAddr = mcpInfo[0].Addr
 		s.mcpHasToken = mcpInfo[0].HasToken
 	}
-	// Start background DB writability probe (non-blocking, avoids probing on every request).
+	s.probeDBWritabilityOnce()
 	go s.probeDBWritability()
 
 	// Replication routes — cluster auth required when cluster is active.
@@ -416,26 +434,26 @@ func (s *Server) SetVersion(v string) { s.version = v }
 // probeDBWritability runs a periodic background check of data directory writability.
 // It writes and deletes a small sentinel file every 30 seconds rather than on every
 // health request, so load-balancer probes (fired 2-10x/sec) never touch the disk.
-func (s *Server) probeDBWritability() {
-	probe := func() {
-		if s.dataDir == "" {
-			s.dbWritable.Store(true) // no data dir configured; treat as writable
-			return
-		}
-		testFile := s.dataDir + "/.health_probe"
-		err := os.WriteFile(testFile, []byte("1"), 0600)
-		if err == nil {
-			os.Remove(testFile)
-		}
-		s.dbWritable.Store(err == nil)
+func (s *Server) probeDBWritabilityOnce() {
+	if s.dataDir == "" {
+		s.dbWritable.Store(true)
+		return
 	}
-	probe() // run immediately on startup
+	testFile := s.dataDir + "/.health_probe"
+	err := os.WriteFile(testFile, []byte("1"), 0600)
+	if err == nil {
+		os.Remove(testFile)
+	}
+	s.dbWritable.Store(err == nil)
+}
+
+func (s *Server) probeDBWritability() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			probe()
+			s.probeDBWritabilityOnce()
 		case <-s.shutdown:
 			return
 		}
@@ -550,10 +568,7 @@ func (s *Server) ServeListener(ctx context.Context, listener net.Listener) error
 	}()
 
 	<-s.shutdown
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = s.server.Shutdown(shutdownCtx)
+	<-s.shutdownDone
 	s.wg.Wait()
 
 	return nil
@@ -584,6 +599,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.streams.CancelByKind(stream.KindRESTClusterEvents, "shutdown")
 	}
 	close(s.shutdown)
+	defer close(s.shutdownDone)
 
 	// Wait for Serve to have called wg.Add(1) before we call wg.Wait; without this,
 	// a Shutdown that races with Serve startup would see a zero-count wg and return
@@ -594,6 +610,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return ctx.Err()
 	}
 
+	shutErr := s.server.Shutdown(ctx)
+
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
@@ -602,8 +620,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		return nil
+		return shutErr
 	case <-ctx.Done():
+		if shutErr != nil {
+			return shutErr
+		}
 		return ctx.Err()
 	}
 }
@@ -638,10 +659,16 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) withVaultAuth(route auth.VaultRoute, handler http.HandlerFunc) http.HandlerFunc {
-	if s.authStore == nil {
-		return s.withPublicMiddleware(s.bodySizeMiddleware(handler))
+	wrapped := func(w http.ResponseWriter, r *http.Request) {
+		if auth.ObserveFromContext(r.Context()) {
+			r = r.WithContext(storage.ContextWithNoAccessCacheStamp(r.Context()))
+		}
+		handler(w, r)
 	}
-	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.VaultAuthWithAdminBypass(s.sessionSecret, route, handler)))
+	if s.authStore == nil {
+		return s.withPublicMiddleware(s.bodySizeMiddleware(wrapped))
+	}
+	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.VaultAuthWithAdminBypass(s.sessionSecret, route, wrapped)))
 }
 
 // withAdminMiddleware applies observability + body size limit + admin session auth.
@@ -820,12 +847,12 @@ func (s *Server) helloVault(r *http.Request, named string) (string, int, error) 
 func normalizeInlineRelationships(rels []mbp.InlineRelationship) error {
 	for i := range rels {
 		r := &rels[i]
-		if r.Relation != "" && r.RelType != "" {
-			if r.Relation != r.RelType {
-				return app.InvalidArgument(app.FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
-			}
-		} else if r.Relation == "" && r.RelType != "" {
-			r.Relation = r.RelType
+		res, err := app.ResolveInlineRelationStrings(r.Relation, r.RelType)
+		if err != nil {
+			return err
+		}
+		if res.Found {
+			r.Relation = res.Value
 		}
 		r.RelType = ""
 	}
@@ -1111,6 +1138,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Version:       ver,
 		UptimeSeconds: int64(time.Since(s.startTime).Seconds()),
 		DBWritable:    s.dbWritable.Load(),
+		PID:           os.Getpid(),
+		BootNonce:     s.bootNonce,
 	})
 }
 
@@ -1169,6 +1198,24 @@ func (s *Server) sendJSON(w http.ResponseWriter, statusCode int, data interface{
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		slog.Error("rest: failed to encode response", "err", err)
 	}
+}
+
+func (s *Server) sendAppError(r *http.Request, w http.ResponseWriter, err error) {
+	mapped := app.ToREST(err)
+	for k, vals := range mapped.Headers {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	s.sendError(r, w, mapped.HTTPStatus, ErrorCode(mapped.WireCode), mapped.Message)
+}
+
+func restWireBytes(v any) (int, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0, err
+	}
+	return len(b) + 1, nil
 }
 
 func (s *Server) sendError(r *http.Request, w http.ResponseWriter, statusCode int, code ErrorCode, message string) {
@@ -1547,7 +1594,20 @@ func (s *Server) handleVaultStats() http.HandlerFunc {
 }
 
 type entityTimelinePager interface {
-	GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, limit int) (*engine.EntityTimeline, error)
+	GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error)
+}
+
+type vaultIncarnationProvider interface {
+	VaultIncarnation(vault string) string
+}
+
+func (s *Server) vaultIncarnation(vault string) string {
+	if p, ok := s.engine.(vaultIncarnationProvider); ok {
+		if inc := p.VaultIncarnation(vault); inc != "" {
+			return inc
+		}
+	}
+	return "v0:" + vault
 }
 
 func (s *Server) restCursorScopeHash(r *http.Request, vault string) string {
@@ -1563,11 +1623,12 @@ func (s *Server) restCursorScopeHash(r *http.Request, vault string) string {
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	vault := ctxVault(r)
 	q := r.URL.Query()
-	sinceStr := q.Get("since")
-	since := time.Now().Add(-24 * time.Hour)
-	if sinceStr != "" {
+	sinceStr := strings.TrimSpace(q.Get("since"))
+	explicitSince := sinceStr != ""
+	since := time.Now().UTC().Add(-24 * time.Hour)
+	if explicitSince {
 		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
-			since = t
+			since = t.UTC()
 		}
 	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
@@ -1585,21 +1646,40 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, app.FormatConflictMessage("cursor", "before"))
 		return
 	}
+	if before != "" {
+		if _, err := storage.ParseULID(before); err != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, fmt.Sprintf("invalid 'before' cursor: %v", err))
+			return
+		}
+	}
 
 	callerScope := s.restCursorScopeHash(r, vault)
-	filterHash := app.HashCursorField(since.UTC().Format(time.RFC3339Nano))
+	incarnation := s.vaultIncarnation(vault)
+	filterHash := app.HashCursorField("default")
+	if explicitSince {
+		filterHash = app.HashCursorField("explicit", since.UTC().Format(time.RFC3339Nano))
+	}
 	var highKey string
 	if cursorStr != "" {
 		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
-			Vault:      vault,
-			Op:         "session",
-			ScopeHash:  callerScope,
-			FilterHash: filterHash,
-			Dir:        "desc",
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "session",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "desc",
 		})
 		if vErr != nil {
 			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, vErr.Error())
 			return
+		}
+		if !explicitSince && payload.Cutoff != "" {
+			parsedCutoff, err := time.Parse(time.RFC3339Nano, payload.Cutoff)
+			if err != nil {
+				s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid session cursor cutoff")
+				return
+			}
+			since = parsedCutoff.UTC()
 		}
 		before = payload.LastKey
 		highKey = payload.HighKey
@@ -1613,7 +1693,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		Offset: offset,
 	})
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendAppError(r, w, err)
 		return
 	}
 	if highKey == "" && len(resp.Entries) > 0 {
@@ -1643,13 +1723,15 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		},
 		MakeCursor: func(last SessionItem) (string, error) {
 			return s.cursors.Sign(app.CursorPayload{
-				Vault:      vault,
-				Op:         "session",
-				ScopeHash:  callerScope,
-				FilterHash: filterHash,
-				Dir:        "desc",
-				HighKey:    highKey,
-				LastKey:    last.ID,
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "session",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "desc",
+				Cutoff:      since.UTC().Format(time.RFC3339Nano),
+				HighKey:     highKey,
+				LastKey:     last.ID,
 			})
 		},
 		ShrinkRow: func(item SessionItem, previewBytes int) SessionItem {
@@ -1676,12 +1758,24 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 			}
 			return out
 		},
+		MeasureWire: func(env GetSessionResponse) (int, error) {
+			return restWireBytes(env)
+		},
 	})
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendAppError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, page.Envelope)
+}
+
+func parseRESTTimelineKey(raw string) (time.Time, string, error) {
+	tsStr, idStr, ok := strings.Cut(raw, ":")
+	nanos, pErr := strconv.ParseInt(tsStr, 10, 64)
+	if !ok || pErr != nil || idStr == "" {
+		return time.Time{}, "", app.InvalidArgument("invalid entity timeline cursor", "cursor")
+	}
+	return time.Unix(0, nanos).UTC(), idStr, nil
 }
 
 func (s *Server) handleEntityTimeline(w http.ResponseWriter, r *http.Request) {
@@ -1709,61 +1803,82 @@ func (s *Server) handleEntityTimeline(w http.ResponseWriter, r *http.Request) {
 	cursorStr := q.Get("cursor")
 
 	callerScope := s.restCursorScopeHash(r, vault)
+	incarnation := s.vaultIncarnation(vault)
 	filterHash := app.HashCursorField(strings.ToLower(entityName))
 	var afterCreatedAt time.Time
 	var afterID string
+	var maxCreatedAt time.Time
+	var maxID string
 	var highKey string
 	if cursorStr != "" {
 		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
-			Vault:      vault,
-			Op:         "entity_timeline",
-			ScopeHash:  callerScope,
-			FilterHash: filterHash,
-			Dir:        "asc",
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "entity_timeline",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "asc",
 		})
 		if vErr != nil {
 			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, vErr.Error())
 			return
 		}
-		tsStr, idStr, okCut := strings.Cut(payload.LastKey, ":")
-		nanos, pErr := strconv.ParseInt(tsStr, 10, 64)
-		if !okCut || pErr != nil || idStr == "" {
-			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid entity timeline cursor")
+		var pErr error
+		afterCreatedAt, afterID, pErr = parseRESTTimelineKey(payload.LastKey)
+		if pErr != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, pErr.Error())
 			return
 		}
-		afterCreatedAt = time.Unix(0, nanos).UTC()
-		afterID = idStr
 		highKey = payload.HighKey
+		if highKey != "" {
+			maxCreatedAt, maxID, pErr = parseRESTTimelineKey(highKey)
+			if pErr != nil {
+				s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, pErr.Error())
+				return
+			}
+		}
 	}
 
-	tl, err := pager.GetEntityTimelinePage(r.Context(), vault, entityName, afterCreatedAt, afterID, limit)
+	tl, err := pager.GetEntityTimelinePage(r.Context(), vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendAppError(r, w, err)
 		return
 	}
-	if tl == nil || !tl.Exists {
-		s.sendJSON(w, http.StatusOK, engine.EntityTimeline{
+	if tl == nil {
+		tl = &engine.EntityTimeline{
 			Entity:       entityName,
 			Exists:       false,
 			MentionCount: 0,
 			Entries:      []engine.TimelineEntry{},
 			Count:        0,
-		})
-		return
+		}
 	}
-	if highKey == "" && len(tl.Entries) > 0 {
-		first := tl.Entries[0]
-		highKey = fmt.Sprintf("%d:%s", first.CreatedAt.UTC().UnixNano(), first.EngramID)
+	if highKey == "" {
+		if tl.HighKey != "" {
+			highKey = tl.HighKey
+		} else if len(tl.Entries) > 0 {
+			last := tl.Entries[len(tl.Entries)-1]
+			highKey = fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID)
+		}
 	}
 
 	budget := app.ResolveTransportBudget(maxBytes)
 	page, err := app.EncodePage(app.PageSpec[engine.TimelineEntry, engine.EntityTimeline]{
 		Items:        tl.Entries,
-		HasMoreAfter: tl.Truncated,
+		HasMoreAfter: tl.Exists && tl.Truncated,
 		MaxBytes:     budget,
 		BuildEnvelope: func(items []engine.TimelineEntry, nextCursor string, truncated bool) engine.EntityTimeline {
 			if items == nil {
 				items = []engine.TimelineEntry{}
+			}
+			if !tl.Exists {
+				return engine.EntityTimeline{
+					Entity:       entityName,
+					Exists:       false,
+					MentionCount: 0,
+					Entries:      []engine.TimelineEntry{},
+					Count:        0,
+				}
 			}
 			out := *tl
 			out.Entries = items
@@ -1774,13 +1889,14 @@ func (s *Server) handleEntityTimeline(w http.ResponseWriter, r *http.Request) {
 		},
 		MakeCursor: func(last engine.TimelineEntry) (string, error) {
 			return s.cursors.Sign(app.CursorPayload{
-				Vault:      vault,
-				Op:         "entity_timeline",
-				ScopeHash:  callerScope,
-				FilterHash: filterHash,
-				Dir:        "asc",
-				HighKey:    highKey,
-				LastKey:    fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID),
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "entity_timeline",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "asc",
+				HighKey:     highKey,
+				LastKey:     fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID),
 			})
 		},
 		ShrinkRow: func(item engine.TimelineEntry, previewBytes int) engine.TimelineEntry {
@@ -1807,9 +1923,17 @@ func (s *Server) handleEntityTimeline(w http.ResponseWriter, r *http.Request) {
 			}
 			return out
 		},
+		ShrinkEnvelope: func(env engine.EntityTimeline, maxFieldBytes int) engine.EntityTimeline {
+			truncatedName, _ := app.TruncateUTF8Runes(env.Entity, maxFieldBytes)
+			env.Entity = truncatedName
+			return env
+		},
+		MeasureWire: func(env engine.EntityTimeline) (int, error) {
+			return restWireBytes(env)
+		},
 	})
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendAppError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, page.Envelope)
@@ -2035,6 +2159,7 @@ func (s *Server) handleTraverse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.RelTypes = relRes.Values
+	body.Relations = relRes.Values
 	vault, resolveErr := resolveHandlerVault(r, body.Vault)
 	if resolveErr != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, resolveErr.Error())
@@ -2225,6 +2350,8 @@ func subscriptionEnded(err error, vault string) string {
 		return ""
 	case errors.Is(err, auth.ErrVaultNoLongerPublic):
 		return fmt.Sprintf("vault %q requires an API key", vault)
+	case errors.Is(err, auth.ErrSessionRevoked), errors.Is(err, auth.ErrSessionExpired), errors.Is(err, auth.ErrSessionInvalid):
+		return err.Error()
 	default:
 		return auth.ErrKeyNoLongerValid.Error()
 	}
@@ -2372,10 +2499,11 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	streamHandle, regErr := s.streams.Register(r.Context(), stream.StreamMeta{
-		Kind:      stream.KindRESTSubscribe,
-		SessionID: subID,
-		Vault:     vault,
-		AuthCheck: stillAuthorized,
+		Kind:         stream.KindRESTSubscribe,
+		SessionID:    subID,
+		Vault:        vault,
+		PrincipalKey: auth.PrincipalKeyFromContext(r.Context()),
+		AuthCheck:    stillAuthorized,
 	})
 	if regErr != nil {
 		fmt.Fprintf(w, "event: error\ndata: {\"error\":\"server shutting down\"}\n\n")
@@ -2412,6 +2540,15 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-streamHandle.Context().Done():
+			if errors.Is(context.Cause(streamHandle.Context()), stream.ErrAuthRevoked) {
+				reason := subscriptionEnded(stillAuthorized(), vault)
+				if reason == "" {
+					reason = auth.ErrKeyNoLongerValid.Error()
+				}
+				fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", reason)
+				flusher.Flush()
+				return
+			}
 			reason := streamHandle.CloseReason()
 			if reason == "" {
 				reason = "shutdown"

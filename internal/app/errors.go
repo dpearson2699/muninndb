@@ -116,6 +116,18 @@ type appErrorProvider interface {
 	AppError() *Error
 }
 
+type notFoundMarker interface {
+	NotFound() bool
+}
+
+type invalidArgumentMarker interface {
+	InvalidArgument() bool
+}
+
+type conflictMarker interface {
+	Conflict() bool
+}
+
 func Classify(err error) *Error {
 	if err == nil {
 		return nil
@@ -158,6 +170,18 @@ func Classify(err error) *Error {
 			LeaderAddr: leaderAddr,
 		}
 	}
+	var nf notFoundMarker
+	if errors.As(err, &nf) && nf.NotFound() {
+		return &Error{Code: CodeNotFound, Message: err.Error(), Cause: err}
+	}
+	var ia invalidArgumentMarker
+	if errors.As(err, &ia) && ia.InvalidArgument() {
+		return &Error{Code: CodeInvalidArgument, Message: err.Error(), Cause: err}
+	}
+	var cf conflictMarker
+	if errors.As(err, &cf) && cf.Conflict() {
+		return &Error{Code: CodeConflict, Message: err.Error(), Cause: err}
+	}
 	switch {
 	case errors.Is(err, auth.ErrAdminNotFound),
 		errors.Is(err, auth.ErrCapabilityNotFound),
@@ -168,6 +192,9 @@ func Classify(err error) *Error {
 		return &Error{Code: CodeConflict, Message: err.Error(), Cause: err}
 	case errors.Is(err, auth.ErrKeyNoLongerValid),
 		errors.Is(err, auth.ErrVaultNoLongerPublic),
+		errors.Is(err, auth.ErrSessionInvalid),
+		errors.Is(err, auth.ErrSessionExpired),
+		errors.Is(err, auth.ErrSessionRevoked),
 		errors.Is(err, stream.ErrAuthRevoked):
 		return &Error{Code: CodeUnauthenticated, Message: err.Error(), Cause: err}
 	default:

@@ -12,18 +12,30 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
+type typedSentinelError struct {
+	msg      string
+	notFound bool
+	invalid  bool
+	conflict bool
+}
+
+func (e typedSentinelError) Error() string         { return e.msg }
+func (e typedSentinelError) NotFound() bool        { return e.notFound }
+func (e typedSentinelError) InvalidArgument() bool { return e.invalid }
+func (e typedSentinelError) Conflict() bool        { return e.conflict }
+
 // ErrVaultNotFound is returned when an operation references a vault that does not exist.
 // Use errors.Is to check for this error in callers.
-var ErrVaultNotFound = errors.New("vault not found")
+var ErrVaultNotFound error = typedSentinelError{msg: "vault not found", notFound: true}
 
 // ErrEngramNotFound is returned when an operation references an engram that does not exist.
 // Use errors.Is to check for this error in callers.
-var ErrEngramNotFound = errors.New("engram not found")
+var ErrEngramNotFound error = typedSentinelError{msg: "engram not found", notFound: true}
 
 // ErrInvalidArgument is returned when a caller-supplied scalar is out of the
 // representable range (NaN, Inf, etc.). REST/gRPC handlers map it to 400/INVALID_ARGUMENT.
 // Use errors.Is to check for this error in callers.
-var ErrInvalidArgument = errors.New("invalid argument")
+var ErrInvalidArgument error = typedSentinelError{msg: "invalid argument", invalid: true}
 
 // ErrSelfContradiction is returned when AdjustConfidence is asked to mark an
 // engram as contradicting itself (id == other with hasContra=true). The
@@ -45,7 +57,14 @@ var ErrVaultNameCollision = storage.ErrVaultNameCollision
 // ErrInvalidID is returned when a caller passes an ID that cannot be parsed as
 // a valid ULID. Use errors.Is to check for this error in callers; REST handlers
 // map it to HTTP 400 Bad Request.
-var ErrInvalidID = errors.New("invalid engram id")
+var ErrInvalidID error = typedSentinelError{msg: "invalid engram id", invalid: true}
+
+func (e *Engine) VaultIncarnation(vault string) string {
+	if e == nil || e.store == nil {
+		return ""
+	}
+	return e.store.VaultIncarnation(vault)
+}
 
 // ErrInvalidRequest is returned when a caller passes a field value that is
 // syntactically valid but semantically out of range (e.g. a CreatedAt timestamp

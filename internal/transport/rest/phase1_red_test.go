@@ -9,6 +9,11 @@ import (
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/engine"
+	"github.com/scrypster/muninndb/internal/engine/activation"
+	"github.com/scrypster/muninndb/internal/index/fts"
+	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 func TestChangeAdminPassword_NotFoundReturns404(t *testing.T) {
@@ -95,11 +100,32 @@ func TestRESTCanonicalAliases_EvolveAndLink(t *testing.T) {
 }
 
 func TestRESTEntityTimeline_UnknownEntityReturns200Empty(t *testing.T) {
-	store := newTestAuthStore(t)
-	if err := store.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true}); err != nil {
+	dir := t.TempDir()
+	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
+	if err != nil {
+		t.Fatalf("open pebble: %v", err)
+	}
+	pebbleStore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	t.Cleanup(func() { _ = pebbleStore.Close() })
+	authStore := auth.NewStore(db)
+	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true}); err != nil {
 		t.Fatalf("SetVaultConfig: %v", err)
 	}
-	srv := newTestServer(t, store)
+	ftsIdx := fts.New(db)
+	hnswReg := hnswpkg.NewRegistry(db)
+	act := activation.New(pebbleStore, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), activation.NewNoopEmbedder())
+	eng := engine.NewEngine(engine.EngineConfig{
+		Store:            pebbleStore,
+		AuthStore:        authStore,
+		FTSIndex:         ftsIdx,
+		ActivationEngine: act,
+		Embedder:         activation.NewNoopEmbedder(),
+		HNSWRegistry:     hnswReg,
+	})
+	t.Cleanup(eng.Stop)
+
+	srv := NewServer("localhost:0", NewEngineWrapper(eng, hnswReg), authStore, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, dir, nil)
+	t.Cleanup(func() { _ = srv.Close() })
 
 	req := httptest.NewRequest(http.MethodGet, "/api/entities/UnknownEntity/timeline", nil)
 	w := httptest.NewRecorder()
@@ -112,13 +138,24 @@ func TestRESTEntityTimeline_UnknownEntityReturns200Empty(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if exists, _ := resp["exists"].(bool); exists {
-		t.Fatalf("expected exists=false, got %+v", resp)
+	existsRaw, hasExists := resp["exists"]
+	exists, okExists := existsRaw.(bool)
+	if !hasExists || !okExists || exists {
+		t.Fatalf("expected explicit exists=false, got %+v", resp)
 	}
-	if mc, _ := resp["mention_count"].(float64); mc != 0 {
-		t.Fatalf("expected mention_count=0, got %+v", resp)
+	mcRaw, hasMC := resp["mention_count"]
+	mc, okMC := mcRaw.(float64)
+	if !hasMC || !okMC || mc != 0 {
+		t.Fatalf("expected explicit mention_count=0, got %+v", resp)
 	}
-	if ents, ok := resp["entries"].([]any); !ok || len(ents) != 0 {
-		t.Fatalf("expected empty entries array, got %+v", resp)
+	cntRaw, hasCnt := resp["count"]
+	cnt, okCnt := cntRaw.(float64)
+	if !hasCnt || !okCnt || cnt != 0 {
+		t.Fatalf("expected explicit count=0, got %+v", resp)
+	}
+	entsRaw, hasEnts := resp["entries"]
+	ents, okEnts := entsRaw.([]any)
+	if !hasEnts || !okEnts || len(ents) != 0 {
+		t.Fatalf("expected explicit empty entries array, got %+v", resp)
 	}
 }

@@ -140,6 +140,7 @@ func (r *Registry) Register(parent context.Context, meta StreamMeta) (*Handle, e
 		meta:     meta,
 		ctx:      ctx,
 		cancel:   cancel,
+		permits:  make(map[*Permit]struct{}),
 	}
 
 	r.mu.Lock()
@@ -275,6 +276,7 @@ type Handle struct {
 	closeReason   string
 	reservedItems int
 	reservedBytes int64
+	permits       map[*Permit]struct{}
 }
 
 func (h *Handle) ID() string               { return h.id }
@@ -348,14 +350,35 @@ func (h *Handle) Close() {
 	r := h.registry
 	r.mu.Lock()
 	already := h.closed
+	reclaimed := len(h.permits) > 0
 	if !already {
 		h.closed = true
 		if h.closeReason == "" {
 			h.closeReason = "closed"
 		}
-		r.broadcastLocked()
+	}
+	for p := range h.permits {
+		if !p.released {
+			p.released = true
+			h.reservedItems--
+			h.reservedBytes -= p.bytes
+			r.globalReservedBytes -= p.bytes
+		}
+		delete(h.permits, p)
+	}
+	if h.reservedItems < 0 {
+		h.reservedItems = 0
+	}
+	if h.reservedBytes < 0 {
+		h.reservedBytes = 0
+	}
+	if r.globalReservedBytes < 0 {
+		r.globalReservedBytes = 0
 	}
 	delete(r.handles, h.id)
+	if !already || reclaimed {
+		r.broadcastLocked()
+	}
 	r.mu.Unlock()
 
 	if !already {
@@ -395,7 +418,14 @@ func (h *Handle) Reserve(ctx context.Context, estimatedBytes int64) (*Permit, er
 		}
 	}()
 
+	waited := false
 	for {
+		if waited {
+			if err := h.CheckAuth(); err != nil {
+				return nil, err
+			}
+		}
+
 		r.mu.Lock()
 		if r.sealed {
 			reason := r.sealReason
@@ -413,8 +443,19 @@ func (h *Handle) Reserve(ctx context.Context, estimatedBytes int64) (*Permit, er
 			h.reservedItems++
 			h.reservedBytes += estimatedBytes
 			r.globalReservedBytes += estimatedBytes
+			p := &Permit{handle: h, bytes: estimatedBytes}
+			if h.permits == nil {
+				h.permits = make(map[*Permit]struct{})
+			}
+			h.permits[p] = struct{}{}
 			r.mu.Unlock()
-			return &Permit{handle: h, bytes: estimatedBytes}, nil
+			if waited {
+				if err := h.CheckAuth(); err != nil {
+					p.Release()
+					return nil, err
+				}
+			}
+			return p, nil
 		}
 		notifyCh := r.capNotify
 		r.mu.Unlock()
@@ -426,6 +467,7 @@ func (h *Handle) Reserve(ctx context.Context, estimatedBytes int64) (*Permit, er
 
 		select {
 		case <-notifyCh:
+			waited = true
 			continue
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -463,20 +505,42 @@ type Permit struct {
 	released bool
 }
 
-func (p *Permit) Adjust(actualBytes int64) {
+func (p *Permit) TryAdjust(actualBytes int64) error {
 	if p == nil || p.handle == nil {
-		return
+		return ErrStreamClosed
 	}
 	if actualBytes < 1 {
 		actualBytes = 1
 	}
 	r := p.handle.registry
 	r.mu.Lock()
-	if p.released {
+	if p.released || p.handle.closed || r.sealed {
 		r.mu.Unlock()
-		return
+		return ErrStreamClosed
 	}
 	delta := actualBytes - p.bytes
+	if delta > 0 {
+		if p.handle.reservedBytes+delta > r.cfg.SessionMaxBytes {
+			capBytes := r.cfg.SessionMaxBytes
+			retryAfter := r.cfg.RetryAfter
+			r.mu.Unlock()
+			return &OverloadError{
+				RetryAfter: retryAfter,
+				Scope:      "session",
+				Reason:     fmt.Sprintf("reply payload %d exceeds session cap %d", actualBytes, capBytes),
+			}
+		}
+		if r.globalReservedBytes+delta > r.cfg.GlobalMaxBytes {
+			capBytes := r.cfg.GlobalMaxBytes
+			retryAfter := r.cfg.RetryAfter
+			r.mu.Unlock()
+			return &OverloadError{
+				RetryAfter: retryAfter,
+				Scope:      "global",
+				Reason:     fmt.Sprintf("reply payload %d exceeds global cap %d", actualBytes, capBytes),
+			}
+		}
+	}
 	p.bytes = actualBytes
 	p.handle.reservedBytes += delta
 	r.globalReservedBytes += delta
@@ -484,6 +548,7 @@ func (p *Permit) Adjust(actualBytes int64) {
 		r.broadcastLocked()
 	}
 	r.mu.Unlock()
+	return nil
 }
 
 func (p *Permit) Release() {
@@ -497,6 +562,7 @@ func (p *Permit) Release() {
 		return
 	}
 	p.released = true
+	delete(p.handle.permits, p)
 	p.handle.reservedItems--
 	if p.handle.reservedItems < 0 {
 		p.handle.reservedItems = 0

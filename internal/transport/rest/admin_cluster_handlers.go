@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/stream"
@@ -363,14 +365,43 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, "streaming not supported")
 		return
 	}
+
+	principalKey := auth.PrincipalKeyFromContext(r.Context())
+	var authCheck func() error
+	if s.authStore != nil {
+		if auth.AdminSessionFromContext(r.Context()) {
+			reqCtx := r.Context()
+			authCheck = func() error {
+				return s.authStore.StreamStillAuthorized(reqCtx, "")
+			}
+		} else if len(s.sessionSecret) > 0 {
+			if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
+				if principalKey == "" {
+					principalKey = auth.AdminSessionPrincipal(cookie.Value)
+				}
+				tok := cookie.Value
+				authCheck = func() error {
+					return s.authStore.ValidateAdminSession(tok, s.sessionSecret)
+				}
+			}
+		}
+	}
+
 	handle, regErr := s.streams.Register(r.Context(), stream.StreamMeta{
-		Kind: stream.KindRESTClusterEvents,
+		Kind:         stream.KindRESTClusterEvents,
+		PrincipalKey: principalKey,
+		AuthCheck:    authCheck,
 	})
 	if regErr != nil {
 		s.sendError(r, w, http.StatusServiceUnavailable, ErrShardUnavailable, "server shutting down")
 		return
 	}
 	defer handle.Close()
+
+	if err := handle.CheckAuth(); err != nil {
+		s.sendError(r, w, http.StatusUnauthorized, ErrAuthFailed, err.Error())
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -388,18 +419,44 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 	ch, unsub := s.coordinator.RepLog().Subscribe()
 	defer unsub()
 
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	keepalive := sseKeepaliveInterval
+	if s.sseKeepalive > 0 {
+		keepalive = s.sseKeepalive
+	}
+	ping := time.NewTicker(keepalive)
+	defer ping.Stop()
+
 	ctx := handle.Context()
 	var lastSeq uint64
 	for {
 		select {
 		case <-ctx.Done():
 			reason := handle.CloseReason()
-			if reason != "" && reason != "closed" && r.Context().Err() == nil {
+			if errors.Is(context.Cause(ctx), stream.ErrAuthRevoked) && r.Context().Err() == nil {
+				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"admin session revoked\"}\n\n")
+				flusher.Flush()
+			} else if reason != "" && reason != "closed" && r.Context().Err() == nil {
 				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
 				flusher.Flush()
 			}
 			return
+		case <-ping.C:
+			if err := handle.CheckAuth(); err != nil {
+				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", err.Error())
+				flusher.Flush()
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: ping\ndata: {}\n\n")
+			flusher.Flush()
 		case <-ch:
+			if err := handle.CheckAuth(); err != nil {
+				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", err.Error())
+				flusher.Flush()
+				return
+			}
 			entries, err := s.coordinator.RepLog().ReadSince(lastSeq, 50)
 			if err != nil {
 				continue

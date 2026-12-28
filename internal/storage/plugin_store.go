@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -143,7 +144,21 @@ func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, id ULID, flag ui
 	if err != nil {
 		return fmt.Errorf("SetDigestFlag: read current flags: %w", err)
 	}
-	next := encodeDigestFlags(decodeDigestFlags(previous) | flag)
+	prevFlags, revs := decodeDigestState(previous)
+	nextFlags := prevFlags | flag
+	if nextFlags&digestEntitiesFlag != 0 && revs.Entities == 0 {
+		revs.Entities = 1
+	}
+	if nextFlags&digestRelationshipsFlag != 0 && revs.Relationships == 0 {
+		revs.Relationships = 1
+	}
+	if nextFlags&digestClassifiedFlag != 0 && revs.Classification == 0 {
+		revs.Classification = 1
+	}
+	if nextFlags&digestSummarizedFlag != 0 && revs.Summary == 0 {
+		revs.Summary = 1
+	}
+	next := encodeDigestState(nextFlags, revs)
 	if bytes.Equal(previous, next) {
 		return nil
 	}
@@ -166,6 +181,10 @@ func (ps *PebbleStore) GetDigestFlags(ctx context.Context, id ULID) (uint16, err
 	return ps.getDigestFlagsRaw([16]byte(id))
 }
 
+func (ps *PebbleStore) GetDigestState(ctx context.Context, id ULID) (uint16, DigestStageRevs, error) {
+	return ps.getDigestStateRaw([16]byte(id))
+}
+
 func (ps *PebbleStore) getDigestFlagsRaw(id [16]byte) (uint16, error) {
 	key := keys.DigestFlagsKey(id)
 	val, closer, err := ps.db.Get(key)
@@ -174,6 +193,17 @@ func (ps *PebbleStore) getDigestFlagsRaw(id [16]byte) (uint16, error) {
 	}
 	defer closer.Close()
 	return decodeDigestFlags(val), nil
+}
+
+func (ps *PebbleStore) getDigestStateRaw(id [16]byte) (uint16, DigestStageRevs, error) {
+	key := keys.DigestFlagsKey(id)
+	val, closer, err := ps.db.Get(key)
+	if err != nil {
+		return 0, DigestStageRevs{}, err
+	}
+	defer closer.Close()
+	flags, revs := decodeDigestState(val)
+	return flags, revs, nil
 }
 
 // decodeDigestFlags decodes a raw DigestFlagsKey value into the 16-bit flags
@@ -196,7 +226,74 @@ func (ps *PebbleStore) getDigestFlagsRaw(id [16]byte) (uint16, error) {
 const (
 	legacyDigestEmbedFailed  uint16 = 0x80
 	legacyDigestEnrichFailed uint16 = 0x100
+	digestEntitiesFlag       uint16 = 0x08
+	digestRelationshipsFlag  uint16 = 0x10
+	digestStateEncodedLen           = 2 + 4*8
 )
+
+type DigestStageRevs struct {
+	Entities       uint64
+	Relationships  uint64
+	Classification uint64
+	Summary        uint64
+}
+
+func (r DigestStageRevs) needsExtendedEncoding(flags uint16) bool {
+	if r.Entities > 1 || r.Relationships > 1 || r.Classification > 1 || r.Summary > 1 {
+		return true
+	}
+	if (r.Entities == 1) != (flags&digestEntitiesFlag != 0) {
+		return true
+	}
+	if (r.Relationships == 1) != (flags&digestRelationshipsFlag != 0) {
+		return true
+	}
+	if (r.Classification == 1) != (flags&digestClassifiedFlag != 0) {
+		return true
+	}
+	if (r.Summary == 1) != (flags&digestSummarizedFlag != 0) {
+		return true
+	}
+	return false
+}
+
+func decodeDigestState(val []byte) (uint16, DigestStageRevs) {
+	flags := decodeDigestFlags(val)
+	var revs DigestStageRevs
+	if len(val) >= digestStateEncodedLen {
+		revs.Entities = binary.BigEndian.Uint64(val[2:10])
+		revs.Relationships = binary.BigEndian.Uint64(val[10:18])
+		revs.Classification = binary.BigEndian.Uint64(val[18:26])
+		revs.Summary = binary.BigEndian.Uint64(val[26:34])
+	}
+	if flags&digestEntitiesFlag != 0 && revs.Entities == 0 {
+		revs.Entities = 1
+	}
+	if flags&digestRelationshipsFlag != 0 && revs.Relationships == 0 {
+		revs.Relationships = 1
+	}
+	if flags&digestClassifiedFlag != 0 && revs.Classification == 0 {
+		revs.Classification = 1
+	}
+	if flags&digestSummarizedFlag != 0 && revs.Summary == 0 {
+		revs.Summary = 1
+	}
+	return flags, revs
+}
+
+func encodeDigestState(flags uint16, revs DigestStageRevs) []byte {
+	if !revs.needsExtendedEncoding(flags) {
+		return encodeDigestFlags(flags)
+	}
+	buf := make([]byte, digestStateEncodedLen)
+	buf[0] = byte(flags)
+	buf[1] = byte(flags >> 8)
+	binary.BigEndian.PutUint64(buf[2:10], revs.Entities)
+	binary.BigEndian.PutUint64(buf[10:18], revs.Relationships)
+	binary.BigEndian.PutUint64(buf[18:26], revs.Classification)
+	binary.BigEndian.PutUint64(buf[26:34], revs.Summary)
+	return buf
+}
 
 func decodeDigestFlags(val []byte) uint16 {
 	switch len(val) {

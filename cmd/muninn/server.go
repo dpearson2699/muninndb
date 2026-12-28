@@ -21,6 +21,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1204,30 +1205,16 @@ func runServer() {
 		os.Exit(0)
 	}
 
-	if err := replication.CheckAndSetSchemaVersion(db); err != nil {
-		slog.Error("schema version check", "err", err)
-		os.Exit(1)
-	}
-
-	// Run versioned schema migrations before the storage layer is built.
-	migRunner := migrate.NewRunner(db)
-	migrate.RegisterMigrations(migRunner)
-	if applied, err := migRunner.Run(); err != nil {
-		slog.Error("migration failed", "err", err)
-		db.Close()
-		os.Exit(1)
-	} else if applied > 0 {
-		slog.Info("migrations applied", "count", applied)
-	}
-
 	// Load cluster config (disabled by default; enabled via muninn.yaml or cluster.yaml).
 	clusterCfg, err := plugincfg.LoadClusterConfig(*dataDir)
 	if err != nil {
 		slog.Error("load cluster config", "err", err)
+		_ = db.Close()
 		os.Exit(1)
 	}
 	if err := clusterCfg.Validate(); err != nil {
 		slog.Error("invalid cluster config", "err", err)
+		_ = db.Close()
 		os.Exit(1)
 	}
 
@@ -1251,6 +1238,31 @@ func runServer() {
 		os.Exit(1)
 	}
 	defer bound.CloseAll()
+
+	bootNonce := os.Getenv("MUNINN_BOOT_NONCE")
+	setStartupPhase, stopStartupProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), clientTLS, os.Getpid(), bootNonce)
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+		stopStartupProbes(stopCtx)
+		stopCancel()
+	}()
+
+	if err := replication.CheckAndSetSchemaVersion(db); err != nil {
+		slog.Error("schema version check", "err", err)
+		os.Exit(1)
+	}
+
+	// Run versioned schema migrations before the storage layer is built.
+	migRunner := migrate.NewRunner(db)
+	migrate.RegisterMigrations(migRunner)
+	if applied, err := migRunner.Run(); err != nil {
+		slog.Error("migration failed", "err", err)
+		db.Close()
+		os.Exit(1)
+	} else if applied > 0 {
+		slog.Info("migrations applied", "count", applied)
+	}
+	setStartupPhase("initializing", "subsystems")
 
 	// Wire ClusterCoordinator when cluster mode is enabled.
 	var coordinator *replication.ClusterCoordinator
@@ -1497,6 +1509,32 @@ func runServer() {
 	latTracker := latency.New()
 	eng.SetLatencyTracker(latTracker)
 
+	var clusterCogMu sync.Mutex
+	var clusterCogCancel context.CancelFunc
+	var clusterCogHeb *cognitive.HebbianWorker
+	var clusterCogTransition *cognitive.TransitionWorker
+	var clusterCogWG sync.WaitGroup
+	stopClusterCognitive := func() error {
+		clusterCogMu.Lock()
+		if clusterCogCancel != nil {
+			clusterCogCancel()
+			clusterCogCancel = nil
+		}
+		heb := clusterCogHeb
+		clusterCogHeb = nil
+		trans := clusterCogTransition
+		clusterCogTransition = nil
+		clusterCogMu.Unlock()
+		if heb != nil {
+			heb.Stop()
+		}
+		if trans != nil {
+			trans.Stop()
+		}
+		clusterCogWG.Wait()
+		return nil
+	}
+
 	// Wire cluster role change callbacks now that the engine exists.
 	if coordinator != nil {
 		// The COG-29 debt scan cache is bypassed on a positively-established
@@ -1509,40 +1547,37 @@ func runServer() {
 		contradictStore := cognitive.NewContradictStoreAdapter(store)
 		confidenceStore := cognitive.NewConfidenceStoreAdapter(store)
 
-		var cogCancel context.CancelFunc
-		var cogHeb *cognitive.HebbianWorker
-		var cogTransition *cognitive.TransitionWorker
-
 		coordinator.BeforeBecomingCortex = vaultCountResetAtPromotion(store)
 		coordinator.OnBecameCortex = func(epoch uint64) {
 			slog.Info("[cluster] node promoted to Cortex — starting cognitive workers", "epoch", epoch)
-			cogHeb = cognitive.NewHebbianWorker(hebbianStore)
+			_ = stopClusterCognitive()
+			cogHeb := cognitive.NewHebbianWorker(hebbianStore)
 			contra := cognitive.NewContradictWorker(contradictStore)
 			conf := cognitive.NewConfidenceWorker(confidenceStore)
 			eng.SetCognitiveWorkers(cogHeb, contra.Worker, conf.Worker)
 
-			cogTransition = cognitive.NewTransitionWorker(ctx)
+			cogTransition := cognitive.NewTransitionWorker(ctx)
 			eng.SetTransitionWorker(cogTransition)
 
-			var cogCtx context.Context
-			cogCtx, cogCancel = context.WithCancel(context.Background())
-			go contra.Worker.Run(cogCtx)
-			go conf.Worker.Run(cogCtx)
+			cogCtx, cogCancel := context.WithCancel(context.Background())
+			clusterCogMu.Lock()
+			clusterCogCancel = cogCancel
+			clusterCogHeb = cogHeb
+			clusterCogTransition = cogTransition
+			clusterCogWG.Add(2)
+			clusterCogMu.Unlock()
+			go func() {
+				defer clusterCogWG.Done()
+				_ = contra.Worker.Run(cogCtx)
+			}()
+			go func() {
+				defer clusterCogWG.Done()
+				_ = conf.Worker.Run(cogCtx)
+			}()
 		}
 		coordinator.OnBecameLobe = func() {
 			slog.Info("[cluster] node demoted to Lobe — stopping cognitive workers")
-			if cogCancel != nil {
-				cogCancel()
-				cogCancel = nil
-			}
-			if cogHeb != nil {
-				cogHeb.Stop()
-				cogHeb = nil
-			}
-			if cogTransition != nil {
-				cogTransition.Stop()
-				cogTransition = nil
-			}
+			_ = stopClusterCognitive()
 			eng.ClearCognitiveWorkers()
 		}
 	}
@@ -1592,6 +1627,9 @@ func runServer() {
 	}
 
 	streamRegistry := stream.NewRegistry(stream.DefaultConfig())
+	authStore.RegisterRevocationHook(streamRegistry, func(principalKey, reason string) {
+		streamRegistry.CancelByPrincipal(principalKey, reason)
+	})
 
 	// Build transport servers
 	mbpServer := mbp.NewServer(*mbpAddr, eng, authStore, clientTLS)
@@ -1603,6 +1641,7 @@ func runServer() {
 		HasToken: *mcpToken != "",
 	})
 	restServer.SetStreamRegistry(streamRegistry)
+	restServer.SetBootNonce(bootNonce)
 	restServer.SetVersion(muninnVersion())
 
 	auditLogger := buildAuditLogger(*dataDir)
@@ -1625,6 +1664,7 @@ func runServer() {
 	mcpServer := mcp.New(*mcpAddr, mcpAdapter, *mcpToken, authStore, authStore, clientTLS)
 	mcpServer.SetStreamRegistry(streamRegistry)
 	mcpServer.SetCursorSecret(sessionSecret)
+	mcpServer.SetBootNonce(bootNonce)
 	// muninn_status health folds in the same storage-writability probe that
 	// REST /api/health reports as db_writable.
 	mcpServer.SetStorageWritableProbe(restServer.DBWritable)
@@ -1778,8 +1818,16 @@ func runServer() {
 
 	// Start cognitive workers.
 	// HebbianWorker auto-starts its own goroutine in NewHebbianWorker; do NOT call Run again.
-	go contradictWorkerImpl.Worker.Run(ctx)
-	go confidenceWorkerImpl.Worker.Run(ctx)
+	contradictDone := make(chan struct{})
+	go func() {
+		defer close(contradictDone)
+		_ = contradictWorkerImpl.Worker.Run(ctx)
+	}()
+	confidenceDone := make(chan struct{})
+	go func() {
+		defer close(confidenceDone)
+		_ = confidenceWorkerImpl.Worker.Run(ctx)
+	}()
 
 	// Start retroactive embed processor if a real embedder is configured.
 	// It runs continuously, picking up newly written engrams via Notify() or its poll ticker.
@@ -1831,6 +1879,10 @@ func runServer() {
 		activeRetroProcs = append(activeRetroProcs, enrichProcessor)
 	}
 	eng.SetRetroactiveProcessors(activeRetroProcs...)
+
+	probeStopCtx, probeStopCancel := context.WithTimeout(context.Background(), time.Second)
+	stopStartupProbes(probeStopCtx)
+	probeStopCancel()
 
 	errCh := make(chan error, 5)
 	mbpLn := bound.Take("mbp")
@@ -1959,6 +2011,9 @@ func runServer() {
 		cognitiveWorkers: []namedStop{
 			{name: "hebbian", stop: func() error { hebbianWorkerImpl.Stop(); return nil }},
 			{name: "transition", stop: func() error { transitionWorkerImpl.Stop(); return nil }},
+			{name: "contradict", stop: func() error { <-contradictDone; return nil }},
+			{name: "confidence", stop: func() error { <-confidenceDone; return nil }},
+			{name: "cluster_cognitive", stop: stopClusterCognitive},
 		},
 		closeStore:      store.Close,
 		stopGroupCommit: gc.Stop,
@@ -1967,8 +2022,8 @@ func runServer() {
 		plan.closeAudit = auditLogger.Close
 	}
 	if err := runGracefulShutdown(plan); err != nil {
-		if errors.Is(err, errShutdownPhase4Timeout) {
-			slog.Error("shutdown timed out in phase 4; forcing exit")
+		if errors.Is(err, errShutdownPhase4Timeout) || errors.Is(err, errShutdownIncomplete) {
+			slog.Error("shutdown did not complete cleanly; forcing exit without clean marker", "err", err)
 			os.Exit(1)
 		}
 		slog.Error("shutdown completed with errors", "err", err)

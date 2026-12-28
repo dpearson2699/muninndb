@@ -25,6 +25,7 @@ type CursorPayload struct {
 	ScopeHash   string `json:"sh"`
 	FilterHash  string `json:"fh"`
 	Dir         string `json:"d"`
+	Cutoff      string `json:"co,omitempty"`
 	HighKey     string `json:"hk,omitempty"`
 	LastKey     string `json:"lk"`
 	Expiry      int64  `json:"exp"`

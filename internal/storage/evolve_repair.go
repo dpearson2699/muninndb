@@ -115,7 +115,7 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		return false, nil
 	}
 
-	raw, err := ps.getDigestFlagsRaw([16]byte(succID))
+	raw, revs, err := ps.getDigestStateRaw([16]byte(succID))
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, fmt.Errorf("repair evolve carry: read digest flags: %w", err)
 	}
@@ -139,9 +139,14 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 			return false, err
 		}
 	}
-	// Digest flag rides the same batch so a healed successor is always marked
-	// against re-extraction. The RMW uses raw read under the stripe lock above.
-	if err := pb.batch.Set(keys.DigestFlagsKey([16]byte(succID)), encodeDigestFlags(raw|digestFlag), nil); err != nil {
+	nextFlags := raw | digestFlag
+	if nextFlags&digestEntitiesFlag != 0 && revs.Entities == 0 {
+		revs.Entities = 1
+	}
+	if nextFlags&digestRelationshipsFlag != 0 && revs.Relationships == 0 {
+		revs.Relationships = 1
+	}
+	if err := pb.batch.Set(keys.DigestFlagsKey([16]byte(succID)), encodeDigestState(nextFlags, revs), nil); err != nil {
 		return false, fmt.Errorf("repair evolve carry: set digest flag: %w", err)
 	}
 	if err := batch.Commit(); err != nil {

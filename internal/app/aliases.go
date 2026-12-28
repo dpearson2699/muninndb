@@ -139,20 +139,49 @@ func ResolveRelationsAlias(args map[string]any) (RelationsAliasResult, error) {
 	}, nil
 }
 
+func ResolveInlineRelationStrings(relation, relType string) (StringAliasResult, error) {
+	canonVal := strings.TrimSpace(relation)
+	legacyVal := strings.TrimSpace(relType)
+	switch {
+	case canonVal != "" && legacyVal != "":
+		if !strings.EqualFold(canonVal, legacyVal) {
+			return StringAliasResult{}, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
+		}
+		return StringAliasResult{
+			Value: canonVal,
+			Found: true,
+			Notes: []string{"accepted deprecated alias `rel_type` alongside `relation`; use `relation` only"},
+		}, nil
+	case canonVal != "":
+		return StringAliasResult{Value: canonVal, Found: true}, nil
+	case legacyVal != "":
+		return StringAliasResult{
+			Value: legacyVal,
+			Found: true,
+			Notes: []string{"accepted `rel_type` as `relation` (deprecated alias; use `relation`)"},
+		}, nil
+	default:
+		return StringAliasResult{}, nil
+	}
+}
+
 func ResolveRESTLinkRelation(relationStr string, relTypeRaw any) (uint16, bool, []string, error) {
-	hasRelation := strings.TrimSpace(relationStr) != ""
+	trimmedRelation := strings.TrimSpace(relationStr)
+	hasRelation := trimmedRelation != ""
 	hasRelType := relTypeRaw != nil
 
 	var relFromRelation uint16
 	var knownRelation bool
 	if hasRelation {
-		rt, known := storage.LookupRelType(strings.TrimSpace(relationStr))
+		rt, known := storage.LookupRelType(trimmedRelation)
 		relFromRelation = uint16(rt)
 		knownRelation = known
 	}
 
 	var relFromRelType uint16
 	var knownRelType bool
+	var relTypeStr string
+	relTypeIsString := false
 	if hasRelType {
 		switch v := relTypeRaw.(type) {
 		case float64:
@@ -175,6 +204,8 @@ func ResolveRESTLinkRelation(relationStr string, relTypeRaw any) (uint16, bool, 
 			if trimmed == "" {
 				hasRelType = false
 			} else {
+				relTypeIsString = true
+				relTypeStr = trimmed
 				rt, known := storage.LookupRelType(trimmed)
 				relFromRelType = uint16(rt)
 				knownRelType = known
@@ -186,7 +217,11 @@ func ResolveRESTLinkRelation(relationStr string, relTypeRaw any) (uint16, bool, 
 
 	switch {
 	case hasRelation && hasRelType:
-		if relFromRelation != relFromRelType {
+		if relTypeIsString {
+			if !strings.EqualFold(trimmedRelation, relTypeStr) {
+				return 0, false, nil, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
+			}
+		} else if !knownRelation || relFromRelation != relFromRelType {
 			return 0, false, nil, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
 		}
 		return relFromRelation, knownRelation, []string{"accepted deprecated alias `rel_type` alongside `relation`; use `relation` only"}, nil

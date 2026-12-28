@@ -490,6 +490,8 @@ type HealthResponse struct {
 	Version       string `json:"version"`
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	DBWritable    bool   `json:"db_writable"`
+	PID           int    `json:"pid,omitempty"`
+	BootNonce     string `json:"boot_nonce,omitempty"`
 }
 
 // ReadyResponse is returned by the ready check endpoint.
