@@ -42,9 +42,7 @@ type daemonReadyOptions struct {
 	startupTimeout   time.Duration
 	migratingTimeout time.Duration
 	pollInterval     time.Duration
-	probeFn          func(string) healthProbeResult
 	onMigrating      func(string)
-	nowFn            func() time.Time
 }
 
 func daemonMigratingTimeout() time.Duration {
@@ -56,20 +54,21 @@ func daemonMigratingTimeout() time.Duration {
 	return defaultDaemonMigratingTimeout
 }
 
-func probeDaemonHealthOnce(u string, insecure bool) (healthProbeResult, error) {
+func probeDaemonHealthOnce(ctx context.Context, u string, insecure bool) (healthProbeResult, error) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	if insecure {
 		client.Transport = insecureLoopbackTransport
 		client.CheckRedirect = loopbackOnlyRedirect
 	}
-	resp, err := client.Get(u)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return healthProbeResult{}, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return healthProbeResult{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return healthProbeResult{}, nil
-	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var payload struct {
 		Status    string `json:"status"`
@@ -81,6 +80,9 @@ func probeDaemonHealthOnce(u string, insecure bool) (healthProbeResult, error) {
 		return healthProbeResult{}, nil
 	}
 	status := strings.ToLower(strings.TrimSpace(payload.Status))
+	if resp.StatusCode != http.StatusOK && status != "failed" && status != "error" {
+		return healthProbeResult{}, nil
+	}
 	res := healthProbeResult{
 		status:    status,
 		phase:     payload.Phase,
@@ -97,21 +99,21 @@ func probeDaemonHealthOnce(u string, insecure bool) (healthProbeResult, error) {
 	return res, nil
 }
 
-func probeDaemonHealth(u string) healthProbeResult {
+func probeDaemonHealth(ctx context.Context, u string) healthProbeResult {
 	switch {
 	case strings.HasPrefix(u, "https://"):
-		res, _ := probeDaemonHealthOnce(u, isLoopbackURL(u))
+		res, _ := probeDaemonHealthOnce(ctx, u, isLoopbackURL(u))
 		return res
 	case strings.HasPrefix(u, "http://"):
-		res, err := probeDaemonHealthOnce(u, false)
+		res, err := probeDaemonHealthOnce(ctx, u, false)
 		if err == nil && (res.ready || res.migrating || res.status != "") {
 			return res
 		}
 		httpsURL := "https://" + strings.TrimPrefix(u, "http://")
-		res, _ = probeDaemonHealthOnce(httpsURL, isLoopbackURL(httpsURL))
+		res, _ = probeDaemonHealthOnce(ctx, httpsURL, isLoopbackURL(httpsURL))
 		return res
 	default:
-		res, _ := probeDaemonHealthOnce(u, false)
+		res, _ := probeDaemonHealthOnce(ctx, u, false)
 		return res
 	}
 }
@@ -126,90 +128,85 @@ func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-c
 	if opts.pollInterval <= 0 {
 		opts.pollInterval = defaultDaemonPollInterval
 	}
-	if opts.probeFn == nil {
-		opts.probeFn = probeDaemonHealth
-	}
-	nowFn := opts.nowFn
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
-	startupDeadline := nowFn().Add(opts.startupTimeout)
-	var migratingDeadline time.Time
+	deadline := time.Now().Add(opts.startupTimeout)
+	migrating := false
 	lastPhase := ""
-	reportedMigrating := false
-
-	checkExited := func() error {
+	exited := func(err error) error {
+		if err != nil {
+			return fmt.Errorf("%w: %v", errDaemonExitedEarly, err)
+		}
+		return fmt.Errorf("%w: exited with status 0", errDaemonExitedEarly)
+	}
+	for {
 		select {
 		case err := <-exitCh:
-			if err != nil {
-				return fmt.Errorf("%w: %v", errDaemonExitedEarly, err)
-			}
-			return fmt.Errorf("%w: exited with status 0", errDaemonExitedEarly)
+			return exited(err)
+		case <-ctx.Done():
+			return ctx.Err()
 		default:
 		}
 		if isAlive != nil && !isAlive() {
 			return errDaemonExitedEarly
 		}
-		return nil
-	}
-
-	for {
-		if err := checkExited(); err != nil {
-			return err
-		}
-
-		res := opts.probeFn(opts.healthURL)
-		if err := checkExited(); err != nil {
-			return err
-		}
-
-		matchedChild := true
-		if opts.expectedPID > 0 && res.pid != opts.expectedPID {
-			matchedChild = false
-		}
-		if opts.expectedNonce != "" && res.bootNonce != opts.expectedNonce {
-			matchedChild = false
-		}
-
-		if matchedChild && res.ready {
-			return nil
-		}
-
-		now := nowFn()
-		if matchedChild && res.migrating {
-			if migratingDeadline.IsZero() {
-				migratingDeadline = now.Add(opts.migratingTimeout)
+		if !time.Now().Before(deadline) {
+			if migrating {
+				return fmt.Errorf("daemon still migrating after %v (phase %s)", opts.migratingTimeout, lastPhase)
 			}
-			if opts.onMigrating != nil && (!reportedMigrating || res.phase != lastPhase) {
-				reportedMigrating = true
+			return errors.New("health check timed out")
+		}
+		probeCtx, cancel := context.WithDeadline(ctx, deadline)
+		result := make(chan healthProbeResult, 1)
+		go func() { result <- probeDaemonHealth(probeCtx, opts.healthURL) }()
+		var res healthProbeResult
+		select {
+		case err := <-exitCh:
+			cancel()
+			return exited(err)
+		case <-ctx.Done():
+			cancel()
+			return ctx.Err()
+		case res = <-result:
+			cancel()
+		}
+		matched := (opts.expectedPID <= 0 || res.pid == opts.expectedPID) && (opts.expectedNonce == "" || res.bootNonce == opts.expectedNonce)
+		if matched {
+			if res.ready {
+				select {
+				case err := <-exitCh:
+					return exited(err)
+				default:
+				}
+				if isAlive != nil && !isAlive() {
+					return errDaemonExitedEarly
+				}
+				return nil
+			}
+			if res.status == "failed" || res.status == "error" {
+				return fmt.Errorf("daemon reported %s during startup", res.status)
+			}
+			if res.migrating {
+				if !migrating {
+					deadline = time.Now().Add(opts.migratingTimeout)
+				}
+				if opts.onMigrating != nil && (!migrating || res.phase != lastPhase) {
+					opts.onMigrating(res.phase)
+				}
+				migrating = true
 				lastPhase = res.phase
-				opts.onMigrating(res.phase)
-			}
-			if !now.Before(migratingDeadline) {
-				return fmt.Errorf("daemon still migrating after %v", opts.migratingTimeout)
-			}
-		} else {
-			deadline := startupDeadline
-			if !migratingDeadline.IsZero() {
-				deadline = migratingDeadline
-			}
-			if !now.Before(deadline) {
-				return fmt.Errorf("health check timed out")
 			}
 		}
-
-		timer := time.NewTimer(opts.pollInterval)
+		delay := time.Until(deadline)
+		if delay > opts.pollInterval {
+			delay = opts.pollInterval
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
 		case err := <-exitCh:
 			timer.Stop()
-			if err != nil {
-				return fmt.Errorf("%w: %v", errDaemonExitedEarly, err)
-			}
-			return fmt.Errorf("%w: exited with status 0", errDaemonExitedEarly)
+			return exited(err)
 		case <-timer.C:
 		}
 	}

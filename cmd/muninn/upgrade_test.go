@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 )
 
 func TestNewerVersionAvailable(t *testing.T) {
@@ -531,5 +534,66 @@ func TestStopDaemonInstances_PIDFileDeadProcess_ExeScanConfirmsGone(t *testing.T
 	}
 	if _, statErr := os.Stat(pidPath); !os.IsNotExist(statErr) {
 		t.Errorf("stale PID file not removed: stat err = %v", statErr)
+	}
+}
+
+func TestCandidateDatabaseUpdate(t *testing.T) {
+	dir := t.TempDir()
+	target := upgrade.NewTarget()
+	plan, err := upgrade.PreflightUpdate(dir, target)
+	if err != nil || plan.Present {
+		t.Fatal(plan, err)
+	}
+	at := time.Unix(1700000000, 0)
+	s, err := upgrade.EnsureV2(dir, upgrade.Options{Target: target, AppliedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgrade.PreflightUpdate(dir, target); err == nil {
+		t.Error("preflight accepted a locked database")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := newDatabaseUpdate(dir, "v2", "v2.1")
+	run := func() error {
+		data, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		var output bytes.Buffer
+		if err := candidateDatabaseUpdate(bytes.NewReader(data), &output, at); err != nil {
+			return err
+		}
+		if output.String() != fmt.Sprintln(updateProtocol) {
+			t.Fatal(output.String())
+		}
+		return nil
+	}
+	req.Protocol++
+	if err := run(); err == nil {
+		t.Fatal("accepted an unknown launcher protocol")
+	}
+	req.Protocol = updateProtocol
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, ".v2-backups", req.Update.ID, "pebble-v2", "CURRENT")
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatal("preflight created a backup")
+	}
+	req.Trial = true
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgrade.TrialRollback(dir, req.Update.ID); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = upgrade.PreflightUpdate(dir, target)
+	if err != nil || !plan.Present || plan.Workspace == 0 || plan.MigrationHead != upgrade.BuildMigrationHead() {
+		t.Fatal(plan, err)
 	}
 }

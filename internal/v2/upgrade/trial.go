@@ -221,3 +221,76 @@ func RunTrial(dir string, u Update, opt Options, workspace uint64, prepare func(
 	g.target = nil
 	return errors.Join(err, closeErr, g.restore(b))
 }
+
+func ResumePending(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, selection)); errors.Is(err, os.ErrNotExist) {
+		if ok, err := directory(filepath.Join(dir, backupRoot)); err != nil || !ok {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	g, err := exclusive(dir)
+	if err != nil {
+		return err
+	}
+	defer g.close()
+	return g.resume()
+}
+
+type UpdatePlan struct {
+	Present       bool
+	Workspace     uint64
+	MigrationHead uint64
+}
+
+func PreflightUpdate(dir string, t Target) (UpdatePlan, error) {
+	var plan UpdatePlan
+	if err := ResumePending(dir); err != nil {
+		return plan, err
+	}
+	exists, err := directory(filepath.Join(dir, live))
+	if err != nil {
+		return plan, err
+	}
+	if !exists {
+		if _, err := os.Lstat(filepath.Join(dir, receipt)); errors.Is(err, os.ErrNotExist) {
+			return plan, nil
+		} else if err != nil {
+			return plan, err
+		}
+		return plan, errors.New("v2 database missing after cutover")
+	}
+	g, err := exclusive(dir)
+	if err != nil {
+		return plan, err
+	}
+	defer g.close()
+	if err = g.hold(live); err != nil {
+		return plan, err
+	}
+	state, err := g.validate(t)
+	if err != nil {
+		return plan, err
+	}
+	var saved cutover
+	if err = readJSON(filepath.Join(dir, receipt), &saved); err != nil {
+		return plan, err
+	}
+	if saved != state.receipt() {
+		return plan, errors.New("cutover receipt does not match installed v2")
+	}
+	_, size, err := inventory(dir, live)
+	if err != nil {
+		return plan, err
+	}
+	plan = UpdatePlan{Present: true, Workspace: size, MigrationHead: uint64(len(state.Ledger))}
+	if plan.MigrationHead < BuildMigrationHead() {
+		if size > ^uint64(0)/2 {
+			return plan, errors.New("migration workspace overflow")
+		}
+		plan.Workspace += size
+	}
+	_, err = BackupSpaceBlocker(dir, SpaceProbe{Workspace: plan.Workspace})
+	return plan, err
+}
