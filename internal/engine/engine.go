@@ -698,7 +698,7 @@ func (e *Engine) flushCoherence() {
 			slog.Error("engine: coherence flush panicked", "panic", r)
 		}
 	}()
-	if e.coherence == nil {
+	if e.coherence == nil || e.refuseNonLeaderWrite() != nil {
 		return
 	}
 	for name, data := range e.coherence.SerializeAll() {
@@ -4753,6 +4753,9 @@ func (e *Engine) runIdempotencySweep() {
 	}()
 	const retention = 30 * 24 * time.Hour
 	sweep := func() {
+		if e.refuseNonLeaderWrite() != nil {
+			return
+		}
 		n, err := e.store.PurgeExpiredIdempotency(e.stopCtx, retention)
 		if err != nil && e.stopCtx.Err() == nil {
 			slog.Warn("engine: idempotency sweep error", "err", err)

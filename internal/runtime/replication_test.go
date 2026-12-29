@@ -10,6 +10,7 @@ import (
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/provider"
 	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -544,4 +545,48 @@ func TestLeaseExpiresDuringSync(t *testing.T) {
 			require.ErrorIs(t, reopened.Replication.Promote(ctx, 3), replication.ErrFenced)
 		})
 	}
+}
+
+func TestClusterOnExistingStore(t *testing.T) {
+	cfg := config()
+	clock := cfg.Storage.Clock.(*policy.ManualClock)
+	standalone := openRuntime(t, cfg)
+	g := vault(t, standalone, cfg, "orchard")
+	first := remember(t, standalone, cfg, g, [32]byte{}, 1, nil)
+	require.NoError(t, standalone.Close(t.Context()))
+	secret := bytes.Repeat([]byte{37}, 32)
+	auth, err := storage.NewHMACSnapshotAuthenticator(secret)
+	require.NoError(t, err)
+	cfg.Storage.SnapshotAuth = auth
+	cfg.Cluster = &rt.ClusterConfig{Node: replication.Config{ID: "a", Secret: secret, Policy: replication.Policy{ClusterID: "cluster", MembershipGen: 1, ManifestDigest: replication.Digest{7}, Members: []replication.Member{{ID: "a", Role: replication.Cortex}}, GrantDuration: time.Second}}, Transport: transport{}, Wait: func(ctx context.Context, d time.Duration) error { clock.Advance(d); return ctx.Err() }}
+	for i := range 2 {
+		r := openRuntime(t, cfg)
+		state, _ := r.Replication.Status()
+		clock.Advance(2 * time.Second)
+		require.NoError(t, r.Replication.Promote(t.Context(), state.Term+1))
+		require.Equal(t, first, resolve(t, r, g, first).ResolvedID)
+		remember(t, r, cfg, g, [32]byte{}, i+2, nil)
+		require.NoError(t, r.Close(t.Context()))
+	}
+}
+
+func TestFollowerHealthPersistsWithoutLogTraffic(t *testing.T) {
+	n, _, clock := cluster(t)
+	ctx := t.Context()
+	leader, follower := n.nodes["a"], n.nodes["b"]
+	require.NoError(t, leader.Replication.Promote(ctx, 1))
+	require.NoError(t, follower.Replication.CatchUp(ctx, "a"))
+	before, code := follower.Replication.Status()
+	require.Equal(t, 200, code)
+	backend := provider.BackendID{Endpoint: "endpoint", Model: "test", Purpose: "embed"}
+	health := provider.NewV2StateStore(follower.Store(), clock)
+	require.NoError(t, health.Save(backend, provider.PersistedState{State: provider.StatePausedOperatorAction, UpdatedAt: time.Unix(1700000000, 0).UTC()}))
+	_, found, err := health.Load(backend)
+	require.NoError(t, err)
+	require.True(t, found)
+	_, found, err = provider.NewV2StateStore(leader.Store(), clock).Load(backend)
+	require.NoError(t, err)
+	require.False(t, found)
+	after, _ := follower.Replication.Status()
+	require.Equal(t, before.Head, after.Head)
 }

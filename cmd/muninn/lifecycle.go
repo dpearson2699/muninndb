@@ -367,8 +367,8 @@ func launchDaemon(webEnabled bool, candidate string) error {
 		fmt.Fprintln(os.Stderr, "  systemctl start  muninndb")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "If no daemon should be running, find and stop the process holding the lock:")
-		fmt.Fprintf(os.Stderr, "  fuser %s/pebble/LOCK\n", dataDir)
-		fmt.Fprintf(os.Stderr, "  lsof  %s/pebble/LOCK\n", dataDir)
+		fmt.Fprintf(os.Stderr, "  fuser %s/pebble-v2/LOCK\n", dataDir)
+		fmt.Fprintf(os.Stderr, "  lsof  %s/pebble-v2/LOCK\n", dataDir)
 		return errors.New("database lock held by another process")
 	}
 
@@ -439,7 +439,11 @@ func launchDaemon(webEnabled bool, candidate string) error {
 		close(exitCh)
 	}()
 
-	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPortFromArgs(args)) + "/mcp/health"
+	mcpPort := mcpPortFromArgs(args)
+	if parseExplicitFlag("mcp-addr", args) == "" {
+		mcpPort = portFromAddr(os.Getenv("MUNINN_MCP_ADDR"), mcpPort)
+	}
+	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPort) + "/mcp/health"
 	readyErr := waitForDaemonReady(context.Background(), daemonReadyOptions{
 		healthURL:        mcpHealthURL,
 		expectedPID:      cmd.Process.Pid,

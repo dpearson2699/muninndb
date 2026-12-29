@@ -222,8 +222,8 @@ func TestClusterCommands_RemoveNode(t *testing.T) {
 	if !strings.Contains(result, "not yet supported") {
 		t.Errorf("Expected 'not yet supported' in output")
 	}
-	if !strings.Contains(result, "Workaround") {
-		t.Errorf("Expected 'Workaround' in output")
+	if !strings.Contains(result, "quorum") {
+		t.Errorf("Expected 'quorum' in output")
 	}
 }
 

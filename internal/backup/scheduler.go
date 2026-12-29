@@ -134,7 +134,7 @@ func (s *Scheduler) runOnce() {
 		return
 	}
 
-	checkpointDir := filepath.Join(destDir, "pebble")
+	checkpointDir := filepath.Join(destDir, "pebble-v2")
 	if err := s.eng.Checkpoint(checkpointDir); err != nil {
 		os.RemoveAll(destDir)
 		s.recordError(start, fmt.Errorf("pebble checkpoint: %w", err))
@@ -151,12 +151,10 @@ func (s *Scheduler) runOnce() {
 			}
 		}
 
-		secretSrc := filepath.Join(s.cfg.DataDir, "auth_secret")
-		secretDst := filepath.Join(destDir, "auth_secret")
-		if _, err := os.Stat(secretSrc); err == nil {
-			if err := copyFile(secretSrc, secretDst); err != nil {
-				slog.Warn("backup: failed to copy auth_secret", "err", err)
-			}
+		if err := CopySettings(s.cfg.DataDir, destDir); err != nil {
+			os.RemoveAll(destDir)
+			s.recordError(start, err)
+			return
 		}
 	}
 
@@ -286,4 +284,19 @@ func dirSize(dir string) int64 {
 		return nil
 	})
 	return total
+}
+
+func CopySettings(src, dst string) error {
+	for _, name := range []string{"auth_secret", "plugin_config.json", "cluster.yaml", "muninn.yaml", "node-identity"} {
+		path := filepath.Join(src, name)
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := copyFile(path, filepath.Join(dst, name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

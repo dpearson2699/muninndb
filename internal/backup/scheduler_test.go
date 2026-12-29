@@ -90,7 +90,7 @@ func TestRunOnce_CreatesCheckpoint(t *testing.T) {
 	}
 
 	// Verify the pebble sub-directory and marker exist.
-	markerPath := filepath.Join(dir, name, "pebble", "checkpoint.marker")
+	markerPath := filepath.Join(dir, name, "pebble-v2", "checkpoint.marker")
 	if _, err := os.Stat(markerPath); err != nil {
 		t.Fatalf("marker file missing at %s: %v", markerPath, err)
 	}

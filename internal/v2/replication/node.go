@@ -66,7 +66,7 @@ type State struct {
 	LeaderID                                          string
 	LeaderTerm                                        uint64
 	HistoryID                                         [16]byte
-	Applied, Head                                     Position
+	Applied, Head, Baseline                           Position
 	Halted, InstallingSnapshot, Incomplete, Repairing bool
 	BarrierID                                         Digest
 	UnknownLoss                                       bool
@@ -213,6 +213,20 @@ func (n *Node) Authority() (AuthoritySnapshot, error) {
 		return AuthoritySnapshot{}, ErrFenced
 	}
 	return n.authority, nil
+}
+
+func (n *Node) FollowerAuthority() (AuthoritySnapshot, error) {
+	n.enter()
+	defer n.leave()
+	if n.failed || n.live() || !n.following.live(n) || !n.state.eligible() || n.state.Repairing {
+		return AuthoritySnapshot{}, ErrFenced
+	}
+	return AuthoritySnapshot{
+		LeaderID:       n.following.leader,
+		Term:           n.following.term,
+		HistoryID:      n.cfg.HistoryID,
+		LeaseUntilMono: n.following.until,
+	}, nil
 }
 
 func (n *Node) Status() (State, int) {
