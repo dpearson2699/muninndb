@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/binary"
+	"errors"
 	"io"
 	"iter"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/v2/replication"
 )
@@ -25,10 +27,35 @@ func (c *chain) write(w io.Writer, b []byte) error {
 	return err
 }
 
-func (c *chain) read(r io.Reader, limit int64) ([]byte, error) {
+func (b *responseBody) frameError() error {
+	if cause := context.Cause(b.ctx); errors.Is(cause, replication.ErrUnavailable) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
+	return replication.ErrCorrupt
+}
+
+func (b *responseBody) expectEOF() error {
+	var extra [1]byte
+	n, err := b.Read(extra[:])
+	if n != 0 {
+		return replication.ErrCorrupt
+	}
+	if err != io.EOF {
+		return b.frameError()
+	}
+	return nil
+}
+
+func (c *chain) read(r *responseBody, limit int64) ([]byte, error) {
+	if r.ctx.Err() != nil {
+		return nil, r.frameError()
+	}
 	var header [36]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, replication.ErrCorrupt
+		return nil, r.frameError()
 	}
 	size := binary.BigEndian.Uint32(header[:])
 	if int64(size) > limit {
@@ -36,7 +63,7 @@ func (c *chain) read(r io.Reader, limit int64) ([]byte, error) {
 	}
 	data := make([]byte, size)
 	if _, err := io.ReadFull(r, data); err != nil {
-		return nil, replication.ErrCorrupt
+		return nil, r.frameError()
 	}
 	tag := mac(c.key, c.tag[:], data)
 	if !hmac.Equal(header[4:], tag[:]) {
@@ -56,29 +83,44 @@ func encodeChunk(c replication.Chunk) []byte {
 
 type snapshot struct {
 	manifest replication.Manifest
-	body     io.ReadCloser
+	body     *responseBody
+	timeout  time.Duration
 	frames   chain
 	limit    int64
 }
 
 func (s *snapshot) Close()                         { s.body.Close() }
 func (s *snapshot) Manifest() replication.Manifest { return s.manifest }
+
+func (s *snapshot) readFrame(final bool) ([]byte, error) {
+	s.body.timer.Reset(s.timeout)
+	defer s.body.timer.Stop()
+	b, err := s.frames.read(s.body, min(s.limit, replication.MaxFrame))
+	if err != nil || !final {
+		return b, err
+	}
+	if len(b) != 0 {
+		return nil, replication.ErrCorrupt
+	}
+	return nil, s.body.expectEOF()
+}
+
 func (s *snapshot) Chunks(ctx context.Context) iter.Seq2[replication.Chunk, error] {
 	return func(yield func(replication.Chunk, error) bool) {
+		stop := context.AfterFunc(ctx, func() { s.body.cancel(ctx.Err()) })
+		defer stop()
 		for i := uint64(0); ; i++ {
 			if err := ctx.Err(); err != nil {
 				yield(replication.Chunk{}, err)
 				return
 			}
-			b, err := s.frames.read(s.body, min(s.limit, replication.MaxFrame))
+			final := i == s.manifest.Count
+			b, err := s.readFrame(final)
 			if err != nil {
 				yield(replication.Chunk{}, err)
 				return
 			}
-			if i == s.manifest.Count {
-				if len(b) != 0 {
-					yield(replication.Chunk{}, replication.ErrCorrupt)
-				}
+			if final {
 				return
 			}
 			if len(b) < 8 || binary.BigEndian.Uint32(b[4:]) > uint32(len(b)-8) {

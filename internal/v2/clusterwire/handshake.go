@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,16 @@ import (
 
 	"github.com/scrypster/muninndb/internal/v2/replication"
 )
+
+const (
+	maxPendingPerPeer = 8
+	maxPending        = 256
+)
+
+type challengeID struct {
+	peer  string
+	nonce replication.Digest
+}
 
 type pending struct {
 	responder     *replication.Responder
@@ -82,12 +93,12 @@ func (t *Transport) exchange(ctx context.Context, peer, path string, request, re
 	if len(data) > controlLimit {
 		return replication.ErrCorrupt
 	}
-	res, err := t.post(ctx, peer, path, data, "")
+	res, err := t.post(ctx, peer, path, data, "", t.timeout)
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
-	return readJSON(res.Body, response)
+	defer res.Close()
+	return readJSON(res, response)
 }
 
 func (t *Transport) Connect(ctx context.Context, peer string) error {
@@ -98,7 +109,7 @@ func (t *Transport) Connect(ctx context.Context, peer string) error {
 	}
 	t.connecting[peer] = true
 	if t.id < peer {
-		delete(t.pending, peer)
+		maps.DeleteFunc(t.pending, func(id challengeID, _ pending) bool { return id.peer == peer })
 	}
 	t.mu.Unlock()
 	defer func() { t.mu.Lock(); delete(t.connecting, peer); t.mu.Unlock() }()
@@ -134,12 +145,28 @@ func (t *Transport) challenge(h replication.Hello) (replication.Challenge, error
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	p, exists := t.pending[h.NodeID]
 	s := t.sessions[h.NodeID]
-	if (t.connecting[h.NodeID] && t.id < h.NodeID) || (exists && p.first.Nonce == h.Nonce) || (s != nil && s.peerNonce == h.Nonce) {
+	if (t.connecting[h.NodeID] && t.id < h.NodeID) || (s != nil && s.peerNonce == h.Nonce) {
 		return replication.Challenge{}, replication.ErrAuthentication
 	}
-	t.pending[h.NodeID] = pending{r, h, c.Hello, t.clock.Mono()}
+	now := t.clock.Mono()
+	count := 0
+	for id, p := range t.pending {
+		if now-p.start >= t.timeout {
+			delete(t.pending, id)
+			continue
+		}
+		if id.peer == h.NodeID {
+			if p.first.Nonce == h.Nonce {
+				return replication.Challenge{}, replication.ErrAuthentication
+			}
+			count++
+		}
+	}
+	if count >= maxPendingPerPeer || len(t.pending) >= maxPending {
+		return replication.Challenge{}, replication.ErrUnavailable
+	}
+	t.pending[challengeID{h.NodeID, c.Hello.Nonce}] = pending{r, h, c.Hello, now}
 	return c, nil
 }
 
@@ -150,11 +177,15 @@ func (t *Transport) accept(j join) (replication.Digest, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	p, ok := t.pending[h.NodeID]
-	if !ok || p.first != h || p.second.Nonce != j.ChallengeNonce || t.clock.Mono()-p.start >= t.client.Timeout {
+	id := challengeID{h.NodeID, j.ChallengeNonce}
+	p, ok := t.pending[id]
+	if !ok || p.first != h {
 		return replication.Digest{}, replication.ErrAuthentication
 	}
-	delete(t.pending, h.NodeID)
+	delete(t.pending, id)
+	if t.clock.Mono()-p.start >= t.timeout {
+		return replication.Digest{}, replication.ErrAuthentication
+	}
 	ack, err := p.responder.Accept(j.Proof)
 	if err == nil {
 		if t.connecting[h.NodeID] {

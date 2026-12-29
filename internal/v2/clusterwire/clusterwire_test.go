@@ -51,21 +51,29 @@ type cluster struct {
 
 func newCluster(t *testing.T, extra ...replication.Member) *cluster {
 	t.Helper()
+	clk := &clock{}
+	c := newClusterWithClock(t, clk, grant, 30*time.Second, extra...)
+	c.clock = clk
+	return c
+}
+
+func newClusterWithClock(t *testing.T, clk replication.Clock, duration, timeout time.Duration, extra ...replication.Member) *cluster {
+	t.Helper()
 	members := append([]replication.Member{{ID: "c", Role: replication.Cortex}, {ID: "a", Role: replication.Lobe}, {ID: "s", Role: replication.Sentinel}}, extra...)
-	policy := replication.Policy{ClusterID: "test", MembershipGen: 7, HistoryID: replication.Digest{1}, ManifestDigest: replication.Digest{2}, Members: members, GrantDuration: grant}
+	policy := replication.Policy{ClusterID: "test", MembershipGen: 7, HistoryID: replication.Digest{1}, ManifestDigest: replication.Digest{2}, Members: members, GrantDuration: duration}
 	cert := httptest.NewTLSServer(nil)
 	roots := x509.NewCertPool()
 	roots.AddCert(cert.Certificate())
 	cfg := Config{
 		ClientTLS:        &tls.Config{RootCAs: roots},
 		ServerTLS:        &tls.Config{Certificates: cert.TLS.Certificates},
-		Timeout:          30 * time.Second,
+		Timeout:          timeout,
 		MaxSnapshotBytes: 64 << 20,
 		Peers:            make(map[string]string),
 	}
 	cert.Close()
 	listeners := make(map[string]net.Listener)
-	c := &cluster{clock: &clock{}, peers: make(map[string]*Transport), disks: make(map[string]*disk)}
+	c := &cluster{peers: make(map[string]*Transport), disks: make(map[string]*disk)}
 	for _, m := range members {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		must(t, err)
@@ -77,7 +85,7 @@ func newCluster(t *testing.T, extra ...replication.Member) *cluster {
 	for _, m := range members {
 		local := replication.Config{Policy: policy, ID: m.ID, Secret: bytes.Repeat([]byte{3}, 32)}
 		d := c.disks[m.ID]
-		peer, err := New(cfg, local, c.clock, d, d, d)
+		peer, err := New(cfg, local, clk, d, d, d)
 		must(t, err)
 		c.peers[m.ID] = peer
 		done := make(chan error, 1)
@@ -161,7 +169,7 @@ func TestVersionBarrier(t *testing.T) {
 		}
 	}
 	for _, body := range []string{`{}`, `{"Version":{"PeerProtocol":3,"StorageSchema":3,"ManifestDigest":[2]}}`} {
-		_, err := client.post(t.Context(), "c", helloPath, []byte(body), "")
+		_, err := client.post(t.Context(), "c", helloPath, []byte(body), "", client.timeout)
 		var mismatch *replication.IncompatibleVersionError
 		if !errors.As(err, &mismatch) || mismatch.Required != required {
 			t.Fatal("missing or truncated version", err)
@@ -197,7 +205,7 @@ func TestAuthentication(t *testing.T) {
 	j.ChallengeNonce[0] ^= 1
 	want(t, a.exchange(ctx, "c", joinPath, j, &ack), replication.ErrAuthentication)
 	j = begin()
-	c.clock.now.Add(int64(a.client.Timeout))
+	c.clock.now.Add(int64(a.timeout))
 	want(t, a.exchange(ctx, "c", joinPath, j, &ack), replication.ErrAuthentication)
 	j = begin()
 	must(t, a.exchange(ctx, "c", joinPath, j, &ack))
@@ -209,9 +217,9 @@ func TestAuthentication(t *testing.T) {
 	must(t, err)
 	tag := mac(s.key, []byte(rpcPath), data)
 	post := func(tag replication.Digest) error {
-		res, err := a.post(ctx, "c", rpcPath, data, hex.EncodeToString(tag[:]))
+		res, err := a.post(ctx, "c", rpcPath, data, hex.EncodeToString(tag[:]), a.timeout)
 		if err == nil {
-			res.Body.Close()
+			res.Close()
 		}
 		return err
 	}

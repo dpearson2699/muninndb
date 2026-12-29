@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/v2/replication"
 )
@@ -29,9 +30,9 @@ type response struct {
 }
 
 var wireErrors = []error{
-	replication.ErrAuthentication, replication.ErrHalted, replication.ErrCorrupt,
+	replication.ErrPosition, replication.ErrAuthentication, replication.ErrHalted, replication.ErrCorrupt,
 	replication.ErrGap, replication.ErrUncertain, replication.ErrFenced, replication.ErrQuorum,
-	replication.ErrPosition, replication.ErrBarrier, replication.ErrExternalFence,
+	replication.ErrBarrier, replication.ErrExternalFence,
 	replication.ErrRediscover, replication.ErrHandoffOutcomeUnknown, replication.ErrUnavailable,
 	context.Canceled, context.DeadlineExceeded,
 }
@@ -67,13 +68,23 @@ func mac(key replication.Digest, prefix, data []byte) replication.Digest {
 	return replication.Digest(m.Sum(nil))
 }
 
-func (t *Transport) authenticate(q request, path, signature string, data []byte) (replication.Digest, replication.Digest, error) {
+func parseMAC(signature string) []byte {
+	if len(signature) != hex.EncodedLen(sha256.Size) {
+		return nil
+	}
+	tag, err := hex.DecodeString(signature)
+	if err != nil {
+		return nil
+	}
+	return tag
+}
+
+func (t *Transport) authenticate(q request, path string, sig, data []byte) (replication.Digest, replication.Digest, error) {
 	var zero replication.Digest
 	if q.Version != t.version {
 		return zero, zero, &replication.IncompatibleVersionError{Required: t.version, Offered: q.Version}
 	}
-	sig, err := hex.DecodeString(signature)
-	if err != nil || len(sig) != len(zero) {
+	if sig == nil {
 		return zero, zero, replication.ErrAuthentication
 	}
 	t.mu.Lock()
@@ -94,12 +105,23 @@ func (t *Transport) authenticate(q request, path, signature string, data []byte)
 	return s.key, tag, nil
 }
 
-func (t *Transport) rpc(ctx context.Context, w http.ResponseWriter, r *http.Request, data []byte) {
+func (t *Transport) rpcTimeout(op replication.Operation) time.Duration {
+	switch op {
+	case replication.Transfer, replication.Confirm:
+		return t.handoffTimeout
+	case replication.Grant, replication.Freeze:
+		return t.voteTimeout
+	default:
+		return t.timeout
+	}
+}
+
+func (t *Transport) rpc(w http.ResponseWriter, r *http.Request, data, signature []byte) {
 	var q request
 	if !t.decodeRequest(w, data, &q) {
 		return
 	}
-	key, tag, err := t.authenticate(q, r.URL.Path, r.Header.Get("X-Cluster-MAC"), data)
+	key, tag, err := t.authenticate(q, r.URL.Path, signature, data)
 	if err != nil {
 		respond(w, nil, err)
 		return
@@ -110,6 +132,11 @@ func (t *Transport) rpc(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), t.rpcTimeout(q.RPC.Op))
+	defer cancel()
+	controller := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	controller.SetWriteDeadline(deadline)
 	var out response
 	status := http.StatusOK
 	switch {
@@ -122,15 +149,15 @@ func (t *Transport) rpc(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	default:
 		out.Reply, err = t.Node.Handle(ctx, q.Peer, key, q.RPC)
 	}
-	if errors.Is(err, replication.ErrAuthentication) {
-		respond(w, nil, err)
+	out.Error = errorCode(err)
+	switch out.Error {
+	case replication.ErrAuthentication.Error():
+		w.WriteHeader(http.StatusUnauthorized)
 		return
-	}
-	if errors.Is(err, replication.ErrHalted) {
+	case replication.ErrHalted.Error():
 		status = http.StatusServiceUnavailable
 	}
 	out.Status = status
-	out.Error = errorCode(err)
 	snap := out.Reply.Snapshot
 	if snap != nil {
 		defer snap.Close()
@@ -146,17 +173,30 @@ func (t *Transport) rpc(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(status)
 	frames := chain{key: key, tag: tag}
-	if frames.write(w, header) != nil || snap == nil {
+	if snap == nil {
+		frames.write(w, header)
+		return
+	}
+	writeFrame := func(data []byte) error {
+		if err := controller.SetWriteDeadline(time.Now().Add(t.timeout)); err != nil {
+			return err
+		}
+		if err := frames.write(w, data); err != nil {
+			return err
+		}
+		return controller.Flush()
+	}
+	if writeFrame(header) != nil {
 		return
 	}
 	remaining := t.snapshotLimit
-	for chunk, err := range snap.Chunks(ctx) {
+	for chunk, err := range snap.Chunks(r.Context()) {
 		remaining -= int64(len(chunk.Key) + len(chunk.Value) + 8)
-		if err != nil || remaining < 0 || ctx.Err() != nil || frames.write(w, encodeChunk(chunk)) != nil {
+		if err != nil || remaining < 0 || r.Context().Err() != nil || writeFrame(encodeChunk(chunk)) != nil {
 			return
 		}
 	}
-	frames.write(w, nil)
+	writeFrame(nil)
 }
 
 func (t *Transport) Call(ctx context.Context, peer string, key replication.Digest, rpc replication.Request) (replication.Reply, error) {
@@ -201,24 +241,29 @@ func (t *Transport) send(ctx context.Context, peer string, key *replication.Dige
 		return zero, replication.ErrCorrupt
 	}
 	tag := mac(s.key, []byte(path), data)
-	res, err := t.post(ctx, peer, path, data, hex.EncodeToString(tag[:]))
+	body, err := t.post(ctx, peer, path, data, hex.EncodeToString(tag[:]), t.rpcTimeout(q.RPC.Op))
 	if err != nil {
 		return zero, err
 	}
 	streaming := false
 	defer func() {
 		if !streaming {
-			res.Body.Close()
+			body.Close()
 		}
 	}()
 	frames := chain{key: s.key, tag: tag}
-	header, err := frames.read(res.Body, messageLimit)
+	header, err := frames.read(body, messageLimit)
 	if err != nil {
 		return zero, err
 	}
 	var out response
-	if decode(header, &out) != nil || out.Status != res.StatusCode {
+	if decode(header, &out) != nil || out.Status != body.status {
 		return zero, replication.ErrCorrupt
+	}
+	if out.Manifest == nil {
+		if err := body.expectEOF(); err != nil {
+			return zero, err
+		}
 	}
 	if err := remoteError(out.Error); err != nil {
 		return zero, err
@@ -233,7 +278,8 @@ func (t *Transport) send(ctx context.Context, peer string, key *replication.Dige
 		if path != snapshotPath || out.Reply.Entry != nil {
 			return zero, replication.ErrCorrupt
 		}
-		out.Reply.Snapshot = &snapshot{manifest: *out.Manifest, frames: frames, body: res.Body, limit: t.snapshotLimit}
+		body.timer.Stop()
+		out.Reply.Snapshot = &snapshot{manifest: *out.Manifest, frames: frames, body: body, limit: t.snapshotLimit, timeout: t.timeout}
 		streaming = true
 	}
 	return out, nil

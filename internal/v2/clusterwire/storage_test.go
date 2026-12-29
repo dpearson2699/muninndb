@@ -23,6 +23,7 @@ type disk struct {
 	published replication.Position
 	installed []replication.State
 	onStage   func()
+	onPut     func()
 }
 
 func newDisk(t *testing.T, history replication.Digest) *disk {
@@ -174,8 +175,13 @@ func (d *disk) Stage(context.Context, replication.Manifest) (replication.Stage, 
 	}
 	return &stage{d, b}, nil
 }
-func (s *stage) Put(r replication.Record) error { return s.batch.Set(r.Key, r.Value, nil) }
-func (s *stage) Close()                         { s.batch.Close() }
+func (s *stage) Put(r replication.Record) error {
+	if s.disk.onPut != nil {
+		s.disk.onPut()
+	}
+	return s.batch.Set(r.Key, r.Value, nil)
+}
+func (s *stage) Close() { s.batch.Close() }
 func (s *stage) InstallSync(state replication.State, floor replication.Position) error {
 	if err := save(s.batch, state); err != nil {
 		return err

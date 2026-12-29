@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,22 +37,25 @@ type Config struct {
 }
 
 type Transport struct {
-	Node          *replication.Node
-	id            string
-	clock         replication.Clock
-	version       replication.Version
-	peers         map[string]string
-	client        *http.Client
-	server        *http.Server
-	lifetime      context.Context
-	stop          context.CancelFunc
-	snapshotLimit int64
-	mu            sync.Mutex
-	pending       map[string]pending
-	sessions      map[string]*session
-	connecting    map[string]bool
-	secret        []byte
-	policy        replication.Digest
+	Node           *replication.Node
+	id             string
+	clock          replication.Clock
+	version        replication.Version
+	peers          map[string]string
+	client         *http.Client
+	server         *http.Server
+	lifetime       context.Context
+	stop           context.CancelFunc
+	snapshotLimit  int64
+	timeout        time.Duration
+	voteTimeout    time.Duration
+	handoffTimeout time.Duration
+	mu             sync.Mutex
+	pending        map[challengeID]pending
+	sessions       map[string]*session
+	connecting     map[string]bool
+	secret         []byte
+	policy         replication.Digest
 }
 
 var _ replication.PeerTransport = (*Transport)(nil)
@@ -95,6 +99,7 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 		clock:         clock,
 		peers:         peers,
 		snapshotLimit: cfg.MaxSnapshotBytes,
+		timeout:       cfg.Timeout,
 		version: replication.Version{
 			PeerProtocol:   replication.PeerProtocol,
 			StorageSchema:  replication.StorageSchema,
@@ -102,10 +107,9 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 		},
 		client: &http.Client{
 			Transport:     pool,
-			Timeout:       cfg.Timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		pending:    make(map[string]pending),
+		pending:    make(map[challengeID]pending),
 		sessions:   make(map[string]*session),
 		connecting: make(map[string]bool),
 		secret:     bytes.Clone(local.Secret),
@@ -115,6 +119,13 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 		return nil, err
 	}
 	t.Node = node
+	drift := time.Duration(local.MaxClockDriftPPM)
+	fast, slow := 1000000+drift, 1000000-drift
+	handoffWait := (local.GrantDuration*fast + slow - 1) / slow
+	electionBudget := max(local.GrantDuration, cfg.Timeout)
+	conservativeGrant := local.GrantDuration * slow / fast
+	t.handoffTimeout = handoffWait + min(math.MaxInt64-handoffWait, electionBudget)
+	t.voteTimeout = min(cfg.Timeout, max(time.Nanosecond, conservativeGrant/2))
 	t.policy = policyDigest(local.Policy)
 	t.lifetime, t.stop = context.WithCancel(context.Background())
 	t.server = &http.Server{
@@ -122,7 +133,6 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 		BaseContext:       func(net.Listener) context.Context { return t.lifetime },
 		ReadHeaderTimeout: cfg.Timeout,
 		ReadTimeout:       cfg.Timeout,
-		WriteTimeout:      cfg.Timeout,
 		IdleTimeout:       cfg.Timeout,
 		MaxHeaderBytes:    controlLimit,
 	}
@@ -147,7 +157,10 @@ func (t *Transport) Serve(l net.Listener) error {
 func (t *Transport) Shutdown(ctx context.Context) error {
 	t.stop()
 	defer t.client.CloseIdleConnections()
-	return t.server.Shutdown(ctx)
+	if err := t.server.Shutdown(ctx); err != nil {
+		return errors.Join(err, t.server.Close())
+	}
+	return nil
 }
 
 func (t *Transport) serve(w http.ResponseWriter, r *http.Request) {
@@ -155,15 +168,23 @@ func (t *Transport) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), t.client.Timeout)
-	defer cancel()
+	signature := parseMAC(r.Header.Get("X-Cluster-MAC"))
 	limit := int64(controlLimit)
-	if r.URL.Path == rpcPath {
+	if r.URL.Path == rpcPath && signature != nil {
 		limit = messageLimit
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(t.timeout))
 	if err != nil {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		var netErr net.Error
+		switch {
+		case errors.As(err, new(*http.MaxBytesError)):
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		case errors.As(err, &netErr) && netErr.Timeout():
+			w.WriteHeader(http.StatusRequestTimeout)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
 		return
 	}
 	switch r.URL.Path {
@@ -182,7 +203,7 @@ func (t *Transport) serve(w http.ResponseWriter, r *http.Request) {
 		ack, err := t.accept(j)
 		respond(w, ack, err)
 	case rpcPath, snapshotPath:
-		t.rpc(ctx, w, r, data)
+		t.rpc(w, r, data, signature)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -212,6 +233,9 @@ func respond(w http.ResponseWriter, value any, err error) {
 	if errors.As(err, &mismatch) {
 		w.WriteHeader(mismatch.HTTPStatus())
 		value = mismatch
+	} else if errors.Is(err, replication.ErrUnavailable) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	} else if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -232,6 +256,10 @@ func readJSON(r io.Reader, value any) error {
 
 type responseBody struct {
 	io.ReadCloser
+	status  int
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	timer   *time.Timer
 	release func()
 }
 
@@ -240,7 +268,7 @@ func (b *responseBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-func (t *Transport) post(ctx context.Context, peer, path string, data []byte, tag string) (*http.Response, error) {
+func (t *Transport) post(ctx context.Context, peer, path string, data []byte, tag string, timeout time.Duration) (*responseBody, error) {
 	origin, ok := t.peers[peer]
 	if !ok {
 		return nil, replication.ErrAuthentication
@@ -256,30 +284,51 @@ func (t *Transport) post(ctx context.Context, peer, path string, data []byte, ta
 	if t.lifetime.Err() != nil {
 		return nil, replication.ErrUnavailable
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	body := &responseBody{}
+	var cancel context.CancelFunc
+	if path == snapshotPath {
+		ctx, body.cancel = context.WithCancelCause(ctx)
+		body.timer = time.AfterFunc(timeout, func() {
+			body.cancel(errors.Join(replication.ErrUnavailable, context.DeadlineExceeded))
+		})
+		cancel = func() {
+			body.timer.Stop()
+			body.cancel(nil)
+		}
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	stop := context.AfterFunc(t.lifetime, cancel)
-	release := func() { stop(); cancel() }
+	body.release = func() { stop(); cancel() }
 	res, err := t.client.Do(req.WithContext(ctx))
 	if err != nil {
-		release()
+		body.release()
 		return nil, errors.Join(replication.ErrUnavailable, err)
 	}
-	res.Body = &responseBody{res.Body, release}
+	body.ReadCloser = res.Body
+	body.status = res.StatusCode
+	body.ctx = ctx
 	switch res.StatusCode {
-	case http.StatusOK, http.StatusServiceUnavailable:
-		return res, nil
+	case http.StatusOK:
+		return body, nil
+	case http.StatusServiceUnavailable:
+		if path == rpcPath || path == snapshotPath {
+			return body, nil
+		}
+		body.Close()
+		return nil, replication.ErrUnavailable
 	case http.StatusUpgradeRequired:
-		defer res.Body.Close()
+		defer body.Close()
 		var mismatch replication.IncompatibleVersionError
-		if err := readJSON(res.Body, &mismatch); err != nil {
+		if err := readJSON(body, &mismatch); err != nil {
 			return nil, err
 		}
 		return nil, &mismatch
 	case http.StatusUnauthorized, http.StatusForbidden:
-		res.Body.Close()
+		body.Close()
 		return nil, replication.ErrAuthentication
 	default:
-		res.Body.Close()
+		body.Close()
 		return nil, fmt.Errorf("cluster HTTP status %d: %w", res.StatusCode, replication.ErrCorrupt)
 	}
 }
