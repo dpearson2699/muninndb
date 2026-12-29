@@ -3,9 +3,12 @@ package v2bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/erf"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
@@ -32,14 +35,9 @@ func meta(h *codec.HeaderV2) *storage.EngramMeta {
 }
 
 func readEngram(v v2.View, key id) (*storage.Engram, error) {
-	h, body, ok, err := v.Memories().Get(key)
-	if err != nil || !ok {
+	e, err := readRecord(v, key)
+	if err != nil || e == nil {
 		return nil, err
-	}
-	m := meta(h)
-	e := &storage.Engram{ID: m.ID, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, LastAccess: m.LastAccess, ValidFrom: m.ValidFrom, ValidUntil: m.ValidUntil, Confidence: m.Confidence, Relevance: m.Relevance, Stability: m.Stability, AccessCount: m.AccessCount, State: m.State, MemoryType: m.MemoryType, Trust: m.Trust, Importance: m.Importance, Concept: h.Concept, CreatedBy: h.CreatedBy, Content: body, Tags: h.Tags, Summary: h.Summary, KeyPoints: h.KeyPoints, TypeLabel: h.TypeLabel, Classification: h.Classification, DedupMode: storage.DedupIndependent}
-	if h.Ownership == codec.OwnershipContent {
-		e.DedupMode = storage.DedupByContent
 	}
 	vec, found, err := servingVector(v, key)
 	if err != nil {
@@ -48,6 +46,19 @@ func readEngram(v v2.View, key id) (*storage.Engram, error) {
 	if found {
 		e.CallerVector = vec.Origin == codec.VectorOriginCaller
 		e.Embedding = vec.ToFloat32()
+		e.EmbedDim = storage.EmbedDimension(storage.DimFromLen(len(e.Embedding)))
+	}
+	return e, nil
+}
+func readRecord(v v2.View, key id) (*storage.Engram, error) {
+	h, body, ok, err := v.Memories().Get(key)
+	if err != nil || !ok {
+		return nil, err
+	}
+	m := meta(h)
+	e := &storage.Engram{ID: m.ID, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, LastAccess: m.LastAccess, ValidFrom: m.ValidFrom, ValidUntil: m.ValidUntil, Confidence: m.Confidence, Relevance: m.Relevance, Stability: m.Stability, AccessCount: m.AccessCount, State: m.State, MemoryType: m.MemoryType, Trust: m.Trust, Importance: m.Importance, Concept: h.Concept, CreatedBy: h.CreatedBy, Content: body, Tags: h.Tags, Summary: h.Summary, KeyPoints: h.KeyPoints, TypeLabel: h.TypeLabel, Classification: h.Classification, DedupMode: storage.DedupIndependent}
+	if h.Ownership == codec.OwnershipContent {
+		e.DedupMode = storage.DedupByContent
 	}
 	return e, nil
 }
@@ -62,6 +73,13 @@ func (s *Store) GetEngram(ctx context.Context, ws [8]byte, key id) (*storage.Eng
 	}
 	defer v.Close()
 	e, err := readEngram(v, key)
+	if e != nil && !storage.NoAccessCacheStampFromContext(ctx) {
+		if h, ok, err := v.Memories().GetHeader(key); err != nil {
+			return nil, err
+		} else if ok {
+			v2.CacheAccessTime(v, h, s.clock.NowUnixNano())
+		}
+	}
 	if e == nil && err == nil {
 		return nil, storage.ErrNotFound
 	}
@@ -69,7 +87,7 @@ func (s *Store) GetEngram(ctx context.Context, ws [8]byte, key id) (*storage.Eng
 }
 
 func (s *Store) GetEngramUncached(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {
-	return s.GetEngram(ctx, ws, key)
+	return s.GetEngram(storage.ContextWithNoAccessCacheStamp(ctx), ws, key)
 }
 
 func (s *Store) RequireEngram(ws [8]byte, key id) error {
@@ -95,7 +113,7 @@ func readMany(ctx context.Context, v v2.View, ids []id) ([]*storage.Engram, erro
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		e, err := readEngram(v, key)
+		e, err := readRecord(v, key)
 		if err != nil {
 			return nil, err
 		}
@@ -183,11 +201,14 @@ func (s *Store) EngramLastAccessNs(ws [8]byte, key id) int64 {
 	if err != nil || !ok || !h.HasLastAccess() {
 		return 0
 	}
-	return h.LastAccessNs
+	return v2.CacheAccessTime(v, h, 0)
 }
 
 func (s *Store) DeleteEngram(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {
 	e, err := s.GetEngram(ctx, ws, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +250,9 @@ func (s *Store) SoftDeleteLocked(ctx context.Context, ws [8]byte, key id) (*stor
 
 func (s *Store) RestoreLocked(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {
 	if err := s.Restore(ctx, ws, key); err != nil {
+		if errors.Is(err, v2.ErrInvalidRequest) {
+			return nil, fmt.Errorf("engram %s is not soft-deleted or archived: %w", key, err)
+		}
 		return nil, err
 	}
 	return s.GetEngram(ctx, ws, key)
@@ -261,6 +285,9 @@ func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInp
 	if e == nil {
 		return v2.RememberInput{}, v2.ErrInvalidRequest
 	}
+	if err := erf.ValidateFieldSizes(&erf.Engram{Concept: e.Concept, Content: e.Content, CreatedBy: e.CreatedBy}); err != nil {
+		return v2.RememberInput{}, err
+	}
 	if e.CreatedAt.IsZero() {
 		e.CreatedAt = s.now()
 	}
@@ -283,8 +310,18 @@ func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInp
 		e.LastAccess = e.CreatedAt
 	}
 	in := v2.RememberInput{ID: e.ID, Concept: e.Concept, Content: e.Content, CreatedBy: e.CreatedBy, Tags: e.Tags, Summary: e.Summary, KeyPoints: e.KeyPoints, TypeLabel: e.TypeLabel, MemoryType: codec.MemoryType(e.MemoryType), Trust: codec.TrustLevel(e.Trust), Classification: e.Classification, Confidence: e.Confidence, Stability: e.Stability, Importance: e.Importance, CreatedAtNs: nanos(e.CreatedAt), ValidFromNs: nanos(e.ValidFrom), ValidUntilNs: nanos(e.ValidUntil), DedupByContent: e.DedupMode == storage.DedupByContent}
+	type slot struct {
+		target id
+		weight [4]byte
+	}
+	seen := make(map[slot]storage.Association, len(e.Associations))
 	for _, a := range e.Associations {
-		in.Associations = append(in.Associations, v2.InlineAssocInput{TargetID: a.TargetID, RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence})
+		k := slot{a.TargetID, keys.WeightComplement(a.Weight)}
+		if prior, ok := seen[k]; ok && prior.RelType != a.RelType {
+			return v2.RememberInput{}, &storage.AssocRelTypeCollisionError{Existing: prior.RelType, ExistingWeight: prior.Weight, New: a.RelType, Weight: a.Weight, Src: e.ID, Dst: a.TargetID}
+		}
+		seen[k] = a
+		in.Associations = append(in.Associations, v2.InlineAssocInput{CreatedAtNs: archiveEdge(a).CreatedAtNs, TargetID: a.TargetID, RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence})
 	}
 	if len(e.Embedding) > 0 {
 		in.SpaceID = space
@@ -295,4 +332,25 @@ func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInp
 		}
 	}
 	return in, nil
+}
+
+func (s *Store) EditInput(ctx context.Context, ws [8]byte, e *storage.Engram) error {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	h, found, err := v.Memories().GetHeader(e.ID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return storage.ErrNotFound
+	}
+	cmd, err := v2.PrepareEditInput(e.ID, h.InputRev, e.Concept, e.Content)
+	if err != nil {
+		return err
+	}
+	_, err = s.SubmitPinned(ctx, v.Stamp(), cmd)
+	return err
 }

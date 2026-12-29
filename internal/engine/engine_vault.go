@@ -153,7 +153,7 @@ func (e *Engine) ClearVault(ctx context.Context, vaultName string) error {
 		return err
 	}
 	defer release()
-	return e.clearVault(opCtx, vaultName, false)
+	return e.vaultOpError(e.clearVault(opCtx, vaultName, false))
 }
 
 func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) error {

@@ -175,7 +175,13 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 		if err != nil || e.Name == "" {
 			return t.seal(r, out)
 		}
-		rec := codec.EntityRecord{Name: e.Name, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		rec := codec.EntityRecord{Name: e.Name, Source: e.Source, State: e.State, MergedInto: e.MergedInto, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		if rec.Source == "inline" {
+			rec.Source = ""
+		}
+		if rec.State == "active" {
+			rec.State = ""
+		}
 		if extra || e.Count < 0 || (e.Source != "" && e.Source != "inline") || (e.State != "" && e.State != "active") || e.MergedInto != "" {
 			if err := t.seal(r, out); err != nil {
 				return err
@@ -217,7 +223,7 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 				return err
 			}
 		}
-		rec := codec.RelationshipRecord{From: string(f[1]), Predicate: string(f[2]), To: string(f[3]), Confidence: rel.Weight, CreatedAtNs: rel.Updated}
+		rec := codec.RelationshipRecord{Source: rel.Source, From: string(f[1]), Predicate: string(f[2]), To: string(f[3]), Confidence: rel.Weight, CreatedAtNs: rel.Updated}
 		return t.uniqueRows(r, out).at(prefix.RelationshipKey(s, memoryID(f[0]), rec.From, rec.Predicate, rec.To))(codec.EncodeRelationshipRecord(rec))
 	case "CoOccurrence":
 		a, b := string(f[0]), string(f[1])

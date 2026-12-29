@@ -9,74 +9,33 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-// openMemPebble opens Pebble with the production options (storage.DefaultOptions)
-// on a fresh in-memory filesystem. Every code path is the one a server runs —
-// pebble.Sync writes, the WAL, flushes, compactions — but the fsyncs those
-// paths issue cost nothing. On a real disk the open alone paid ~50-70ms of
-// directory/MANIFEST fsyncs and every synced write a few ms more; across the
-// ~500 tests built on testEnv that was the largest single cost in this
-// package's wall time. A test that needs the bytes to survive a process
-// restart, or that inspects files on disk, opens its own store instead (see
-// openRCEnv, which shares one vfs.FS across a close and reopen).
-func openMemPebble(t testing.TB) *pebble.DB {
-	t.Helper()
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("engine-test-db", opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return db
-}
-
-// testEnv wires up a fully functional Engine with real storage and FTS,
-// on an in-memory filesystem (openMemPebble).
-// testEnv takes testing.TB so benchmarks (BenchmarkRecallContradictionGate)
-// can build the same environment tests do.
 func testEnv(t testing.TB) (*Engine, func()) {
 	t.Helper()
-	return testEnvWithStoreConfig(t, storage.PebbleStoreConfig{CacheSize: 1000})
+	eng, _, cleanup := testEnvWithStore(t)
+	return eng, cleanup
 }
 
-func testEnvWithStoreConfig(t testing.TB, cfg storage.PebbleStoreConfig) (*Engine, func()) {
+func testEnvWithStore(t testing.TB) (*Engine, *v2bridge.Store, func()) {
 	t.Helper()
-	db := openMemPebble(t)
-
-	store := storage.NewPebbleStore(db, cfg)
-	ftsIdx := fts.New(db)
-
-	// Minimal no-op embedder and adapters
-	embedder := &noopEmbedder{}
-	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
-	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
-	eng := NewEngine(EngineConfig{Store: store, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
-
-	return eng, func() {
-		eng.Stop()    // stop FTS worker, novelty worker, coherence flush, autoAssoc
-		store.Close() // stop PebbleStore background workers and close db
-	}
+	return testEnvWithBackend(t, v2test.New(t))
 }
 
-// testEnvWithStore is like testEnv but also returns the underlying *storage.PebbleStore
-// for tests that need to simulate closed-DB conditions. The caller must call
-// store.Close() (not db.Close() directly) so that the counterCoalescer goroutine
-// is drained before the DB is closed — preventing flaky panics in adjacent tests.
-func testEnvWithStore(t *testing.T) (*Engine, *storage.PebbleStore, func()) {
+func testEnvWithBackend(t testing.TB, db v2bridge.Backend) (*Engine, *v2bridge.Store, func()) {
 	t.Helper()
-	db := openMemPebble(t)
-
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
@@ -85,12 +44,9 @@ func testEnvWithStore(t *testing.T) (*Engine, *storage.PebbleStore, func()) {
 
 	return eng, store, func() {
 		eng.Stop()
-		// store.Close() may panic or error if db was already closed by the test;
-		// recover gracefully so cleanup always completes.
-		func() {
-			defer func() { recover() }()
-			store.Close()
-		}()
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
@@ -547,13 +503,10 @@ func TestEngineWorkersSubmit(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	// Create embedder and adapters
 	embedder := &noopEmbedder{}
@@ -1134,20 +1087,17 @@ func TestActivate_PlasticityGatesHebbian(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
 
 	// Create a real auth store and configure scratchpad preset for the test vault.
-	as := auth.NewStore(db)
+	as := auth.NewV2Store(db, policy.NewSystemClock())
 	scratchpadPreset := "scratchpad"
 	if err := as.SetVaultConfig(auth.VaultConfig{
 		Name:   "testvault",
@@ -1242,13 +1192,10 @@ func TestEngine_LobeMode_CollectsEffects(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
@@ -1347,13 +1294,10 @@ func TestEngine_CortexMode_NoForwarding(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
@@ -1691,12 +1635,9 @@ func TestEngineRead_AfterRestart(t *testing.T) {
 	dir := t.TempDir()
 
 	openEngine := func() (*Engine, func()) {
-		db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-		if err != nil {
-			t.Fatalf("OpenPebble: %v", err)
-		}
-		store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-		ftsIdx := fts.New(db)
+		db := v2test.Open(t, v2.Options{Path: dir})
+		store := v2bridge.New(db, policy.NewSystemClock())
+		ftsIdx := fts.NewV2Index(store)
 		embedder := &noopEmbedder{}
 		actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 		trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
@@ -1928,13 +1869,10 @@ func TestActivateCore_VaultDefaultRecallMode(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
@@ -1943,7 +1881,7 @@ func TestActivateCore_VaultDefaultRecallMode(t *testing.T) {
 	// Configure vault with recall_mode = "semantic".
 	// "semantic" preset: DisableACTR=true, SemanticSimilarity=0.8,
 	// FullTextRelevance=0.2, Threshold=0.3.
-	as := auth.NewStore(db)
+	as := auth.NewV2Store(db, policy.NewSystemClock())
 	semanticMode := "semantic"
 	if err := as.SetVaultConfig(auth.VaultConfig{
 		Name:   "recalltest",

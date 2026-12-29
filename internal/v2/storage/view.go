@@ -29,12 +29,13 @@ type pinnedView struct {
 
 func (v *pinnedView) Stamp() Stamp {
 	return Stamp{
-		DatasetID:     v.root.datasetID,
-		VaultID:       v.scope.VaultID,
-		IncarnationID: v.scope.IncarnationID,
-		Seq:           v.root.seq,
-		PolicyRev:     v.root.policyRev,
-		SpaceRev:      v.root.spaceRev,
+		DatasetID:      v.root.datasetID,
+		VaultID:        v.scope.VaultID,
+		IncarnationID:  v.scope.IncarnationID,
+		Seq:            v.root.seq,
+		PolicyRev:      v.root.policyRev,
+		SpaceRev:       v.root.spaceRev,
+		ContradictsRev: v.root.contradictsRev[v.scope.VaultID],
 	}
 }
 
@@ -143,6 +144,21 @@ func (m *viewMemories) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error) {
 	return h, decErr == nil, decErr
 }
 
+func (m *viewMemories) ScanBodies(visit func([16]byte, string) (bool, error)) error {
+	r := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthBodyV2)
+	return scanView((*pinnedView)(m), r.Lower, r.Upper, true, func(key, raw []byte) (bool, error) {
+		_, id, err := prefix.ParseBodyV2Key(key)
+		if err != nil {
+			return false, err
+		}
+		body, err := codec.DecodeBodyV2(raw)
+		if err != nil {
+			return false, err
+		}
+		return visit(id, string(body.Content))
+	})
+}
+
 func (m *viewMemories) GetBody(id [16]byte) (string, bool, error) {
 	hdr, found, err := m.GetHeader(id)
 	if err != nil || !found {
@@ -151,14 +167,32 @@ func (m *viewMemories) GetBody(id [16]byte) (string, bool, error) {
 	return m.getBodyWithRev(id, hdr.BodyRev)
 }
 
-func (m *viewMemories) getBodyWithRev(id [16]byte, bodyRev uint64) (string, bool, error) {
-	key := bodyCacheKey{
+func (m *viewMemories) cacheKey(id [16]byte, bodyRev uint64) bodyCacheKey {
+	return bodyCacheKey{
 		CacheGen:      m.root.cacheGen,
 		DatasetID:     m.scope.DatasetID,
 		IncarnationID: m.scope.IncarnationID,
 		EngramID:      id,
 		BodyRev:       bodyRev,
 	}
+}
+func CacheAccessTime(view View, h *codec.HeaderV2, stamp int64) int64 {
+	m := (*viewMemories)(view.(*pinnedView))
+	cache := m.store.bodyCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	elem := cache.entries[m.cacheKey(h.ID, h.BodyRev)]
+	if elem == nil {
+		return 0
+	}
+	entry := elem.Value.(*bodyCacheEntry)
+	if stamp != 0 {
+		entry.lastAccessNs = stamp
+	}
+	return entry.lastAccessNs
+}
+func (m *viewMemories) getBodyWithRev(id [16]byte, bodyRev uint64) (string, bool, error) {
+	key := m.cacheKey(id, bodyRev)
 	readOnly := m.grant.ReadOnly()
 	if cached, ok := m.store.bodyCache.Get(key, readOnly); ok {
 		return cached, true, nil
@@ -695,6 +729,21 @@ func (r *viewRelations) GetRankingNeighbors(id [16]byte, limit int) ([]AssocReco
 type viewKeywords pinnedView
 
 func (k *viewKeywords) Search(query string, topK int) ([]ScoredID, error) {
+	live, _, err := searchFTS(k.root.snap, k.scope, query, topK, func(id [16]byte) (bool, error) {
+		v := (*pinnedView)(k)
+		retired, err := v.isRetiredByID(id)
+		if err != nil || !retired {
+			return false, err
+		}
+		h, ok, err := v.Memories().GetHeader(id)
+		if err != nil || !ok {
+			return true, err
+		}
+		return !h.CarriesSupersessionSignature(), nil
+	}, 0)
+	return live, err
+}
+func (k *viewKeywords) SearchIncludingArchived(query string, topK int) ([]ScoredID, error) {
 	live, _, err := searchFTS(k.root.snap, k.scope, query, topK, nil, 0)
 	return live, err
 }
@@ -1106,6 +1155,10 @@ func (e *viewEntities) ListLiveCoOccurrences(entity string) ([]CoOccurrencePair,
 	return filtered, nil
 }
 
+func (e *viewEntities) MentionIDs(name string) ([][16]byte, error) {
+	lo := prefix.EntityTimelineRevPrefix(e.scope, normalizeEntityName(name))
+	return scanTrailingIDs(e.root.snap, lo, prefix.PrefixUpperBound(lo))
+}
 func (e *viewEntities) Timeline(entity string, limit int) ([]EntityTimelineEntry, error) {
 	return (*pinnedView)(e).timeline(normalizeEntityName(entity), limit, 0, [16]byte{})
 }

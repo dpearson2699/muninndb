@@ -80,6 +80,15 @@ func (s *v2Store) keyByHash(hash [32]byte) (APIKey, error) {
 	}
 	defer v.Close()
 	row, err := lookupCredential(hash, v.GetAPIKeyByHash)
+	if err == nil {
+		reg, ok, err := v.GetVaultRegistration(row.Vault)
+		if err != nil {
+			return APIKey{}, err
+		}
+		if !ok || reg.ReservedBy != [16]byte{} {
+			return APIKey{}, ErrKeyNoLongerValid
+		}
+	}
 	return keyFromRow(row), err
 }
 

@@ -59,12 +59,13 @@ const (
 )
 
 type Stamp struct {
-	DatasetID     [16]byte
-	VaultID       [16]byte
-	IncarnationID [16]byte
-	Seq           uint64
-	PolicyRev     uint64
-	SpaceRev      uint64
+	DatasetID      [16]byte
+	VaultID        [16]byte
+	IncarnationID  [16]byte
+	Seq            uint64
+	PolicyRev      uint64
+	SpaceRev       uint64
+	ContradictsRev uint64
 }
 
 type Commit struct {
@@ -163,6 +164,7 @@ type ReplicaSink interface {
 
 type View interface {
 	ListVaults() ([]codec.VaultRegistration, error)
+	GetVaultRegistration(string) (codec.VaultRegistration, bool, error)
 	GetAdminUser(name string) (codec.AdminUser, bool, error)
 	ListAdminUsers() ([]codec.AdminUser, error)
 	GetVaultConfig(vault string) (codec.VaultConfig, bool, error)
@@ -223,6 +225,7 @@ type View interface {
 }
 
 type MemoryReader interface {
+	ScanBodies(func([16]byte, string) (bool, error)) error
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)
@@ -258,6 +261,7 @@ type RelationReader interface {
 }
 
 type KeywordReader interface {
+	SearchIncludingArchived(query string, topK int) ([]ScoredID, error)
 	Search(query string, topK int) ([]ScoredID, error)
 	SearchLive(query string, topK int, shadowBudget int) (live, shadows []ScoredID, err error)
 	Stats() (codec.FTSStats, error)
@@ -291,6 +295,7 @@ type EntityTimelineEntry struct {
 }
 
 type EntityReader interface {
+	MentionIDs(name string) ([][16]byte, error)
 	GetEntity(name string) (codec.EntityRecord, bool, error)
 	ListMentions(id [16]byte) ([]string, error)
 	ListRelationships(id [16]byte) ([]codec.RelationshipRecord, error)
@@ -385,20 +390,26 @@ const (
 )
 
 type InlineAssocInput struct {
-	TargetID   [16]byte
-	RelType    codec.RelType
-	Weight     float32
-	Confidence float32
-	Reason     string
+	CreatedAtNs int64
+	TargetID    [16]byte
+	RelType     codec.RelType
+	Weight      float32
+	Confidence  float32
+	Reason      string
 }
 
 type InlineEntityInput struct {
-	Name       string
-	EntityType string
-	Confidence float32
+	referenceOnly             bool
+	displayName               string
+	Source, State, MergedInto string
+	Explicit                  bool
+	Name                      string
+	EntityType                string
+	Confidence                float32
 }
 
 type InlineRelationshipInput struct {
+	Source     string
 	From       string
 	Predicate  string
 	To         string
@@ -438,6 +449,7 @@ type RememberInput struct {
 }
 
 type PreparedRemember struct {
+	editRev        uint64
 	initial        *RecordMetadata
 	frozen         bool
 	id             [16]byte
@@ -485,7 +497,7 @@ type PreparedRemember struct {
 func (p *PreparedRemember) isPrepared() bool          { return p != nil && p.frozen }
 func (p *PreparedRemember) preparedKind() commandKind { return cmdRemember }
 func (p *PreparedRemember) requiredOpClass() policy.OpClass {
-	if p.initial != nil {
+	if p.initial != nil || p.editRev != 0 {
 		return policy.OpMutate
 	}
 	if p.trust == codec.TrustVerified {
@@ -669,6 +681,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 }
 
 type PreparedCreateVault struct {
+	authOnly      bool
 	initial       *PreparedBatch
 	frozen        bool
 	name          string
@@ -689,6 +702,14 @@ func (p *PreparedCreateVault) cloneOwned() Prepared {
 	cp := *p
 	cp.name = strings.Clone(p.name)
 	return &cp
+}
+
+func PrepareAuthVault(name string, clock policy.Clock) (*PreparedCreateVault, error) {
+	cmd, err := PrepareCreateVault(name, clock)
+	if err == nil {
+		cmd.authOnly = true
+	}
+	return cmd, err
 }
 
 func PrepareCreateVault(name string, clock policy.Clock) (*PreparedCreateVault, error) {
@@ -1138,6 +1159,7 @@ type LinkInput struct {
 }
 
 type PreparedLink struct {
+	edge          *codec.AssocEdge
 	effectiveAtNs *int64
 	frozen        bool
 	sourceID      [16]byte
@@ -1164,6 +1186,23 @@ func (p *PreparedLink) cloneOwned() Prepared {
 	cp.reason = strings.Clone(p.reason)
 	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
 	return &cp
+}
+
+func PrepareAssociation(src, dst [16]byte, edge codec.AssocEdge, clock policy.Clock) (*PreparedLink, error) {
+	if !unitScore(edge.Weight) || !unitScore(edge.Confidence) || !unitScore(edge.PeakWeight) {
+		return nil, ErrInvalidRequest
+	}
+	p, err := PrepareLink(LinkInput{SourceID: src, TargetID: dst, RelType: edge.RelType, Weight: edge.Weight, Confidence: edge.Confidence}, clock)
+	if err != nil {
+		return nil, err
+	}
+	edge.PeakWeight = max(edge.PeakWeight, edge.Weight)
+	if edge.RelType == codec.RelCoActivated || edge.TimePresenceMask&(codec.AssocTimeCreated|codec.AssocTimeLastActivated) != 0 {
+		edge.CoActivationCount = max(edge.CoActivationCount, 1)
+	}
+	p.edge = &edge
+	p.estBytes += int64(unsafe.Sizeof(edge))
+	return p, nil
 }
 
 func PrepareLink(in LinkInput, clock policy.Clock) (*PreparedLink, error) {
@@ -1916,7 +1955,7 @@ func stringSliceBytes(xs []string) int64 {
 func entitySliceBytes(xs []InlineEntityInput) int64 {
 	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof(InlineEntityInput{})))
 	for _, e := range xs {
-		total = addSaturatingBytes(total, int64(len(e.Name)+len(e.EntityType)))
+		total = addSaturatingBytes(total, int64(len(e.Name)+len(e.EntityType)+len(e.displayName)+len(e.State)+len(e.Source)+len(e.MergedInto)))
 	}
 	return total
 }
@@ -1924,7 +1963,7 @@ func entitySliceBytes(xs []InlineEntityInput) int64 {
 func relationshipSliceBytes(xs []InlineRelationshipInput) int64 {
 	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof(InlineRelationshipInput{})))
 	for _, r := range xs {
-		total = addSaturatingBytes(total, int64(len(r.From)+len(r.Predicate)+len(r.To)))
+		total = addSaturatingBytes(total, int64(len(r.From)+len(r.Predicate)+len(r.To)+len(r.Source)))
 	}
 	return total
 }
@@ -2106,6 +2145,12 @@ func normalizeEntities(in []InlineEntityInput) []InlineEntityInput {
 			continue
 		}
 		seen[norm] = len(out)
+		if norm != strings.TrimSpace(e.Name) {
+			e.displayName = strings.Clone(strings.TrimSpace(e.Name))
+		}
+		e.Source = strings.Clone(e.Source)
+		e.State = strings.Clone(e.State)
+		e.MergedInto = strings.Clone(e.MergedInto)
 		e.Name = norm
 		e.EntityType = strings.Clone(e.EntityType)
 		out = append(out, e)
@@ -2119,6 +2164,7 @@ func normalizeRelationships(in []InlineRelationshipInput) []InlineRelationshipIn
 	}
 	out := make([]InlineRelationshipInput, 0, len(in))
 	for _, r := range in {
+		r.Source = strings.Clone(r.Source)
 		r.From = strings.Clone(normalizeEntityName(r.From))
 		r.To = strings.Clone(normalizeEntityName(r.To))
 		r.Predicate = strings.Clone(strings.TrimSpace(r.Predicate))

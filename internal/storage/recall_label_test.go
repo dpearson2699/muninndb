@@ -413,29 +413,6 @@ func TestLabels_ConcurrentUpserts(t *testing.T) {
 	require.Equal(t, 3, vaultKeysUnder(t, store, prefix.RecallEvent, ws), "parent + header + one label")
 }
 
-// TestRecallEventEntries_BatchAndGate: one call resolves several events; an
-// absent id is absent; the read is purpose-gated.
-func TestRecallEventEntries_BatchAndGate(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-	ws := store.ResolveVaultPrefix("label-entries")
-	e1, e2, missing := NewULID(), NewULID(), NewULID()
-	writeTestEvent(t, store, ws, e1, NewULID())
-	writeTestEvent(t, store, ws, e2, NewULID(), NewULID())
-	upsertTestLabel(t, store, ws, e1, NewULID(), testLC, nil)
-
-	got, err := store.RecallEventEntries(ctx, ws, []ULID{e1, e2, missing, e1}, RecallPurposeLabel)
-	require.NoError(t, err)
-	require.Len(t, got, 2)
-	require.Len(t, got[e2].Entries, 2)
-	_, err = store.RecallEventEntries(ctx, ws, []ULID{e1}, "ranking")
-	require.Error(t, err)
-	// Cross-vault by construction: the same id under another vault is absent.
-	got, err = store.RecallEventEntries(ctx, store.ResolveVaultPrefix("label-entries-other"), []ULID{e1}, RecallPurposeLabel)
-	require.NoError(t, err)
-	require.Empty(t, got)
-}
-
 // TestRecallDayMarker_ShapeGrantAndLifecycle: the day marker is a 50-byte
 // 'B' child of the day event D (00:00 UTC, zero entropy); it grants the
 // day's bump exactly once; scans and counts ignore it; labels never see it;

@@ -200,7 +200,7 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 				continue
 			}
 			for _, r := range b.Entities {
-				in.Entities = append(in.Entities, v2.InlineEntityInput{Name: r.Name, EntityType: r.Type, Confidence: r.Confidence})
+				in.Entities = append(in.Entities, v2.InlineEntityInput{Name: r.Name, Source: b.Source, Explicit: b.Explicit, EntityType: r.Type, Confidence: r.Confidence})
 			}
 		case relationFlag:
 			if !b.ApplyRelations || !b.Explicit && (d.flags|out.AppliedStages)&entityFlag == 0 {
@@ -225,6 +225,9 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 				if r.FromEntity == "" || r.ToEntity == "" {
 					out.SkippedRelationships++
 					continue
+				}
+				if r.Source == "" {
+					r.Source = b.Source
 				}
 				in.Relationships = append(in.Relationships, relationship(r))
 			}
@@ -266,6 +269,14 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 		commands = append(commands, p)
 		out.AppliedStages |= uint16(flag)
 	}
+	if len(commands) == 1 && (applied&storage.AllEnrichmentStageFlags != 0 || b.Explicit && b.ApplyRelations) {
+		stamp := max(h.UpdatedAtNs+1, s.clock.NowUnixNano())
+		touch, err := v2.PrepareUpdateMeta(v2.MetaUpdate{ID: k, UpdatedAtNs: &stamp})
+		if err != nil {
+			return out, err
+		}
+		commands = append(commands, touch)
+	}
 	cmd, err := v2.PrepareBatch(commands...)
 	if err != nil {
 		return out, err
@@ -281,7 +292,7 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 		return out, err
 	}
 	for _, result := range commit.Result.([]any)[1:] {
-		if !result.(v2.ApplyEnrichmentResult).Applied {
+		if stage, ok := result.(v2.ApplyEnrichmentResult); ok && !stage.Applied {
 			return storage.EnrichmentApplyOutcome{}, storage.ErrSupersededDeleted
 		}
 	}
@@ -290,7 +301,7 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 	if err != nil {
 		return out, err
 	}
-	e, err := s.GetEngram(ctx, ws, k)
+	e, err := s.GetEngramUncached(ctx, ws, k)
 	if err == nil {
 		out.UpdatedAt = e.UpdatedAt
 	}

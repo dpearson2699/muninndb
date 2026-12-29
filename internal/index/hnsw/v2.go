@@ -25,6 +25,7 @@ type vectorRegistry struct {
 }
 
 type vectorVault struct {
+	insertMu sync.Mutex
 	mu       sync.Mutex
 	graph    *GraphImage
 	stamp    v2.Stamp
@@ -66,6 +67,8 @@ func (v *vectorVault) release() {
 }
 
 func (v *vectorVault) close() {
+	v.insertMu.Lock()
+	defer v.insertMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.closed = true
@@ -209,7 +212,7 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 		if err != nil {
 			return err
 		}
-		params := Params{Space: [8]byte(stamp.VaultID[:8]), SpaceID: space, EfConstruction: r.efConstruction, Budget: r.budget}
+		params := Params{Space: [8]byte(stamp.VaultID[:8]), SpaceID: space, EfConstruction: r.efConstruction, Budget: r.budget, ForceGraphForTest: r.forceGraph}
 		m, exists, err := v.LoadHNSWManifest(space)
 		if err != nil {
 			return err
@@ -389,8 +392,8 @@ func (r *Registry) insertV2(ctx context.Context, ws [8]byte, key [16]byte, value
 	if err != nil {
 		return err
 	}
-	vault.mu.Lock()
-	defer vault.mu.Unlock()
+	vault.insertMu.Lock()
+	defer vault.insertMu.Unlock()
 	if vault.closed {
 		return v2.ErrStoreClosed
 	}

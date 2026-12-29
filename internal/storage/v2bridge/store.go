@@ -115,8 +115,19 @@ func (s *Store) ResolveVault(name string) ([8]byte, bool, error) {
 	if err != nil {
 		return [8]byte{}, false, err
 	}
-	_, _, found := s.backend.LookupVault(registered)
-	return ws, found, nil
+	v, err := s.catalog(context.Background())
+	if err != nil {
+		return ws, false, err
+	}
+	defer v.Close()
+	reg, found, err := v.GetVaultRegistration(registered)
+	if err != nil {
+		return ws, false, err
+	}
+	if reg.ReservedBy != [16]byte{} {
+		return ws, false, storage.ErrVaultNameCollision
+	}
+	return ws, found && !reg.AuthOnly, nil
 }
 
 func (s *Store) list(ctx context.Context) ([]string, error) {
@@ -131,6 +142,9 @@ func (s *Store) list(ctx context.Context) ([]string, error) {
 	}
 	names := make([]string, 0, len(rows))
 	for _, row := range rows {
+		if row.AuthOnly {
+			continue
+		}
 		s.VaultPrefix(row.Name)
 		names = append(names, row.Name)
 	}
@@ -185,7 +199,14 @@ func (s *Store) WriteVaultName(ws [8]byte, name string) error {
 		return storage.ErrVaultNameCollision
 	}
 	s.VaultPrefix(name)
-	_, err := s.resolve(context.Background(), ws, policy.OpMutate, true)
+	_, registered, err := s.ResolveVault(name)
+	if err != nil || registered {
+		return err
+	}
+	err = s.CreateVault(context.Background(), name)
+	if errors.Is(err, v2.ErrVaultExists) {
+		_, _, err = s.ResolveVault(name)
+	}
 	return err
 }
 
@@ -202,6 +223,11 @@ func (s *Store) resolve(ctx context.Context, ws [8]byte, op policy.OpClass, crea
 		id, inc, ok = s.backend.LookupVault(name)
 	}
 	if !ok {
+		view, err := s.catalog(ctx)
+		if err != nil {
+			return policy.Grant{}, err
+		}
+		view.Close()
 		return policy.Grant{}, v2.ErrVaultNotFound
 	}
 	return s.grant(id, inc, op)
@@ -289,6 +315,10 @@ func (s *Store) commit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.C
 }
 
 func writeError(err error) error {
+	var collision *v2.AssociationCollision
+	if errors.As(err, &collision) {
+		return &storage.AssocRelTypeCollisionError{Existing: storage.RelType(collision.Existing.RelType), New: storage.RelType(collision.Incoming.RelType), ExistingWeight: collision.Existing.Weight, Weight: collision.Incoming.Weight, Src: collision.Source, Dst: collision.Target}
+	}
 	switch {
 	case err == nil:
 		return nil
