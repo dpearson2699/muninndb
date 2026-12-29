@@ -45,6 +45,9 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		return s.execCreateVault(scratch, physicalDatasetID, req.(*PreparedCreateVault))
 	}
 
+	if datasetCommand(req.preparedKind()) && grant.VaultID() == [16]byte{} {
+		return req.(domainMutation).execute(scratch, prefix.Scope{DatasetID: physicalDatasetID}, nowNs)
+	}
 	incID, ok := incarnations[grant.VaultID()]
 	if !ok {
 		return nil, ErrVaultNotFound
@@ -59,6 +62,9 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		IncarnationID: incID,
 	}
 
+	if localCommand(req.preparedKind()) {
+		scope.DatasetID = logicalDatasetID
+	}
 	return s.executeVaultCommand(scratch, grant, scope, req, nowNs)
 }
 
@@ -66,6 +72,8 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 	switch cmd := req.(type) {
 	case *PreparedRemember:
 		return s.execRemember(scratch, grant, scope, cmd, nowNs)
+	case domainMutation:
+		return cmd.execute(scratch, scope, nowNs)
 	case *PreparedUpdateTags:
 		return s.execUpdateTags(scratch, scope, cmd, nowNs)
 	case *PreparedSoftDelete:
@@ -119,6 +127,12 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 }
 
 func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte, cmd *PreparedCreateVault) (CreateVaultResult, error) {
+	byIDKey := prefix.GlobalVaultNameByIDKey(physicalDatasetID, cmd.vaultID)
+	if _, found, err := scratch.Get(byIDKey); err != nil {
+		return CreateVaultResult{}, err
+	} else if found {
+		return CreateVaultResult{}, ErrVaultExists
+	}
 	byNameKey := prefix.GlobalVaultByNameKey(physicalDatasetID, cmd.name)
 	if _, found, err := scratch.Get(byNameKey); err != nil {
 		return CreateVaultResult{}, err
@@ -137,7 +151,7 @@ func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte,
 		return CreateVaultResult{}, err
 	}
 	scratch.Set(byNameKey, encReg)
-	scratch.Set(prefix.GlobalVaultNameByIDKey(physicalDatasetID, cmd.vaultID), encReg)
+	scratch.Set(byIDKey, encReg)
 
 	scope := prefix.Scope{
 		DatasetID:     physicalDatasetID,
@@ -743,6 +757,10 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		}, nil
 	}
 
+	return softDeleteHeader(scratch, scope, hdr, nowNs)
+}
+
+func softDeleteHeader(scratch *cmdScratch, scope prefix.Scope, hdr *codec.HeaderV2, nowNs int64) (SoftDeleteResult, error) {
 	wasRetired := hdr.State.IsRetired()
 	oldState := hdr.State
 	hdr.State = codec.StateSoftDeleted
@@ -1729,11 +1747,7 @@ func (s *Store) execClearVault(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return ClearVaultResult{}, err
 	}
 
-	ranges := prefix.VaultClearRanges(scope)
-	for _, rng := range ranges {
-		scratch.DeleteRange(rng.Lower, rng.Upper)
-	}
-	scratch.clearedScopes[scope] = true
+	clearScope(scratch, scope)
 
 	reg.IncarnationID = cmd.newIncarnationID
 	reg.Rev++
