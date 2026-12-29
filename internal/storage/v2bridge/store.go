@@ -215,11 +215,54 @@ func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 }
 
 func (s *Store) Submit(ctx context.Context, ws [8]byte, p v2.Prepared) (v2.Commit, error) {
-	g, err := s.resolve(ctx, ws, policy.OpMutate, true)
+	g, err := s.resolve(ctx, ws, policy.OpMutate, false)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return s.createAndSubmit(ctx, ws, p)
+	}
 	if err != nil {
 		return v2.Commit{}, err
 	}
 	return s.commit(ctx, g, p)
+}
+
+func (s *Store) createAndSubmit(ctx context.Context, ws [8]byte, p v2.Prepared) (v2.Commit, error) {
+	name, err := s.name(ctx, ws)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	batch, isBatch := p.(*v2.PreparedBatch)
+	if !isBatch {
+		batch, err = v2.PrepareBatch(p)
+		if err != nil {
+			return v2.Commit{}, err
+		}
+	}
+	create, err := v2.PrepareCreateVaultWithBatch(name, s.clock, batch)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	admin, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	c, err := s.commit(ctx, admin, create)
+	if errors.Is(err, v2.ErrVaultExists) {
+		grant, err := s.resolve(ctx, ws, policy.OpMutate, false)
+		if err != nil {
+			return v2.Commit{}, err
+		}
+		return s.commit(ctx, grant, p)
+	}
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	results := c.Result.(v2.CreateVaultResult).Initial
+	if isBatch {
+		c.Result = results
+	} else {
+		c.Result = results[0]
+	}
+	return c, nil
 }
 
 func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared) (v2.Commit, error) {

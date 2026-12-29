@@ -13,6 +13,7 @@ import (
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
@@ -303,24 +304,33 @@ func (s *Store) IncrementEntityMentionCount(ctx context.Context, ws [8]byte, nam
 }
 
 func (s *Store) RelinkProspectiveIntent(ctx context.Context, ws [8]byte, old, next string) error {
+	oldKey, nextKey := keys.NormalizeEntityName(old), keys.NormalizeEntityName(next)
+	if oldKey == nextKey {
+		return nil
+	}
 	rows, err := s.ListProspectiveIntents(ctx, ws, 0)
 	if err != nil {
 		return err
 	}
 	b := &StoreBatch{s: s}
 	for _, r := range rows {
-		if r.Cue != old {
-			continue
-		}
-		del, err := v2.PrepareDeleteProspectiveIntent(old, r.ID)
-		if err = b.add(ctx, ws, del, err); err != nil {
-			return err
-		}
-		r.Cue = next
-		for i, cue := range r.Cues {
-			if cue == old {
-				r.Cues[i] = next
+		changed := false
+		if keys.NormalizeEntityName(r.Cue) == oldKey {
+			del, err := v2.PrepareDeleteProspectiveIntent(r.Cue, r.ID)
+			if err = b.add(ctx, ws, del, err); err != nil {
+				return err
 			}
+			r.Cue = nextKey
+			changed = true
+		}
+		for i, cue := range r.Cues {
+			if keys.NormalizeEntityName(cue) == oldKey {
+				r.Cues[i] = next
+				changed = true
+			}
+		}
+		if !changed {
+			continue
 		}
 		put, err := v2.PreparePutProspectiveIntent(r)
 		if err = b.add(ctx, ws, put, err); err != nil {

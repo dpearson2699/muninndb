@@ -85,22 +85,31 @@ func (b *StoreBatch) WriteEngramOp(ctx context.Context, ws [8]byte, e *storage.E
 
 func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *storage.Engram, op string, details *provenance.Details) error {
 	var space [32]byte
+	var initial []v2.Prepared
+	var err error
 	if e != nil && e.InitialSpace != nil && e.InitialSpace.Native != nil {
 		m := e.InitialSpace.Native
-		spec, err := rt.StorageSpec(m.Specs[m.State.Active.ID])
-		if err != nil {
-			return b.add(ctx, ws, nil, err)
+		spec, errSpec := rt.StorageSpec(m.Specs[m.State.Active.ID])
+		if errSpec != nil {
+			return b.add(ctx, ws, nil, errSpec)
 		}
-		space = spec.SpaceID()
-		register, err := v2.PrepareRegisterSpace(spec)
-		if err = b.add(ctx, ws, register, err); err != nil {
-			return err
+		space, initial, err = prepareInitialSpace(spec)
+	} else if e != nil && len(e.Embedding) > 0 {
+		ptr, _, readErr := b.s.ActiveSpacePtr(ctx, ws)
+		if readErr != nil {
+			return b.add(ctx, ws, nil, readErr)
 		}
-		if err = b.add(ctx, ws, v2.PrepareInitializeSpace(space), nil); err != nil {
+		space, initial, err = prepareServing(ptr, len(e.Embedding))
+	}
+	if err != nil {
+		return b.add(ctx, ws, nil, err)
+	}
+	for _, cmd := range initial {
+		if err = b.add(ctx, ws, cmd, nil); err != nil {
 			return err
 		}
 	}
-	in, err := b.s.rememberInput(ctx, ws, e, space)
+	in, err := b.s.rememberInput(e, space)
 	if err != nil {
 		return b.add(ctx, ws, nil, err)
 	}

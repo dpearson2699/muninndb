@@ -430,6 +430,10 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
+	if e.hnswRegistry != nil && e.store.ResolveVaultPrefix(newName) != ws {
+		e.hnswRegistry.ResetVault(ws)
+	}
+
 	// Coherence: move counters.
 	if e.coherence != nil {
 		e.coherence.RenameVault(oldName, newName)

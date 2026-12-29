@@ -384,11 +384,17 @@ func reclaimSpace(w *cmdScratch, s prefix.Scope, _ int64, id spaces.SpaceID) (an
 		if err != nil {
 			return nil, err
 		}
+		key := spec.SpaceID()
 		logical, err := spec.EngineSpec().ID()
-		if err != nil || logical != id {
+		if err != nil {
+			logical = key
+			if id == (spaces.SpaceID{}) && (spec.Provider == "legacy" && spec.Model == "SpaceVector" || spec.Provider == "embedded" && spec.Model == "external") {
+				logical = spaces.SpaceID{}
+			}
+		}
+		if logical != id || spec.IsDimensionStub() {
 			continue
 		}
-		key := spec.SpaceID()
 		if key == ptr.ServingSpaceID || key == ptr.DesiredSpaceID || key == ptr.PreviousSpaceID {
 			return nil, ErrConflict
 		}

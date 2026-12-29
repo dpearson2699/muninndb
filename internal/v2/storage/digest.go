@@ -5,6 +5,11 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
+const (
+	DigestEmbed       = 0x02
+	DigestEmbedFailed = 0x80
+)
+
 type DigestUpdate struct {
 	ID                  [16]byte
 	Applied, Failed     uint16
@@ -24,10 +29,13 @@ func updateDigest(w *cmdScratch, s prefix.Scope, now int64, u DigestUpdate) (any
 	if err != nil {
 		return nil, err
 	}
+	if u.Live && (!ok || h.State.IsRetired() || h.HasValidUntil() && h.ValidUntilNs <= now) {
+		return nil, ErrTargetNotLive
+	}
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if h.InputRev != u.InputRev || u.RecordRev != 0 && u.RecordRev != h.RecordRev || u.Live && (h.State.IsRetired() || h.HasValidUntil() && h.ValidUntilNs <= now) {
+	if h.InputRev != u.InputRev || u.RecordRev != 0 && u.RecordRev != h.RecordRev {
 		return nil, ErrConflict
 	}
 	for bit := uint16(1); bit <= 128; bit <<= 1 {

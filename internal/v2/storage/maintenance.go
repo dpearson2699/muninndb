@@ -17,14 +17,22 @@ func PrepareResetEmbeddings() Prepared {
 			return nil, err
 		}
 		var count int64
+		var last [16]byte
 		for _, kv := range rows {
 			row, err := codec.DecodeDigestState(kv.Value)
 			if err != nil {
 				return nil, err
 			}
-			if row.Stage == 2 {
+			if row.Stage == DigestEmbed || row.Stage == DigestEmbedFailed {
+				_, id, _, _, err := prefix.ParseDigestStateKey(kv.Key)
+				if err != nil {
+					return nil, err
+				}
 				w.Delete(kv.Key)
-				count++
+				if id != last {
+					count++
+					last = id
+				}
 			}
 		}
 		for _, kind := range []byte{prefix.KindAuthSpaceSpec, prefix.KindAuthVector, prefix.KindAuthActiveSpacePtr} {
@@ -69,6 +77,9 @@ func PrepareCleanup(receipts bool, age time.Duration) Prepared {
 				edge, err := codec.DecodeAssocEdge(kv.Value)
 				if err != nil {
 					return nil, err
+				}
+				if edge.TimePresenceMask&codec.AssocTimeLastActivated == 0 || edge.LastActivatedAtNs == 0 {
+					continue
 				}
 				if edge.RelType == codec.RelSupersedes || edge.PeakWeight >= 0.15 || edge.CoActivationCount >= 3 || edge.RestoredAtNs != 0 || edge.LastActivatedAtNs >= now-int64(1095*24*time.Hour) {
 					continue

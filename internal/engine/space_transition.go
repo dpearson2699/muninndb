@@ -297,7 +297,7 @@ func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vault
 	state.Enumerated = false
 	b.SetState(state)
 	clear(b.jobs)
-	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) {
+	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) || b.Specs[state.Active.ID] == spaces.EmbeddedSpec(state.Active.Dim) {
 		for _, id := range b.ids {
 			current, err := s.currentVector(b, id)
 			if err != nil {

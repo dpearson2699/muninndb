@@ -12,12 +12,12 @@ import (
 )
 
 const (
-	embedFlag        = 0x02
+	embedFlag        = v2.DigestEmbed
 	entityFlag       = storage.DigestEntitiesFlag
 	relationFlag     = 0x10
 	classifyFlag     = 0x20
 	summaryFlag      = 0x40
-	embedFailedFlag  = 0x80
+	embedFailedFlag  = v2.DigestEmbedFailed
 	enrichFailedFlag = 0x100
 )
 
@@ -271,6 +271,9 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 		return out, err
 	}
 	commit, err := s.SubmitPinned(ctx, v.Stamp(), cmd)
+	if errors.Is(err, v2.ErrTargetNotLive) {
+		return out, storage.ErrSupersededDeleted
+	}
 	if errors.Is(err, v2.ErrConflict) {
 		return out, storage.ErrEnrichmentConflict
 	}

@@ -257,7 +257,7 @@ func (s *Store) WriteEngramBatch(ctx context.Context, items []storage.EngramBatc
 	return ids, errs
 }
 
-func (s *Store) rememberInput(ctx context.Context, ws [8]byte, e *storage.Engram, space [32]byte) (v2.RememberInput, error) {
+func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInput, error) {
 	if e == nil {
 		return v2.RememberInput{}, v2.ErrInvalidRequest
 	}
@@ -287,13 +287,6 @@ func (s *Store) rememberInput(ctx context.Context, ws [8]byte, e *storage.Engram
 		in.Associations = append(in.Associations, v2.InlineAssocInput{TargetID: a.TargetID, RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence})
 	}
 	if len(e.Embedding) > 0 {
-		if space == [32]byte{} {
-			var err error
-			space, err = s.ensureServing(ctx, ws, len(e.Embedding))
-			if err != nil {
-				return in, err
-			}
-		}
 		in.SpaceID = space
 		in.Embedding = e.Embedding
 		in.VectorOrigin = codec.VectorOriginGenerated

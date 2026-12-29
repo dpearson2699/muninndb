@@ -37,6 +37,12 @@ func NewFeedbackThrottle() *FeedbackThrottle {
 	return &FeedbackThrottle{updates: updates}
 }
 
+func (f *FeedbackThrottle) Purge() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updates.Purge()
+}
+
 func (f *FeedbackThrottle) Allow(ws [8]byte, signal FeedbackSignal) bool {
 	var key [24]byte
 	copy(key[:8], ws[:])
@@ -162,5 +168,5 @@ func (s *Store) InvalidateCache() {
 	s.mu.Lock()
 	s.cache = make(map[[8]byte]*VaultWeights)
 	s.mu.Unlock()
-	s.throttle.updates.Purge()
+	s.throttle.Purge()
 }

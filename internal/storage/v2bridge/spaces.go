@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"time"
 
 	rt "github.com/scrypster/muninndb/internal/runtime"
@@ -97,6 +96,9 @@ func (s *Store) SaveManifest(ctx context.Context, ws [8]byte, m storage.SpaceMan
 	}
 	state := m.State
 	active, desired, prev := keys[state.Active.ID], keys[state.Desired.ID], keys[state.Previous.ID]
+	if active == [32]byte{} && ptr.HasServing {
+		active = ptr.ServingSpaceID
+	}
 	if active != ptr.ServingSpaceID || desired != ptr.DesiredSpaceID || prev != ptr.PreviousSpaceID {
 		next := codec.ActiveSpacePtr{HasServing: active != [32]byte{}, ServingSpaceID: active, HasDesired: desired != [32]byte{}, DesiredSpaceID: desired, HasPrevious: prev != [32]byte{}, PreviousSpaceID: prev, Epoch: ptr.Epoch + 1, UpdatedAtNs: s.clock.NowUnixNano()}
 		change, err := v2.PrepareSetActiveSpacePtr(next, ptr.Epoch)
@@ -111,6 +113,9 @@ func (s *Store) SaveManifest(ctx context.Context, ws [8]byte, m storage.SpaceMan
 	}
 	cursor := v2.SpaceTransitionCursor{After: state.Cursor, Enumerated: state.Enumerated, Frozen: map[string]time.Time{}, Progress: info}
 	for sid, until := range m.Frozen {
+		if sid == (spaces.SpaceID{}) && m.Legacy && state.Previous.ID == sid && ptr.HasServing && active != ptr.ServingSpaceID {
+			sid = ptr.ServingSpaceID
+		}
 		cursor.Frozen[hex.EncodeToString(sid[:])] = until
 	}
 	progress, err := v2.PrepareSetSpaceTransitionCursor(desired, &cursor)
@@ -283,31 +288,25 @@ func (s *Store) WriteCalibration(ctx context.Context, ws [8]byte, sid spaces.Spa
 	return err
 }
 
-func (s *Store) ensureServing(ctx context.Context, ws [8]byte, width int) ([32]byte, error) {
-	ptr, ok, err := s.ActiveSpacePtr(ctx, ws)
-	if err != nil || ok && ptr.HasServing {
-		return ptr.ServingSpaceID, err
+func prepareServing(ptr codec.ActiveSpacePtr, width int) ([32]byte, []v2.Prepared, error) {
+	if ptr.HasServing {
+		return ptr.ServingSpaceID, nil, nil
 	}
 	if width <= 0 || width > 65535 {
-		return [32]byte{}, codec.ErrInvalidVector
+		return [32]byte{}, nil, codec.ErrInvalidVector
 	}
-	spec := codec.SpaceSpec{Provider: "embedded", Model: "external", Dim: uint16(width)}
+	spec, err := rt.StorageSpec(spaces.EmbeddedSpec(width))
+	if err != nil {
+		return [32]byte{}, nil, err
+	}
+	return prepareInitialSpace(spec)
+}
+
+func prepareInitialSpace(spec codec.SpaceSpec) ([32]byte, []v2.Prepared, error) {
 	register, err := v2.PrepareRegisterSpace(spec)
 	if err != nil {
-		return [32]byte{}, err
+		return [32]byte{}, nil, err
 	}
 	key := spec.SpaceID()
-	ptr.HasServing, ptr.ServingSpaceID = true, key
-	ptr.Epoch++
-	publish, err := v2.PrepareSetActiveSpacePtr(ptr, ptr.Epoch-1)
-	if err != nil {
-		return key, err
-	}
-	cmd, err := v2.PrepareBatch(register, publish)
-	err = s.write(ctx, ws, cmd, err)
-	if errors.Is(err, v2.ErrConflict) {
-		current, _, err := s.ActiveSpacePtr(ctx, ws)
-		return current.ServingSpaceID, err
-	}
-	return key, err
+	return key, []v2.Prepared{register, v2.PrepareInitializeSpace(key)}, nil
 }

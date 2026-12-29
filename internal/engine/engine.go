@@ -3645,7 +3645,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		LastAccess:   now,
 		Embedding:    embedding,
 		InitialSpace: initial,
-		CallerVector: e.semantic != nil && len(embedding) > 0,
+		CallerVector: e.callerVector(embedding),
 		Trust:        newTrust,
 		ValidFrom:    effectiveAt,
 	}
