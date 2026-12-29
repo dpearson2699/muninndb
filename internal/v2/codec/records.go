@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
+
+	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
 type VectorOrigin uint8
@@ -537,7 +539,15 @@ type LineagePath struct {
 	State         LifecycleState
 }
 
+const (
+	lineagePathFixedPayloadBytes = 4 + 1 + 8 + 8 + 1
+	MaxLineagePathParents        = (MaxSingleRowBytes - prefix.LineagePathKeyLen - EnvelopeOverheadBytes - lineagePathFixedPayloadBytes) / prefix.ID16Len
+)
+
 func EncodeLineagePath(p LineagePath) ([]byte, error) {
+	if len(p.ParentIDs) > MaxLineagePathParents {
+		return nil, ErrPayloadTooLarge
+	}
 	w := newBinWriter(32 + len(p.ParentIDs)*16)
 	w.idSlice(p.ParentIDs)
 	var mask uint8
@@ -567,6 +577,9 @@ func DecodeLineagePath(raw []byte) (LineagePath, error) {
 	var p LineagePath
 	if p.ParentIDs, err = r.idSlice(); err != nil {
 		return LineagePath{}, err
+	}
+	if len(p.ParentIDs) > MaxLineagePathParents {
+		return LineagePath{}, ErrPayloadTooLarge
 	}
 	mask, err := r.u8()
 	if err != nil {

@@ -696,6 +696,121 @@ func encodeRawDigestStateEnvelope(t *testing.T, d codec.DigestState) []byte {
 	return raw
 }
 
+func encodeRawHeaderV2Envelope(t *testing.T, h *codec.HeaderV2) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	var u64 [8]byte
+	var u32 [4]byte
+	var u16 [2]byte
+	writeStr := func(s string) {
+		binary.BigEndian.PutUint32(u32[:], uint32(len(s)))
+		buf.Write(u32[:])
+		buf.WriteString(s)
+	}
+	writeStrSlice := func(xs []string) {
+		binary.BigEndian.PutUint32(u32[:], uint32(len(xs)))
+		buf.Write(u32[:])
+		for _, s := range xs {
+			writeStr(s)
+		}
+	}
+	buf.Write(h.ID[:])
+	binary.BigEndian.PutUint64(u64[:], h.RecordRev)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], h.BodyRev)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], h.InputRev)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], h.DenseOrdinal)
+	buf.Write(u64[:])
+	buf.WriteByte(byte(h.State))
+	buf.WriteByte(byte(h.Ownership))
+	if h.HasOwnerHash {
+		buf.WriteByte(1)
+		buf.Write(h.OwnerHash[:])
+	} else {
+		buf.WriteByte(0)
+	}
+	buf.WriteByte(byte(h.Trust))
+	buf.WriteByte(byte(h.MemoryType))
+	binary.BigEndian.PutUint16(u16[:], h.Classification)
+	buf.Write(u16[:])
+	mask := h.TimePresenceMask & 0x3F
+	buf.WriteByte(mask)
+	for _, ts := range []struct {
+		bit uint8
+		val int64
+	}{
+		{codec.TimeMaskCreatedAt, h.CreatedAtNs},
+		{codec.TimeMaskUpdatedAt, h.UpdatedAtNs},
+		{codec.TimeMaskLastAccess, h.LastAccessNs},
+		{codec.TimeMaskValidFrom, h.ValidFromNs},
+		{codec.TimeMaskValidUntil, h.ValidUntilNs},
+		{codec.TimeMaskDeletedAt, h.DeletedAtNs},
+	} {
+		if mask&ts.bit != 0 {
+			binary.BigEndian.PutUint64(u64[:], uint64(ts.val))
+			buf.Write(u64[:])
+		}
+	}
+	binary.BigEndian.PutUint32(u32[:], h.AccessCount)
+	buf.Write(u32[:])
+	binary.BigEndian.PutUint32(u32[:], math.Float32bits(h.Confidence))
+	buf.Write(u32[:])
+	binary.BigEndian.PutUint32(u32[:], math.Float32bits(h.Relevance))
+	buf.Write(u32[:])
+	binary.BigEndian.PutUint32(u32[:], math.Float32bits(h.Stability))
+	buf.Write(u32[:])
+	binary.BigEndian.PutUint32(u32[:], math.Float32bits(h.Importance))
+	buf.Write(u32[:])
+	buf.Write(h.LineageID[:])
+	writeStr(h.Concept)
+	writeStr(h.CreatedBy)
+	writeStrSlice(h.Tags)
+	writeStr(h.Summary)
+	writeStrSlice(h.KeyPoints)
+	writeStr(h.TypeLabel)
+	raw, err := codec.EncodeEnvelope(codec.KindHeaderV2, codec.CurrentVersion, buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func encodeRawLineagePathEnvelope(t *testing.T, p codec.LineagePath) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	var u32 [4]byte
+	var u64 [8]byte
+	binary.BigEndian.PutUint32(u32[:], uint32(len(p.ParentIDs)))
+	buf.Write(u32[:])
+	for _, pid := range p.ParentIDs {
+		buf.Write(pid[:])
+	}
+	var mask uint8
+	if p.HasValidFrom {
+		mask |= 1 << 0
+	}
+	if p.HasValidUntil {
+		mask |= 1 << 1
+	}
+	buf.WriteByte(mask)
+	if p.HasValidFrom {
+		binary.BigEndian.PutUint64(u64[:], uint64(p.ValidFromNs))
+		buf.Write(u64[:])
+	}
+	if p.HasValidUntil {
+		binary.BigEndian.PutUint64(u64[:], uint64(p.ValidUntilNs))
+		buf.Write(u64[:])
+	}
+	buf.WriteByte(byte(p.State))
+	raw, err := codec.EncodeEnvelope(codec.KindLineagePath, codec.CurrentVersion, buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestClaimTokenLengthBound(t *testing.T) {
 	scope := prefix.Scope{
 		DatasetID:     prefix.ID16{1},
@@ -704,6 +819,49 @@ func TestClaimTokenLengthBound(t *testing.T) {
 	}
 	id := prefix.ID16{4}
 	spaceID := prefix.Hash32{5}
+
+	parityJob := codec.WorkJob{
+		Stage:             2,
+		SpaceID:           [32]byte(spaceID),
+		EngramID:          [16]byte(id),
+		InputRev:          7,
+		ClaimToken:        "parity-token",
+		ProviderGen:       3,
+		LeaderTerm:        4,
+		ClaimedAtNs:       111,
+		DueAtNs:           222,
+		InvalidatedFields: codec.EnrichFieldSummary | codec.EnrichFieldTags,
+	}
+	encParityJob, err := codec.EncodeWorkJob(parityJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodeRawWorkJobEnvelope(t, parityJob), encParityJob) {
+		t.Fatalf("encodeRawWorkJobEnvelope diverged from EncodeWorkJob wire layout")
+	}
+
+	parityDS := codec.DigestState{
+		Stage:             2,
+		InputRev:          7,
+		StageRev:          8,
+		Status:            1,
+		UpdatedAtNs:       333,
+		ProviderGen:       3,
+		ClaimToken:        "tok-a",
+		LeaderTerm:        4,
+		Detail:            "detail-text",
+		FencedInputRev:    7,
+		FencedProviderGen: 5,
+		FencedLeaderTerm:  6,
+		FencedClaimToken:  "tok-b",
+	}
+	encParityDS, err := codec.EncodeDigestState(parityDS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodeRawDigestStateEnvelope(t, parityDS), encParityDS) {
+		t.Fatalf("encodeRawDigestStateEnvelope diverged from EncodeDigestState wire layout")
+	}
 
 	maxTokA := strings.Repeat("a", codec.MaxClaimTokenBytes)
 	maxTokB := strings.Repeat("b", codec.MaxClaimTokenBytes)
@@ -745,6 +903,12 @@ func TestClaimTokenLengthBound(t *testing.T) {
 		t.Fatalf("ValidateReplicatedKeyAndEnvelope WorkJob over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", err)
 	}
 
+	if codec.MaxDigestDetailBytes != 2_088_771 {
+		t.Fatalf("MaxDigestDetailBytes = %d, want 2088771", codec.MaxDigestDetailBytes)
+	}
+	maxDetail := strings.Repeat("d", codec.MaxDigestDetailBytes)
+	overDetail := strings.Repeat("d", codec.MaxDigestDetailBytes+1)
+
 	validDS := codec.DigestState{
 		Stage:             1,
 		InputRev:          1,
@@ -752,23 +916,27 @@ func TestClaimTokenLengthBound(t *testing.T) {
 		Status:            1,
 		ProviderGen:       1,
 		ClaimToken:        maxTokA,
+		Detail:            maxDetail,
 		FencedInputRev:    1,
 		FencedProviderGen: 2,
 		FencedClaimToken:  maxTokB,
 	}
 	encDS, err := codec.EncodeDigestState(validDS)
 	if err != nil {
-		t.Fatalf("EncodeDigestState at MaxClaimTokenBytes failed: %v", err)
+		t.Fatalf("EncodeDigestState at maximal bounds failed: %v", err)
 	}
 	if got, err := codec.DecodeDigestState(encDS); err != nil || got != validDS {
-		t.Fatalf("DecodeDigestState at MaxClaimTokenBytes failed: %v", err)
+		t.Fatalf("DecodeDigestState at maximal bounds failed: %v", err)
 	}
 	dsKey := prefix.DigestStateKey(scope, id, 1, spaceID)
-	if len(dsKey)+len(encDS) >= codec.MaxSingleRowBytes {
-		t.Fatalf("combined maximal DigestState row unexpectedly large: %d", len(dsKey)+len(encDS))
+	if gotRow := len(dsKey) + len(encDS); gotRow != codec.MaxSingleRowBytes {
+		t.Fatalf("maximal DigestState row bytes = %d, want exact MaxSingleRowBytes (%d)", gotRow, codec.MaxSingleRowBytes)
 	}
 	if err := codec.ValidateKeyAndEnvelope(dsKey, encDS); err != nil {
-		t.Fatalf("ValidateKeyAndEnvelope DigestState at MaxClaimTokenBytes failed: %v", err)
+		t.Fatalf("ValidateKeyAndEnvelope maximal DigestState failed: %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(dsKey, encDS); err != nil {
+		t.Fatalf("ValidateReplicatedKeyAndEnvelope maximal DigestState failed: %v", err)
 	}
 
 	for _, tc := range []struct {
@@ -777,19 +945,179 @@ func TestClaimTokenLengthBound(t *testing.T) {
 	}{
 		{name: "claim_token", ds: codec.DigestState{Stage: 1, ClaimToken: overTok}},
 		{name: "fenced_claim_token", ds: codec.DigestState{Stage: 1, FencedClaimToken: overTok}},
+		{name: "detail_no_tokens", ds: codec.DigestState{Stage: 1, Detail: overDetail}},
+		{name: "detail_single_max_token", ds: codec.DigestState{Stage: 1, ClaimToken: maxTokA, Detail: overDetail}},
 	} {
 		if _, err := codec.EncodeDigestState(tc.ds); !errors.Is(err, codec.ErrPayloadTooLarge) {
-			t.Fatalf("EncodeDigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+			t.Fatalf("EncodeDigestState %s over bound must fail ErrPayloadTooLarge, got %v", tc.name, err)
 		}
 		rawOverDS := encodeRawDigestStateEnvelope(t, tc.ds)
 		if _, err := codec.DecodeDigestState(rawOverDS); !errors.Is(err, codec.ErrPayloadTooLarge) {
-			t.Fatalf("DecodeDigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+			t.Fatalf("DecodeDigestState %s over bound must fail ErrPayloadTooLarge, got %v", tc.name, err)
 		}
 		if err := codec.ValidateKeyAndEnvelope(dsKey, rawOverDS); !errors.Is(err, codec.ErrPayloadTooLarge) {
-			t.Fatalf("ValidateKeyAndEnvelope DigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+			t.Fatalf("ValidateKeyAndEnvelope DigestState %s over bound must fail ErrPayloadTooLarge, got %v", tc.name, err)
 		}
 		if err := codec.ValidateReplicatedKeyAndEnvelope(dsKey, rawOverDS); !errors.Is(err, codec.ErrPayloadTooLarge) {
-			t.Fatalf("ValidateReplicatedKeyAndEnvelope DigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+			t.Fatalf("ValidateReplicatedKeyAndEnvelope DigestState %s over bound must fail ErrPayloadTooLarge, got %v", tc.name, err)
 		}
+	}
+}
+
+func TestHeaderV2AndLineagePathReserveLifecycleHeadroom(t *testing.T) {
+	scope := prefix.Scope{
+		DatasetID:     prefix.ID16{1},
+		VaultID:       prefix.ID16{2},
+		IncarnationID: prefix.ID16{3},
+	}
+	id := prefix.ID16{4}
+	lid := prefix.ID16{9}
+
+	parityHdr := &codec.HeaderV2{
+		ID:             [16]byte(id),
+		RecordRev:      2,
+		BodyRev:        3,
+		InputRev:       4,
+		DenseOrdinal:   5,
+		State:          codec.StateActive,
+		Ownership:      codec.OwnershipContent,
+		HasOwnerHash:   true,
+		OwnerHash:      [32]byte{0xAA},
+		Trust:          codec.TrustVerified,
+		MemoryType:     codec.TypeDecision,
+		Classification: 7,
+		AccessCount:    8,
+		Confidence:     0.9,
+		Relevance:      0.8,
+		Stability:      0.7,
+		Importance:     0.6,
+		LineageID:      [16]byte(lid),
+		Concept:        "c",
+		CreatedBy:      "u",
+		Tags:           []string{"t1", "t2"},
+		Summary:        "s",
+		KeyPoints:      []string{"k1"},
+		TypeLabel:      "l",
+	}
+	parityHdr.SetCreatedAt(10)
+	parityHdr.SetUpdatedAt(20)
+	encParityHdr, err := codec.EncodeHeaderV2(parityHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodeRawHeaderV2Envelope(t, parityHdr), encParityHdr) {
+		t.Fatalf("encodeRawHeaderV2Envelope diverged from EncodeHeaderV2 wire layout")
+	}
+
+	hdrKey := prefix.HeaderV2Key(scope, id)
+	baseHdr := &codec.HeaderV2{ID: [16]byte(id), State: codec.StateActive}
+	baseEnc, err := codec.EncodeHeaderV2(baseHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const allSixTimestampBytes = 6 * 8
+	fitSummaryLen := codec.MaxSingleRowBytes - len(hdrKey) - len(baseEnc) - allSixTimestampBytes
+
+	fitHdr := &codec.HeaderV2{ID: [16]byte(id), State: codec.StateActive, Summary: strings.Repeat("s", fitSummaryLen)}
+	fitEnc, err := codec.EncodeHeaderV2(fitHdr)
+	if err != nil {
+		t.Fatalf("exact-fit HeaderV2 without timestamps rejected: %v", err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(hdrKey, fitEnc); err != nil {
+		t.Fatalf("ValidateKeyAndEnvelope exact-fit HeaderV2 failed: %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(hdrKey, fitEnc); err != nil {
+		t.Fatalf("ValidateReplicatedKeyAndEnvelope exact-fit HeaderV2 failed: %v", err)
+	}
+
+	fitAllTs := fitHdr.Clone()
+	fitAllTs.SetCreatedAt(1)
+	fitAllTs.SetUpdatedAt(2)
+	fitAllTs.SetLastAccess(3)
+	fitAllTs.SetValidFrom(4)
+	fitAllTs.SetValidUntil(5)
+	fitAllTs.SetDeletedAt(6)
+	fitAllEnc, err := codec.EncodeHeaderV2(fitAllTs)
+	if err != nil {
+		t.Fatalf("exact-fit HeaderV2 with all 6 timestamps rejected: %v", err)
+	}
+	if gotRow := len(hdrKey) + len(fitAllEnc); gotRow != codec.MaxSingleRowBytes {
+		t.Fatalf("maximal HeaderV2 row bytes = %d, want exact MaxSingleRowBytes (%d)", gotRow, codec.MaxSingleRowBytes)
+	}
+
+	overHdr := &codec.HeaderV2{ID: [16]byte(id), State: codec.StateActive, Summary: strings.Repeat("s", fitSummaryLen+1)}
+	if _, err := codec.EncodeHeaderV2(overHdr); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("EncodeHeaderV2 1 byte past reserved timestamp headroom must fail ErrPayloadTooLarge, got %v", err)
+	}
+	rawOverHdr := encodeRawHeaderV2Envelope(t, overHdr)
+	if len(hdrKey)+len(rawOverHdr) > codec.MaxSingleRowBytes {
+		t.Fatalf("test fixture must sit below raw MaxSingleRowBytes before timestamps: %d", len(hdrKey)+len(rawOverHdr))
+	}
+	if _, err := codec.DecodeHeaderV2(rawOverHdr); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("DecodeHeaderV2 1 byte past reserved timestamp headroom must fail ErrPayloadTooLarge, got %v", err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(hdrKey, rawOverHdr); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("ValidateKeyAndEnvelope HeaderV2 past reserved headroom must fail ErrPayloadTooLarge, got %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(hdrKey, rawOverHdr); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("ValidateReplicatedKeyAndEnvelope HeaderV2 past reserved headroom must fail ErrPayloadTooLarge, got %v", err)
+	}
+
+	parityLP := codec.LineagePath{
+		ParentIDs:     [][16]byte{{1}, {2}},
+		HasValidFrom:  true,
+		ValidFromNs:   100,
+		HasValidUntil: true,
+		ValidUntilNs:  200,
+		State:         codec.StateSoftDeleted,
+	}
+	encParityLP, err := codec.EncodeLineagePath(parityLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodeRawLineagePathEnvelope(t, parityLP), encParityLP) {
+		t.Fatalf("encodeRawLineagePathEnvelope diverged from EncodeLineagePath wire layout")
+	}
+
+	lpKey := prefix.LineagePathKey(scope, lid, 0, id)
+	fitParents := make([][16]byte, codec.MaxLineagePathParents)
+	fitLP := codec.LineagePath{
+		ParentIDs:     fitParents,
+		HasValidFrom:  true,
+		ValidFromNs:   10,
+		HasValidUntil: true,
+		ValidUntilNs:  20,
+		State:         codec.StateSoftDeleted,
+	}
+	encFitLP, err := codec.EncodeLineagePath(fitLP)
+	if err != nil {
+		t.Fatalf("EncodeLineagePath at MaxLineagePathParents failed: %v", err)
+	}
+	if len(lpKey)+len(encFitLP) > codec.MaxSingleRowBytes {
+		t.Fatalf("maximal LineagePath row bytes %d exceeds MaxSingleRowBytes %d", len(lpKey)+len(encFitLP), codec.MaxSingleRowBytes)
+	}
+	if err := codec.ValidateKeyAndEnvelope(lpKey, encFitLP); err != nil {
+		t.Fatalf("ValidateKeyAndEnvelope maximal LineagePath failed: %v", err)
+	}
+
+	overLP := codec.LineagePath{
+		ParentIDs: make([][16]byte, codec.MaxLineagePathParents+1),
+		State:     codec.StateActive,
+	}
+	if _, err := codec.EncodeLineagePath(overLP); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("EncodeLineagePath over MaxLineagePathParents must fail ErrPayloadTooLarge, got %v", err)
+	}
+	rawOverLP := encodeRawLineagePathEnvelope(t, overLP)
+	if len(lpKey)+len(rawOverLP) > codec.MaxSingleRowBytes {
+		t.Fatalf("overLP fixture without timestamps must sit below raw MaxSingleRowBytes: %d", len(lpKey)+len(rawOverLP))
+	}
+	if _, err := codec.DecodeLineagePath(rawOverLP); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("DecodeLineagePath over MaxLineagePathParents must fail ErrPayloadTooLarge, got %v", err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(lpKey, rawOverLP); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("ValidateKeyAndEnvelope LineagePath over MaxLineagePathParents must fail ErrPayloadTooLarge, got %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(lpKey, rawOverLP); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("ValidateReplicatedKeyAndEnvelope LineagePath over MaxLineagePathParents must fail ErrPayloadTooLarge, got %v", err)
 	}
 }

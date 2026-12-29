@@ -1902,6 +1902,9 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		scratch := newCmdScratch(indexedBatch)
 		res, err := s.executeCommand(scratch, env.grant, env.prepared, nowNs, baseRoot.datasetID, baseRoot.physicalDataset, workingIncarnations)
 		if err != nil {
+			if errors.Is(err, codec.ErrPayloadTooLarge) {
+				err = ErrTooLarge
+			}
 			outcomes[i] = envelopeResult{err: err}
 			continue
 		}

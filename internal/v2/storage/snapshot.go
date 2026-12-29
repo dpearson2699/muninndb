@@ -1419,6 +1419,34 @@ func isExplicitMemFS(fs vfs.FS) bool {
 	return ok
 }
 
+type nonMutatingWriter struct {
+	w   io.Writer
+	buf []byte
+}
+
+func (w *nonMutatingWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(w.buf) == 0 {
+		w.buf = make([]byte, snapshotBufferBytes)
+	}
+	written := 0
+	for len(p) > 0 {
+		n := copy(w.buf, p)
+		nw, err := w.w.Write(w.buf[:n])
+		written += nw
+		if err != nil {
+			return written, err
+		}
+		if nw != n {
+			return written, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return written, nil
+}
+
 func createPrivateMemStagedFile() (*stageFileHandle, error) {
 	memFS := vfs.NewMem()
 	const name = "snapshot.stage"
@@ -1429,7 +1457,7 @@ func createPrivateMemStagedFile() (*stageFileHandle, error) {
 	return &stageFileHandle{
 		fs:      memFS,
 		path:    name,
-		writer:  f,
+		writer:  &nonMutatingWriter{w: f},
 		syncFn:  f.Sync,
 		closeFn: f.Close,
 	}, nil

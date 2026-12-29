@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math/bits"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
 type LifecycleState uint8
@@ -196,6 +198,17 @@ func (h *HeaderV2) Clone() *HeaderV2 {
 	return &cp
 }
 
+const (
+	headerV2TimestampFieldCount = 6
+	headerV2TimestampFieldBytes = 8
+)
+
+func headerV2ExceedsRowLimit(payloadLen int, timePresenceMask uint8) bool {
+	missingTimestamps := headerV2TimestampFieldCount - bits.OnesCount8(timePresenceMask&0x3F)
+	maxPayload := MaxSingleRowBytes - prefix.HeaderV2KeyLen - EnvelopeOverheadBytes - missingTimestamps*headerV2TimestampFieldBytes
+	return payloadLen > maxPayload
+}
+
 func EncodeHeaderV2(h *HeaderV2) ([]byte, error) {
 	if h == nil {
 		return nil, ErrMalformedPayload
@@ -247,6 +260,9 @@ func EncodeHeaderV2(h *HeaderV2) ([]byte, error) {
 	w.str(h.Summary)
 	w.strSlice(h.KeyPoints)
 	w.str(h.TypeLabel)
+	if headerV2ExceedsRowLimit(len(w.buf), mask) {
+		return nil, ErrPayloadTooLarge
+	}
 	return EncodeEnvelope(KindHeaderV2, CurrentVersion, w.buf)
 }
 
@@ -379,6 +395,9 @@ func DecodeHeaderV2(raw []byte) (*HeaderV2, error) {
 	}
 	if err = r.finish(); err != nil {
 		return nil, err
+	}
+	if headerV2ExceedsRowLimit(len(payload), h.TimePresenceMask) {
+		return nil, ErrPayloadTooLarge
 	}
 	return h, nil
 }
@@ -558,8 +577,13 @@ type DigestState struct {
 	FencedClaimToken  string
 }
 
+const (
+	digestStateFixedPayloadBytes = 1 + 8 + 8 + 1 + 8 + 8 + 4 + 8 + 4 + 8 + 8 + 8 + 4
+	MaxDigestDetailBytes         = MaxSingleRowBytes - prefix.DigestStateKeyLen - EnvelopeOverheadBytes - digestStateFixedPayloadBytes - 2*MaxClaimTokenBytes
+)
+
 func EncodeDigestState(d DigestState) ([]byte, error) {
-	if len(d.ClaimToken) > MaxClaimTokenBytes || len(d.FencedClaimToken) > MaxClaimTokenBytes {
+	if len(d.ClaimToken) > MaxClaimTokenBytes || len(d.FencedClaimToken) > MaxClaimTokenBytes || len(d.Detail) > MaxDigestDetailBytes {
 		return nil, ErrPayloadTooLarge
 	}
 	w := newBinWriter(100 + len(d.ClaimToken) + len(d.Detail) + len(d.FencedClaimToken))
@@ -615,6 +639,9 @@ func DecodeDigestState(raw []byte) (DigestState, error) {
 	}
 	if d.Detail, err = r.str(); err != nil {
 		return DigestState{}, err
+	}
+	if len(d.Detail) > MaxDigestDetailBytes {
+		return DigestState{}, ErrPayloadTooLarge
 	}
 	if d.FencedInputRev, err = r.u64(); err != nil {
 		return DigestState{}, err

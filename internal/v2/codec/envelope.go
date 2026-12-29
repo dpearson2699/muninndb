@@ -8,15 +8,16 @@ import (
 )
 
 const (
-	EnvelopeMagic0     byte   = 'M'
-	EnvelopeMagic1     byte   = '2'
-	EnvelopeHeaderLen  int    = 8
-	EnvelopeTrailerLen int    = 4
-	MaxPayloadLen      uint32 = 16 * 1024 * 1024
-	MaxSingleRowBytes  int    = 2 * 1024 * 1024
-	MaxLeaseOwnerBytes int    = 4096
-	MaxClaimTokenBytes int    = 4096
-	CurrentVersion     byte   = 1
+	EnvelopeMagic0        byte   = 'M'
+	EnvelopeMagic1        byte   = '2'
+	EnvelopeHeaderLen     int    = 8
+	EnvelopeTrailerLen    int    = 4
+	EnvelopeOverheadBytes int    = EnvelopeHeaderLen + EnvelopeTrailerLen
+	MaxPayloadLen         uint32 = 16 * 1024 * 1024
+	MaxSingleRowBytes     int    = 2 * 1024 * 1024
+	MaxLeaseOwnerBytes    int    = 4096
+	MaxClaimTokenBytes    int    = 4096
+	CurrentVersion        byte   = 1
 )
 
 const (
@@ -100,7 +101,7 @@ func EncodeEnvelope(prefixKind byte, version byte, payload []byte) ([]byte, erro
 	if uint64(len(payload)) > uint64(MaxPayloadLen) {
 		return nil, ErrPayloadTooLarge
 	}
-	out := make([]byte, EnvelopeHeaderLen+len(payload)+EnvelopeTrailerLen)
+	out := make([]byte, EnvelopeOverheadBytes+len(payload))
 	out[0] = EnvelopeMagic0
 	out[1] = EnvelopeMagic1
 	out[2] = prefixKind
@@ -113,7 +114,7 @@ func EncodeEnvelope(prefixKind byte, version byte, payload []byte) ([]byte, erro
 }
 
 func InspectEnvelope(raw []byte) (byte, byte, []byte, error) {
-	if len(raw) < EnvelopeHeaderLen+EnvelopeTrailerLen {
+	if len(raw) < EnvelopeOverheadBytes {
 		return 0, 0, nil, ErrEnvelopeTooShort
 	}
 	if raw[0] != EnvelopeMagic0 || raw[1] != EnvelopeMagic1 {
@@ -123,7 +124,7 @@ func InspectEnvelope(raw []byte) (byte, byte, []byte, error) {
 	if payloadLen > MaxPayloadLen {
 		return 0, 0, nil, ErrPayloadTooLarge
 	}
-	expectedTotal := EnvelopeHeaderLen + int(payloadLen) + EnvelopeTrailerLen
+	expectedTotal := EnvelopeOverheadBytes + int(payloadLen)
 	if len(raw) != expectedTotal {
 		return 0, 0, nil, ErrLengthMismatch
 	}

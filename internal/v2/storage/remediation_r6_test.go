@@ -472,8 +472,11 @@ func TestR6_P2_2_SnapshotHeaderAndHardDeleteFenceDisjoint(t *testing.T) {
 	}
 	vc2Res := vc2.Result.(CreateVaultResult)
 	full2, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: ds2, VaultID: vc2Res.VaultID, Incarnation: vc2Res.IncarnationID, OpClass: policy.OpMutate})
-	idLow := NewULIDAt(clock2.NowUnixNano() + 1)
-	idHigh := NewULIDAt(clock2.NowUnixNano() + 100)
+	idLow := [16]byte{0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	idHigh := [16]byte{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
+	if bytes.Compare(idLow[:], idHigh[:]) >= 0 {
+		t.Fatalf("expected idLow < idHigh")
+	}
 	for _, id := range [][16]byte{idLow, idHigh} {
 		p, _ := PrepareRemember(RememberInput{ID: id, Concept: "c", Content: "b"}, clock2)
 		if _, err := leader2.Submit(ctx, full2, p); err != nil {
@@ -585,6 +588,48 @@ func TestR6_P2_3_ClaimTokenBoundedAcrossPrepareCodecReplicationAndSnapshots(t *t
 	oversized := strings.Repeat("x", codec.MaxClaimTokenBytes+1)
 	maxTok1 := strings.Repeat("1", codec.MaxClaimTokenBytes)
 	maxTok2 := strings.Repeat("2", codec.MaxClaimTokenBytes)
+
+	parityJob := codec.WorkJob{
+		Stage:             1,
+		SpaceID:           spaceA,
+		EngramID:          [16]byte{0x11},
+		InputRev:          2,
+		ClaimToken:        "tok-parity",
+		ProviderGen:       3,
+		LeaderTerm:        4,
+		ClaimedAtNs:       500,
+		DueAtNs:           600,
+		InvalidatedFields: codec.EnrichFieldSummary,
+	}
+	encParityJob, err := codec.EncodeWorkJob(parityJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodeRawOversizedWorkJobForTest(t, parityJob), encParityJob) {
+		t.Fatalf("encodeRawOversizedWorkJobForTest diverged from EncodeWorkJob wire layout")
+	}
+	parityDS := codec.DigestState{
+		Stage:             1,
+		InputRev:          2,
+		StageRev:          3,
+		Status:            1,
+		UpdatedAtNs:       400,
+		ProviderGen:       5,
+		ClaimToken:        "tok-a",
+		LeaderTerm:        6,
+		Detail:            "detail-parity",
+		FencedInputRev:    2,
+		FencedProviderGen: 7,
+		FencedLeaderTerm:  8,
+		FencedClaimToken:  "tok-b",
+	}
+	encParityDS, err := codec.EncodeDigestState(parityDS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodeRawOversizedDigestStateForTest(t, parityDS), encParityDS) {
+		t.Fatalf("encodeRawOversizedDigestStateForTest diverged from EncodeDigestState wire layout")
+	}
 
 	createMem := func(concept string) [16]byte {
 		pm, err := PrepareRemember(RememberInput{Concept: concept, Content: "body for " + concept}, clock)
@@ -1066,5 +1111,678 @@ func TestR6_P2_4_CanceledInstallSubstringsDoNotPinLargeBuffers(t *testing.T) {
 	}
 	if err := follower.InstallSnapshot(ctx, peerGood, snap); err != nil {
 		t.Fatalf("InstallSnapshot after canceled substring begins failed: %v", err)
+	}
+}
+
+func TestR7_P2_3_DigestDetailBoundAcrossImportsAndRetirements(t *testing.T) {
+	ctx := context.Background()
+	auth := testSnapshotAuth(t)
+	spaceA := sha256.Sum256([]byte("r7-space-a"))
+	spaceB := sha256.Sum256([]byte("r7-space-b"))
+	rev1 := uint64(1)
+	maxTok1 := strings.Repeat("1", codec.MaxClaimTokenBytes)
+	maxTok2 := strings.Repeat("2", codec.MaxClaimTokenBytes)
+
+	if codec.MaxDigestDetailBytes != 2_088_771 {
+		t.Fatalf("MaxDigestDetailBytes = %d, want 2088771", codec.MaxDigestDetailBytes)
+	}
+	fitDetail := strings.Repeat("d", codec.MaxDigestDetailBytes)
+	overDetail := strings.Repeat("d", codec.MaxDigestDetailBytes+1)
+
+	setupLeaderWithAppliedDigests := func(t *testing.T, name string, count int) (
+		*policy.ManualClock, [16]byte, [16]byte, *Store, *Store,
+		policy.Grant, CreateVaultResult, [][16]byte,
+	) {
+		t.Helper()
+		clock, historyID, datasetID, leader, follower := openClusterPairR3(t, name, auth)
+		admin, _ := policy.IssueGrant(policy.GrantSpec{Principal: "admin", Mode: policy.ModeAdmin, DatasetID: datasetID, OpClass: policy.OpAdmin})
+		pv, _ := PrepareCreateVault("r7-detail", clock)
+		vc, err := leader.Submit(ctx, admin, pv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vcRes := vc.Result.(CreateVaultResult)
+		full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vcRes.VaultID, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
+
+		ids := make([][16]byte, count)
+		for i := 0; i < count; i++ {
+			pm, err := PrepareRemember(RememberInput{Concept: fmt.Sprintf("mem-%d", i), Content: "body"}, clock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm, err := leader.Submit(ctx, full, pm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := cm.Result.(RememberResult).ID
+			ids[i] = id
+
+			c1, err := PrepareClaimEnrichment(ClaimEnrichmentInput{
+				ID:               id,
+				Stage:            1,
+				SpaceID:          spaceA,
+				ExpectedInputRev: &rev1,
+				ClaimToken:       maxTok1,
+				ProviderGen:      1,
+				ExpectedTerm:     1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := leader.Submit(ctx, full, c1); err != nil {
+				t.Fatal(err)
+			}
+			s1 := fmt.Sprintf("summary-%d", i)
+			a1, err := PrepareApplyEnrichment(EnrichmentInput{
+				ID:               id,
+				Stage:            1,
+				SpaceID:          spaceA,
+				IsWorker:         true,
+				ClaimToken:       maxTok1,
+				ExpectedInputRev: &rev1,
+				ProviderGen:      1,
+				ExpectedTerm:     1,
+				Summary:          &s1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := leader.Submit(ctx, full, a1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return clock, historyID, datasetID, leader, follower, full, vcRes, ids
+	}
+
+	t.Run("reject_over_limit_detail_at_admission", func(t *testing.T) {
+		clock, historyID, datasetID, leader, follower, full, vcRes, ids := setupLeaderWithAppliedDigests(t, "r7-reject", 1)
+		scope := prefix.Scope{DatasetID: datasetID, VaultID: vcRes.VaultID, IncarnationID: vcRes.IncarnationID}
+		dsKey := prefix.DigestStateKey(scope, ids[0], 1, spaceA)
+
+		snap, err := leader.ExportSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := snap.Manifest()
+		rows := readSnapshotRows(t, snap)
+		proofs := readSnapshotProofs(t, snap)
+		snap.Close()
+
+		replaced := false
+		for i := range rows {
+			if bytes.Equal(rows[i].Key, dsKey) {
+				ds, err := codec.DecodeDigestState(rows[i].Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ds.Detail = overDetail
+				rows[i].Value = encodeRawOversizedDigestStateForTest(t, ds)
+				if got := len(rows[i].Key) + len(rows[i].Value); got != 2_093_057 {
+					t.Fatalf("over-limit single-token DigestState row = %d, want 2093057", got)
+				}
+				replaced = true
+			}
+		}
+		if !replaced {
+			t.Fatalf("missing DigestState row in exported snapshot")
+		}
+		mBad, err := buildTestSnapshotManifest(datasetID, historyID, m.Term, m.LeaderID, m.Position, proofs, rows, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := StageSnapshot(ctx, mBad, NewSliceSnapshotIterator(rows), NewSliceProofIterator(proofs), auth, vfs.NewMem(), "r7-over-detail"); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("StageSnapshot with 2088772-byte detail must fail codec.ErrPayloadTooLarge, got %v", err)
+		}
+
+		peer, _ := policy.IssuePeerGrant("node-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
+		rawBad := buildRawStagedSnapshotForTest(t, mBad, rows, proofs)
+		if err := follower.InstallSnapshot(ctx, peer, rawBad); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("InstallSnapshot with 2088772-byte detail must fail codec.ErrPayloadTooLarge, got %v", err)
+		}
+		if _, err := follower.Pin(ctx, full); !errors.Is(err, ErrVaultNotFound) {
+			t.Fatalf("rejected 2088772-byte detail snapshot must not publish vault, got %v", err)
+		}
+
+		meta, err := leader.ReplicationMeta()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for seq := uint64(1); seq < meta.HeadSeq; seq++ {
+			entry, ok, err := leader.ReplicationEntry(seq)
+			if err != nil || !ok {
+				t.Fatalf("leader ReplicationEntry(%d): ok=%v err=%v", seq, ok, err)
+			}
+			if _, err := follower.Apply(ctx, peer, entry); err != nil {
+				t.Fatalf("follower Apply(%d): %v", seq, err)
+			}
+		}
+		lastEntry, ok, err := leader.ReplicationEntry(meta.HeadSeq)
+		if err != nil || !ok {
+			t.Fatalf("leader ReplicationEntry(%d): ok=%v err=%v", meta.HeadSeq, ok, err)
+		}
+		patched := false
+		for i := range lastEntry.Ops {
+			if lastEntry.Ops[i].Kind == codec.ReplOpSet && bytes.Equal(lastEntry.Ops[i].Key, dsKey) {
+				ds, err := codec.DecodeDigestState(lastEntry.Ops[i].Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ds.Detail = overDetail
+				lastEntry.Ops[i].Value = encodeRawOversizedDigestStateForTest(t, ds)
+				patched = true
+			}
+		}
+		if !patched {
+			t.Fatalf("missing DigestState op in last replication entry")
+		}
+		lastEntry.EntryDigest = lastEntry.ComputeEntryDigest()
+		if _, err := follower.Apply(ctx, peer, lastEntry); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("follower Apply with 2088772-byte detail must fail codec.ErrPayloadTooLarge, got %v", err)
+		}
+	})
+
+	for _, route := range []string{"snapshot", "apply"} {
+		t.Run("accept_exact_fit_detail_and_retire_"+route, func(t *testing.T) {
+			clock, historyID, datasetID, leader, follower, full, vcRes, ids := setupLeaderWithAppliedDigests(t, "r7-fit-"+route, 3)
+			scope := prefix.Scope{DatasetID: datasetID, VaultID: vcRes.VaultID, IncarnationID: vcRes.IncarnationID}
+			idSoft, idManual, idEvolve := ids[0], ids[1], ids[2]
+			targetKeys := map[string]bool{
+				string(prefix.DigestStateKey(scope, idSoft, 1, spaceA)):   true,
+				string(prefix.DigestStateKey(scope, idManual, 1, spaceA)): true,
+				string(prefix.DigestStateKey(scope, idEvolve, 1, spaceA)): true,
+			}
+
+			peer, _ := policy.IssuePeerGrant("node-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
+			if route == "snapshot" {
+				snap, err := leader.ExportSnapshot(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := snap.Manifest()
+				rows := readSnapshotRows(t, snap)
+				proofs := readSnapshotProofs(t, snap)
+				snap.Close()
+
+				patchedCount := 0
+				for i := range rows {
+					if targetKeys[string(rows[i].Key)] {
+						ds, err := codec.DecodeDigestState(rows[i].Value)
+						if err != nil {
+							t.Fatal(err)
+						}
+						ds.Detail = fitDetail
+						enc, err := codec.EncodeDigestState(ds)
+						if err != nil {
+							t.Fatalf("EncodeDigestState at MaxDigestDetailBytes failed: %v", err)
+						}
+						rows[i].Value = enc
+						if got := len(rows[i].Key) + len(rows[i].Value); got != 2_093_056 {
+							t.Fatalf("exact-fit single-token DigestState row = %d, want 2093056", got)
+						}
+						patchedCount++
+					}
+				}
+				if patchedCount != 3 {
+					t.Fatalf("expected 3 patched DigestState rows, got %d", patchedCount)
+				}
+				mGood, err := buildTestSnapshotManifest(datasetID, historyID, m.Term, m.LeaderID, m.Position, proofs, rows, auth)
+				if err != nil {
+					t.Fatal(err)
+				}
+				staged, err := StageSnapshot(ctx, mGood, NewSliceSnapshotIterator(rows), NewSliceProofIterator(proofs), auth, vfs.NewMem(), "r7-fit-stage")
+				if err != nil {
+					t.Fatalf("StageSnapshot with 2088771-byte detail failed: %v", err)
+				}
+				if err := follower.InstallSnapshot(ctx, peer, staged); err != nil {
+					staged.Close()
+					t.Fatalf("InstallSnapshot with 2088771-byte detail failed: %v", err)
+				}
+				staged.Close()
+			} else {
+				meta, err := leader.ReplicationMeta()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var prevDigest [32]byte
+				patchedCount := 0
+				for seq := uint64(1); seq <= meta.HeadSeq; seq++ {
+					entry, ok, err := leader.ReplicationEntry(seq)
+					if err != nil || !ok {
+						t.Fatalf("leader ReplicationEntry(%d): ok=%v err=%v", seq, ok, err)
+					}
+					entry.PrevDigest = prevDigest
+					for i := range entry.Ops {
+						if entry.Ops[i].Kind == codec.ReplOpSet && targetKeys[string(entry.Ops[i].Key)] {
+							ds, err := codec.DecodeDigestState(entry.Ops[i].Value)
+							if err != nil {
+								t.Fatal(err)
+							}
+							ds.Detail = fitDetail
+							enc, err := codec.EncodeDigestState(ds)
+							if err != nil {
+								t.Fatalf("EncodeDigestState at MaxDigestDetailBytes failed: %v", err)
+							}
+							entry.Ops[i].Value = enc
+							if got := len(entry.Ops[i].Key) + len(entry.Ops[i].Value); got != 2_093_056 {
+								t.Fatalf("exact-fit single-token DigestState row = %d, want 2093056", got)
+							}
+							patchedCount++
+						}
+					}
+					entry.EntryDigest = entry.ComputeEntryDigest()
+					prevDigest = entry.EntryDigest
+					if _, err := follower.Apply(ctx, peer, entry); err != nil {
+						t.Fatalf("follower Apply(%d) with 2088771-byte detail failed: %v", seq, err)
+					}
+				}
+				if patchedCount != 3 {
+					t.Fatalf("expected 3 patched DigestState ops, got %d", patchedCount)
+				}
+			}
+
+			fMeta, err := follower.ReplicationMeta()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := follower.UpdateRole(ctx, RoleFence{
+				Role:              RoleLeader,
+				LeaderID:          "node-2",
+				Term:              2,
+				HistoryID:         historyID,
+				LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+				ProvenHeadSeq:     fMeta.AppliedSeq,
+				ProvenHeadDigest:  fMeta.AppliedDigest,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, id := range ids {
+				c2, err := PrepareClaimEnrichment(ClaimEnrichmentInput{
+					ID:               id,
+					Stage:            1,
+					SpaceID:          spaceA,
+					ExpectedInputRev: &rev1,
+					ClaimToken:       maxTok2,
+					ProviderGen:      2,
+					ExpectedTerm:     2,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := follower.Submit(ctx, full, c2); err != nil {
+					t.Fatalf("promoted follower gen 2 claim failed: %v", err)
+				}
+			}
+
+			pSD, _ := PrepareSoftDelete(idSoft, nil)
+			if _, err := follower.Submit(ctx, full, pSD); err != nil {
+				t.Fatalf("%s: SoftDelete with 2088771-byte detail + dual max tokens failed: %v", route, err)
+			}
+
+			manualSum := "manual-fence-update"
+			pManual, err := PrepareApplyEnrichment(EnrichmentInput{
+				ID:       idManual,
+				Stage:    1,
+				SpaceID:  spaceB,
+				IsWorker: false,
+				Summary:  &manualSum,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := follower.Submit(ctx, full, pManual); err != nil {
+				t.Fatalf("%s: manual ApplyEnrichment fence with 2088771-byte detail + dual max tokens failed: %v", route, err)
+			}
+			for _, replay := range []struct {
+				gen   uint64
+				token string
+			}{
+				{gen: 1, token: maxTok1},
+				{gen: 2, token: maxTok2},
+			} {
+				pReplay, _ := PrepareClaimEnrichment(ClaimEnrichmentInput{
+					ID:               idManual,
+					Stage:            1,
+					SpaceID:          spaceA,
+					ExpectedInputRev: &rev1,
+					ClaimToken:       replay.token,
+					ProviderGen:      replay.gen,
+					ExpectedTerm:     2,
+				})
+				if _, err := follower.Submit(ctx, full, pReplay); !errors.Is(err, ErrConflict) {
+					t.Fatalf("%s: replay gen %d token after manual fence must fail ErrConflict, got %v", route, replay.gen, err)
+				}
+			}
+
+			pEv, err := PrepareEvolve(EvolveInput{
+				TargetID:   idEvolve,
+				NewConcept: "evolved-after-import",
+				NewContent: "evolved body",
+				Reason:     "retire exact-fit digest",
+			}, clock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := follower.Submit(ctx, full, pEv); err != nil {
+				t.Fatalf("%s: Evolve lineage retirement with 2088771-byte detail + dual max tokens failed: %v", route, err)
+			}
+
+			v, err := follower.Pin(ctx, full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+
+			authRows, err := v.ExportAuthoritative(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			authByKey := make(map[string]KV, len(authRows))
+			for _, kv := range authRows {
+				authByKey[string(kv.Key)] = kv
+			}
+
+			for _, retiredID := range [][16]byte{idSoft, idEvolve} {
+				hdr, ok, err := v.Memories().GetHeader(retiredID)
+				if err != nil || !ok || !hdr.State.IsRetired() {
+					t.Fatalf("%s: expected retired header for %x: ok=%v err=%v state=%v", route, retiredID, ok, err, hdr)
+				}
+			}
+			for _, id := range ids {
+				pubDS, ok, err := v.Memories().GetDigestState(id, 1, spaceA)
+				if err != nil || !ok {
+					t.Fatalf("%s: GetDigestState(%x): ok=%v err=%v", route, id, ok, err)
+				}
+				if len(pubDS.Detail) != codec.MaxDigestDetailBytes || pubDS.ClaimToken != maxTok1 {
+					t.Fatalf("%s: public DigestState(%x) mismatch: detailLen=%d claimLen=%d", route, id, len(pubDS.Detail), len(pubDS.ClaimToken))
+				}
+
+				k := prefix.DigestStateKey(scope, id, 1, spaceA)
+				kv, found := authByKey[string(k)]
+				if !found {
+					t.Fatalf("%s: exported authoritative rows missing DigestState(%x)", route, id)
+				}
+				if totalRow := len(kv.Key) + len(kv.Value); totalRow != codec.MaxSingleRowBytes {
+					t.Fatalf("%s: fenced DigestState(%x) row = %d, want exact MaxSingleRowBytes (%d)", route, id, totalRow, codec.MaxSingleRowBytes)
+				}
+				if err := codec.ValidateKeyAndEnvelope(kv.Key, kv.Value); err != nil {
+					t.Fatalf("%s: ValidateKeyAndEnvelope fenced DigestState(%x): %v", route, id, err)
+				}
+				ds, err := codec.DecodeDigestState(kv.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ds.Detail) != codec.MaxDigestDetailBytes || ds.ClaimToken != maxTok1 || ds.FencedClaimToken != maxTok2 {
+					t.Fatalf("%s: stored DigestState(%x) mismatch: detailLen=%d claimLen=%d fencedLen=%d", route, id, len(ds.Detail), len(ds.ClaimToken), len(ds.FencedClaimToken))
+				}
+			}
+		})
+	}
+}
+
+func TestR7_HeaderV2AndLineagePathLifecycleHeadroom(t *testing.T) {
+	ctx := context.Background()
+	auth := testSnapshotAuth(t)
+	clock, historyID, datasetID, leader, follower := openClusterPairR3(t, "r7-headroom", auth)
+
+	admin, _ := policy.IssueGrant(policy.GrantSpec{Principal: "admin", Mode: policy.ModeAdmin, DatasetID: datasetID, OpClass: policy.OpAdmin})
+	pv, _ := PrepareCreateVault("r7-headroom", clock)
+	vc, err := leader.Submit(ctx, admin, pv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vcRes := vc.Result.(CreateVaultResult)
+	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vcRes.VaultID, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
+	scope := prefix.Scope{DatasetID: datasetID, VaultID: vcRes.VaultID, IncarnationID: vcRes.IncarnationID}
+
+	probeID := [16]byte{0x10}
+	probeHdr := &codec.HeaderV2{ID: probeID, State: codec.StateActive, Concept: "c"}
+	probeHdr.SetCreatedAt(clock.NowUnixNano())
+	probeHdr.SetUpdatedAt(clock.NowUnixNano())
+	probeEnc, err := codec.EncodeHeaderV2(probeHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const unsetTimestampReserve = 4 * 8
+	fitSummaryLen := codec.MaxSingleRowBytes - prefix.HeaderV2KeyLen - len(probeEnc) - unsetTimestampReserve
+
+	pOver, err := PrepareRemember(RememberInput{
+		Concept: "c",
+		Content: "b",
+		Summary: strings.Repeat("s", fitSummaryLen+1),
+	}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := leader.Submit(ctx, full, pOver); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("HeaderV2 1 byte over timestamp headroom must fail Submit with ErrTooLarge, got %v", err)
+	}
+
+	pFit1, err := PrepareRemember(RememberInput{
+		Concept: "c",
+		Content: "b",
+		Summary: strings.Repeat("s", fitSummaryLen),
+	}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmFit1, err := leader.Submit(ctx, full, pFit1)
+	if err != nil {
+		t.Fatalf("exact-fit HeaderV2 Remember failed: %v", err)
+	}
+	idFit1 := cmFit1.Result.(RememberResult).ID
+	notTrue := clock.NowUnixNano() + 10
+	pNotTrue, _ := PrepareSoftDelete(idFit1, &notTrue)
+	if _, err := leader.Submit(ctx, full, pNotTrue); err != nil {
+		t.Fatalf("SoftDelete(notTrueSince) on exact-fit HeaderV2 failed: %v", err)
+	}
+	pSD1, _ := PrepareSoftDelete(idFit1, nil)
+	if _, err := leader.Submit(ctx, full, pSD1); err != nil {
+		t.Fatalf("SoftDelete(nil) on exact-fit HeaderV2 failed: %v", err)
+	}
+
+	pFit2, err := PrepareRemember(RememberInput{
+		Concept: "c",
+		Content: "b",
+		Summary: strings.Repeat("s", fitSummaryLen),
+	}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmFit2, err := leader.Submit(ctx, full, pFit2)
+	if err != nil {
+		t.Fatalf("exact-fit HeaderV2 Remember (evolve) failed: %v", err)
+	}
+	idFit2 := cmFit2.Result.(RememberResult).ID
+	pEv, err := PrepareEvolve(EvolveInput{
+		TargetID:   idFit2,
+		NewConcept: "evolved",
+		NewContent: "next",
+		Reason:     "retire exact-fit header",
+	}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evRes, err := leader.Submit(ctx, full, pEv)
+	if err != nil {
+		t.Fatalf("Evolve on exact-fit HeaderV2 failed: %v", err)
+	}
+	evolved := evRes.Result.(EvolveResult)
+
+	spliceHeaderTypeLabel := func(baseEnc []byte, typeLabel string) []byte {
+		payload, err := codec.DecodeEnvelope(baseEnc, codec.KindHeaderV2, codec.CurrentVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]byte, 0, len(payload)+len(typeLabel))
+		out = append(out, payload[:len(payload)-4]...)
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(typeLabel)))
+		out = append(out, lenBuf[:]...)
+		out = append(out, typeLabel...)
+		raw, err := codec.EncodeEnvelope(codec.KindHeaderV2, codec.CurrentVersion, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	zeroTsHdr := &codec.HeaderV2{ID: idFit2, State: codec.StateActive}
+	zeroTsBase, err := codec.EncodeHeaderV2(zeroTsHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroTsParityHdr := zeroTsHdr.Clone()
+	zeroTsParityHdr.TypeLabel = "parity"
+	encZeroTsParity, err := codec.EncodeHeaderV2(zeroTsParityHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(spliceHeaderTypeLabel(zeroTsBase, "parity"), encZeroTsParity) {
+		t.Fatalf("spliceHeaderTypeLabel diverged from EncodeHeaderV2 wire layout")
+	}
+	overZeroTsLen := codec.MaxSingleRowBytes - prefix.HeaderV2KeyLen - len(zeroTsBase) - 6*8 + 1
+	rawOverZeroTsHdr := spliceHeaderTypeLabel(zeroTsBase, strings.Repeat("t", overZeroTsLen))
+
+	spliceLineagePathParents := func(baseEnc []byte, parents [][16]byte) []byte {
+		payload, err := codec.DecodeEnvelope(baseEnc, codec.KindLineagePath, codec.CurrentVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make([]byte, 0, len(payload)+len(parents)*16)
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(parents)))
+		out = append(out, lenBuf[:]...)
+		for _, p := range parents {
+			out = append(out, p[:]...)
+		}
+		out = append(out, payload[4:]...)
+		raw, err := codec.EncodeEnvelope(codec.KindLineagePath, codec.CurrentVersion, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	baseLPEnc, err := codec.EncodeLineagePath(codec.LineagePath{State: codec.StateActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lpParityParents := [][16]byte{{1}, {2}}
+	encLPParity, err := codec.EncodeLineagePath(codec.LineagePath{ParentIDs: lpParityParents, State: codec.StateActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(spliceLineagePathParents(baseLPEnc, lpParityParents), encLPParity) {
+		t.Fatalf("spliceLineagePathParents diverged from EncodeLineagePath wire layout")
+	}
+	rawOverLP := spliceLineagePathParents(baseLPEnc, make([][16]byte, codec.MaxLineagePathParents+1))
+
+	peer, _ := policy.IssuePeerGrant("node-1", 1, historyID, clock.MonotonicNano()+int64(time.Hour))
+	meta, err := leader.ReplicationMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq := uint64(1); seq <= meta.HeadSeq; seq++ {
+		entry, ok, err := leader.ReplicationEntry(seq)
+		if err != nil || !ok {
+			t.Fatalf("leader ReplicationEntry(%d): ok=%v err=%v", seq, ok, err)
+		}
+		if _, err := follower.Apply(ctx, peer, entry); err != nil {
+			t.Fatalf("follower Apply(%d): %v", seq, err)
+		}
+	}
+
+	snapGood, err := leader.ExportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mSnap := snapGood.Manifest()
+	rowsSnap := readSnapshotRows(t, snapGood)
+	proofsSnap := readSnapshotProofs(t, snapGood)
+	snapGood.Close()
+
+	badCases := []struct {
+		name string
+		key  []byte
+		val  []byte
+	}{
+		{name: "header_over_timestamp_headroom", key: prefix.HeaderV2Key(scope, idFit2), val: rawOverZeroTsHdr},
+		{name: "lineage_path_over_parent_bound", key: prefix.LineagePathKey(scope, [16]byte{0x77}, 0, idFit2), val: rawOverLP},
+	}
+	for _, tc := range badCases {
+		badEntry := codec.ReplicationEntry{
+			Seq:         meta.HeadSeq + 1,
+			Term:        1,
+			HistoryID:   historyID,
+			TimestampNs: clock.NowUnixNano(),
+			PrevDigest:  meta.HeadDigest,
+			Ops:         []codec.ReplicationOp{{Kind: codec.ReplOpSet, Key: tc.key, Value: tc.val}},
+		}
+		badEntry.EntryDigest = badEntry.ComputeEntryDigest()
+		if _, err := follower.Apply(ctx, peer, badEntry); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("follower Apply %s must fail codec.ErrPayloadTooLarge, got %v", tc.name, err)
+		}
+
+		rowsMut := append([]KV(nil), rowsSnap...)
+		replaced := false
+		for i := range rowsMut {
+			if bytes.Equal(rowsMut[i].Key, tc.key) {
+				rowsMut[i].Value = tc.val
+				replaced = true
+			}
+		}
+		if !replaced {
+			rowsMut = append(rowsMut, KV{Key: tc.key, Value: tc.val})
+			sort.Slice(rowsMut, func(i, j int) bool {
+				return bytes.Compare(rowsMut[i].Key, rowsMut[j].Key) < 0
+			})
+		}
+		mBad, err := buildTestSnapshotManifest(datasetID, historyID, mSnap.Term, mSnap.LeaderID, mSnap.Position, proofsSnap, rowsMut, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := StageSnapshot(ctx, mBad, NewSliceSnapshotIterator(rowsMut), NewSliceProofIterator(proofsSnap), auth, vfs.NewMem(), tc.name); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("StageSnapshot %s must fail codec.ErrPayloadTooLarge, got %v", tc.name, err)
+		}
+	}
+
+	fitLPVal, err := codec.EncodeLineagePath(codec.LineagePath{
+		ParentIDs: make([][16]byte, codec.MaxLineagePathParents),
+		State:     codec.StateActive,
+	})
+	if err != nil {
+		t.Fatalf("EncodeLineagePath at MaxLineagePathParents failed: %v", err)
+	}
+	succPathKey := prefix.LineagePathKey(scope, evolved.LineageID, 1, evolved.SuccessorID)
+	fitEntry := codec.ReplicationEntry{
+		Seq:         meta.HeadSeq + 1,
+		Term:        1,
+		HistoryID:   historyID,
+		TimestampNs: clock.NowUnixNano(),
+		PrevDigest:  meta.HeadDigest,
+		Ops:         []codec.ReplicationOp{{Kind: codec.ReplOpSet, Key: succPathKey, Value: fitLPVal}},
+	}
+	fitEntry.EntryDigest = fitEntry.ComputeEntryDigest()
+	if _, err := follower.Apply(ctx, peer, fitEntry); err != nil {
+		t.Fatalf("follower Apply exact-fit LineagePath failed: %v", err)
+	}
+	fMeta, err := follower.ReplicationMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.UpdateRole(ctx, RoleFence{
+		Role:              RoleLeader,
+		LeaderID:          "node-2",
+		Term:              2,
+		HistoryID:         historyID,
+		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+		ProvenHeadSeq:     fMeta.AppliedSeq,
+		ProvenHeadDigest:  fMeta.AppliedDigest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	notTrueSucc := clock.NowUnixNano() + 20
+	pSDSucc, _ := PrepareSoftDelete(evolved.SuccessorID, &notTrueSucc)
+	if _, err := follower.Submit(ctx, full, pSDSucc); err != nil {
+		t.Fatalf("SoftDelete(notTrueSince) on exact-fit LineagePath failed: %v", err)
 	}
 }

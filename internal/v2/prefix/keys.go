@@ -9,6 +9,11 @@ const (
 	ID16Len   = 16
 	Hash32Len = 32
 	ScopeLen  = 48
+
+	VaultKindPrefixLen = 1 + ScopeLen + 1
+	HeaderV2KeyLen     = VaultKindPrefixLen + ID16Len
+	DigestStateKeyLen  = VaultKindPrefixLen + ID16Len + 1 + Hash32Len
+	LineagePathKeyLen  = VaultKindPrefixLen + ID16Len + 8 + ID16Len
 )
 
 type ID16 [ID16Len]byte
@@ -318,7 +323,7 @@ func vaultScopePrefix(top byte, scope Scope) []byte {
 }
 
 func vaultKindPrefix(top byte, scope Scope, kind byte) []byte {
-	buf := make([]byte, 1+ScopeLen+1)
+	buf := make([]byte, VaultKindPrefixLen)
 	buf[0] = top
 	s := EncodeScope(scope)
 	copy(buf[1:49], s[:])
@@ -379,7 +384,7 @@ func UpsertOwnerKey(scope Scope, upsertHash Hash32) []byte {
 }
 
 func DigestStateKey(scope Scope, id ID16, stage byte, spaceID Hash32) []byte {
-	buf := make([]byte, 0, 50+ID16Len+1+Hash32Len)
+	buf := make([]byte, 0, DigestStateKeyLen)
 	buf = append(buf, vaultKindPrefix(VaultAuthoritative, scope, KindAuthDigestState)...)
 	buf = append(buf, id[:]...)
 	buf = append(buf, stage)
@@ -392,7 +397,7 @@ func DigestStateEngramPrefix(scope Scope, id ID16) []byte {
 }
 
 func ParseDigestStateKey(key []byte) (Scope, ID16, byte, Hash32, error) {
-	if len(key) != 50+ID16Len+1+Hash32Len || key[0] != VaultAuthoritative || key[49] != KindAuthDigestState {
+	if len(key) != DigestStateKeyLen || key[0] != VaultAuthoritative || key[49] != KindAuthDigestState {
 		return Scope{}, ID16{}, 0, Hash32{}, ErrInvalidKey
 	}
 	scope, err := DecodeScope(key[1:49])
@@ -826,7 +831,7 @@ func parseAssocSortedKey(key []byte, kind byte) (Scope, ID16, uint32, uint16, ID
 }
 
 func LineagePathKey(scope Scope, lineageID ID16, order uint64, memberID ID16) []byte {
-	buf := make([]byte, 0, 50+ID16Len+8+ID16Len)
+	buf := make([]byte, 0, LineagePathKeyLen)
 	buf = append(buf, vaultKindPrefix(VaultDerivedIndex, scope, KindIdxLineagePath)...)
 	buf = append(buf, lineageID[:]...)
 	var ord [8]byte
@@ -840,7 +845,7 @@ func LineagePathPrefix(scope Scope, lineageID ID16) []byte {
 }
 
 func ParseLineagePathKey(key []byte) (Scope, ID16, uint64, ID16, error) {
-	if len(key) != 50+ID16Len+8+ID16Len || key[0] != VaultDerivedIndex || key[49] != KindIdxLineagePath {
+	if len(key) != LineagePathKeyLen || key[0] != VaultDerivedIndex || key[49] != KindIdxLineagePath {
 		return Scope{}, ID16{}, 0, ID16{}, ErrInvalidKey
 	}
 	scope, err := DecodeScope(key[1:49])
@@ -1092,7 +1097,7 @@ func HNSWManifestKey(scope Scope, spaceID Hash32) []byte {
 }
 
 func parseVaultIDKey(key []byte, top, kind byte) (Scope, ID16, error) {
-	if len(key) != 50+ID16Len || key[0] != top || key[49] != kind {
+	if len(key) != HeaderV2KeyLen || key[0] != top || key[49] != kind {
 		return Scope{}, ID16{}, ErrInvalidKey
 	}
 	scope, err := DecodeScope(key[1:49])
