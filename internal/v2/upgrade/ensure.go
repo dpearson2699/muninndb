@@ -133,7 +133,9 @@ func startupSidecar(entry os.DirEntry) bool {
 	switch entry.Name() {
 	case "models":
 		return entry.IsDir()
-	case outer, "muninn.log", "muninn.pid", "muninn.logdest", "config.yaml", "config.yml", "cluster.yaml", "cluster.yml", ".DS_Store":
+	case outer, "muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
+		"muninn.yaml", "muninn.yml", "config.yaml", "config.yml",
+		"cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store":
 		return entry.Type().IsRegular()
 	}
 	return false

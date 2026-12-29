@@ -410,7 +410,11 @@ func TestDoctorRequiresHealthyMatchedPair(t *testing.T) {
 
 func TestFreshStartupSidecars(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{"muninn.log", "muninn.pid", "muninn.logdest", "config.yaml", "config.yml", "cluster.yaml", "cluster.yml", ".DS_Store"} {
+	for _, name := range []string{
+		"muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
+		"muninn.yaml", "muninn.yml", "config.yaml", "config.yml",
+		"cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store",
+	} {
 		must(t, os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0600))
 	}
 	must(t, os.Mkdir(filepath.Join(dir, "models"), 0700))
