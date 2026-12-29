@@ -12,18 +12,20 @@ import (
 
 func TestKeywordSearchReadFault(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		warmStats bool
+		name       string
+		warmStats  bool
+		warmTermDF bool
 	}{
-		{"statistics lookup", false},
-		{"posting iterator", true},
+		{name: "corpus statistics", warmTermDF: true},
+		{name: "term frequency", warmStats: true},
+		{name: "posting iterator", warmStats: true, warmTermDF: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var armed atomic.Bool
 			var faults atomic.Int32
 			env := newTestEnv(t, func(opts *Options) {
 				opts.FS = errorfs.Wrap(opts.FS, errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
-					if op == errorfs.OpFileReadAt && strings.HasSuffix(path, ".sst") && armed.Load() {
+					if op == errorfs.OpFileReadAt && strings.HasSuffix(path, ".sst") && armed.CompareAndSwap(true, false) {
 						faults.Add(1)
 						return errorfs.ErrInjected
 					}
@@ -42,6 +44,8 @@ func TestKeywordSearchReadFault(t *testing.T) {
 			if tc.warmStats {
 				_, err := keywords.Stats()
 				require.NoError(t, err)
+			}
+			if tc.warmTermDF {
 				df, found, err := keywords.TermDF("apricot")
 				require.NoError(t, err)
 				require.True(t, found)
@@ -50,8 +54,7 @@ func TestKeywordSearchReadFault(t *testing.T) {
 
 			armed.Store(true)
 			_, err := keywords.Search("apricot", 1)
-			armed.Store(false)
-			require.Positive(t, faults.Load())
+			require.Equal(t, int32(1), faults.Load())
 			require.ErrorIs(t, err, errorfs.ErrInjected)
 
 			hits, err := keywords.Search("apricot", 1)
