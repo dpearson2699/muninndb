@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
-	"syscall"
 )
 
 type FileMeta struct {
@@ -78,6 +77,14 @@ func inventory(root string, names ...string) ([]FileMeta, uint64, error) {
 	return files, size, nil
 }
 
+func windowsDirectorySyncDenied(f *os.File, err error) bool {
+	if !errors.Is(err, os.ErrPermission) {
+		return false
+	}
+	info, statErr := f.Stat()
+	return statErr == nil && info.IsDir()
+}
+
 func syncPath(path string) error {
 	flags := os.O_RDONLY
 	if runtime.GOOS == "windows" {
@@ -94,10 +101,8 @@ func syncPath(path string) error {
 		return err
 	}
 	err = f.Sync()
-	if runtime.GOOS == "windows" && errors.Is(err, syscall.EACCES) {
-		if info, e := f.Stat(); e == nil && info.IsDir() {
-			err = nil
-		}
+	if runtime.GOOS == "windows" && windowsDirectorySyncDenied(f, err) {
+		err = nil
 	}
 	return errors.Join(err, f.Close())
 }
@@ -194,8 +199,8 @@ func treeDigest(root string) ([32]byte, error) {
 	return [32]byte(h.Sum(nil)), err
 }
 
-var imports = regexp.MustCompile(`^\.v2-import-([1-9][0-9]*)-[a-zA-Z0-9]{6,16}$`)
-var backups = regexp.MustCompile(`^\.backup-([1-9][0-9]*)-[a-zA-Z0-9]{6,16}\.staging$`)
+var imports = regexp.MustCompile(`^\.v2-import-([1-9][0-9]*)-[a-zA-Z0-9]{1,16}$`)
+var backups = regexp.MustCompile(`^\.backup-([1-9][0-9]*)-[a-zA-Z0-9]{1,16}\.staging$`)
 
 func sweep(dir string, pattern *regexp.Regexp) error {
 	entries, err := os.ReadDir(dir)

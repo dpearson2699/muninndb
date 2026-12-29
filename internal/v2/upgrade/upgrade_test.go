@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,12 +50,12 @@ func number(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
 
 type target struct {
 	corrupt, brokenIndex bool
-	seen                 map[string]Record
+	seen                 []Record
 }
 
 func (t *target) Put(b *pebble.Batch, r Record) error {
 	if t.seen != nil {
-		t.seen[string(r.SourceKey)] = r
+		t.seen = append(t.seen, r)
 	}
 	if r.Disposition == Rebuild {
 		return nil
@@ -68,6 +69,7 @@ func (t *target) Put(b *pebble.Batch, r Record) error {
 	}
 	h := sha256.Sum256(r.SourceKey)
 	key := append([]byte{0x50}, h[:]...)
+	key = append(key, r.Vault...)
 	if r.Family == "ReplicationHalt" {
 		key = []byte{0x49, 4}
 	}
@@ -229,7 +231,7 @@ func TestSiblingConversion(t *testing.T) {
 			seed(t, dir, ver, nil)
 			path := filepath.Join(dir, legacy)
 			before := allBytes(t, path)
-			adapter := &target{seen: map[string]Record{}}
+			adapter := &target{seen: []Record{}}
 			var progress Progress
 			opt := Options{Target: adapter, Progress: func(p Progress) { progress = p }}
 			session, err := EnsureV2(dir, opt)
@@ -261,7 +263,11 @@ func TestSiblingConversion(t *testing.T) {
 				t.Fatal(info.Mode())
 			}
 			families := map[string]Record{}
+			var inline Record
 			for _, r := range adapter.seen {
+				if bytes.Equal(r.SourceKey, keys.EngramKey(ws, id)) {
+					inline = r
+				}
 				families[r.Family] = r
 			}
 			for _, name := range []string{"CoOccurrence", "DigestFlags", "EntityReverseIndex", "AffineVector", "FloatVector", "LegacyReceipt", "Entity", "Relationship", "mk_", "cap_"} {
@@ -282,7 +288,9 @@ func TestSiblingConversion(t *testing.T) {
 			if ver.Migration < 3 && (families["AdminUser"].Family == "" || families["VaultConfig"].Family == "") {
 				t.Fatal("auth collision")
 			}
-			inline := adapter.seen[string(keys.EngramKey(ws, id))]
+			if inline.Family != "Engram" {
+				t.Fatal("missing engram")
+			}
 			var e erf.Engram
 			must(t, msgpack.Unmarshal(inline.Fields[1], &e))
 			if e.Content != "payload" || len(e.Embedding) != 2 || len(inline.Fields) != 4 {
@@ -339,6 +347,8 @@ func TestInvalidInputs(t *testing.T) {
 		{"schema", []byte("\x2f\x02schema_version"), number(3)},
 		{"migration", []byte("\xffmig_ver"), number(8)},
 		{"snapshot", []byte("\x2f\x02snap_complete"), nil},
+		{"truncated cursor", []byte("\x2f\x02last_applied"), make([]byte, 11)},
+		{"extended counter", []byte("\x2f\x02seq_counter"), make([]byte, 12)},
 		{"credential", []byte{prefix.APIKey}, nil},
 		{"owner", keys.EngramKey([8]byte{4}, id), nil},
 	} {
@@ -371,5 +381,162 @@ func TestIndependentVerification(t *testing.T) {
 		if _, err = os.Stat(filepath.Join(dir, live)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("published corrupt stage")
 		}
+	}
+}
+
+func TestReplicaCursor(t *testing.T) {
+	const seq = uint64(1<<60 + 42)
+	cursor := binary.BigEndian.AppendUint32(number(seq), 0x12345678)
+	for _, tc := range []struct {
+		ver Version
+		key string
+	}{{Version{1, 4}, "\x19\x02last_app"}, {Version{2, 7}, "\x2f\x02last_applied"}} {
+		t.Run(fmt.Sprint(tc.ver), func(t *testing.T) {
+			dir := t.TempDir()
+			seed(t, dir, tc.ver, func(b *pebble.Batch) { must(t, b.Set([]byte(tc.key), cursor, nil)) })
+			adapter := &target{seen: []Record{}}
+			doc := Doctor{dir, adapter}
+			before, err := doc.Inspect()
+			must(t, err)
+			if before.V1Head != seq {
+				t.Fatalf("inspected v1 sequence %d, want %d", before.V1Head, seq)
+			}
+			s, err := EnsureV2(dir, Options{Target: adapter})
+			must(t, err)
+			state, err := readState(s.DB, adapter)
+			must(t, s.Close())
+			must(t, err)
+			info, err := doc.Inspect()
+			must(t, err)
+			if state.Import.Cutover != seq || info.V2.ActiveSeq != seq {
+				t.Fatalf("cutover %d, active %d", state.Import.Cutover, info.V2.ActiveSeq)
+			}
+			for _, r := range adapter.seen {
+				if string(r.SourceKey) == tc.key && r.Family == "ReplicationMetadata" && bytes.Equal(r.Fields[1], cursor) {
+					return
+				}
+			}
+			t.Fatal("missing checksummed cursor")
+		})
+	}
+}
+
+func TestContradictionMarkers(t *testing.T) {
+	dir := t.TempDir()
+	partner := [16]byte{9}
+	timestamp := number(uint64(stamp.UnixNano()))
+	seed(t, dir, Version{2, 7}, func(b *pebble.Batch) {
+		must(t, b.Set(keys.ContradictionKey(ws, 0, 0, id), partner[:], nil))
+		must(t, b.Set(keys.ContradictionKey(ws, 0, 0, partner), append(id[:], timestamp...), nil))
+	})
+	adapter := &target{seen: []Record{}}
+	s, err := EnsureV2(dir, Options{Target: adapter})
+	must(t, err)
+	must(t, s.Close())
+	found := 0
+	for _, r := range adapter.seen {
+		if r.Family != "Contradiction" {
+			continue
+		}
+		found++
+		if r.Disposition != Convert || !bytes.Equal(r.Vault, ws[:]) || len(r.Fields) != 5 {
+			t.Fatal(r)
+		}
+		if bytes.Equal(r.Fields[0], id[:]) {
+			if !bytes.Equal(r.Fields[1], partner[:]) || r.Fields[2] != nil {
+				t.Fatal(r)
+			}
+		} else if !bytes.Equal(r.Fields[0], partner[:]) || !bytes.Equal(r.Fields[1], id[:]) || !bytes.Equal(r.Fields[2], timestamp) {
+			t.Fatal(r)
+		}
+	}
+	if found != 2 {
+		t.Fatalf("converted %d markers, want 2", found)
+	}
+}
+
+func TestLegacyEntityVaults(t *testing.T) {
+	for _, format := range []string{"msgpack", "json"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			other := keys.VaultPrefix("beta")
+			a := keys.EntityNameHash("a")
+			entityKey := func(name string) []byte {
+				hash := keys.EntityNameHash(name)
+				return append([]byte{prefix.Entity}, hash[:]...)
+			}
+			redirects := map[string]string{"a": "", "alias": "a", "old": "alias", "cycle": "cycle", "indirect": "b"}
+			seed(t, dir, Version{1, 5}, func(b *pebble.Batch) {
+				must(t, b.Set(keys.VaultMetaKey(other), []byte("beta"), nil))
+				for i := range 1000 {
+					var otherID [16]byte
+					binary.BigEndian.PutUint64(otherID[:], uint64(i+1))
+					must(t, b.Set(keys.EntityReverseIndexKey(a, other, otherID), nil, nil))
+				}
+				for name, into := range redirects {
+					data := map[string]any{"name": name, "mention_count": int32(1200), "type": "person"}
+					if into != "" {
+						data["state"] = "merged"
+						data["merged_into"] = into
+					}
+					raw := packed(t, data)
+					if format == "json" {
+						raw = encoded(t, data)
+					}
+					must(t, b.Set(entityKey(name), raw, nil))
+				}
+			})
+			adapter := &target{seen: []Record{}}
+			s, err := EnsureV2(dir, Options{Target: adapter})
+			must(t, err)
+			must(t, s.Close())
+			vaults := map[string][][]byte{}
+			var cycle bool
+			for _, r := range adapter.seen {
+				if bytes.Equal(r.SourceKey, entityKey("cycle")) {
+					cycle = r.Disposition == UnresolvedLegacyRow
+					continue
+				}
+				if r.Family != "Entity" {
+					continue
+				}
+				var entity struct {
+					Name       string `msgpack:"name" json:"name"`
+					Type       string `msgpack:"type" json:"type"`
+					Count      int32  `msgpack:"mention_count" json:"mention_count"`
+					MergedInto string `msgpack:"merged_into" json:"merged_into"`
+				}
+				if format == "json" {
+					must(t, json.Unmarshal(r.Fields[1], &entity))
+				} else {
+					must(t, msgpack.Unmarshal(r.Fields[1], &entity))
+				}
+				want := int32(0)
+				if entity.Name == "a" {
+					want = 1
+					if bytes.Equal(r.Vault, other[:]) {
+						want = 1000
+					}
+				}
+				if entity.Count != want || entity.Type != "person" || entity.MergedInto != redirects[entity.Name] || !bytes.Equal(r.SourceKey, entityKey(entity.Name)) {
+					t.Fatalf("vault %x got %+v, want %d mentions", r.Vault, entity, want)
+				}
+				vaults[entity.Name] = append(vaults[entity.Name], r.Vault)
+			}
+			if !cycle {
+				t.Fatal("merge cycle not archived")
+			}
+			if got := vaults["indirect"]; len(got) != 1 || !bytes.Equal(got[0], ws[:]) {
+				t.Fatalf("lost redirect to relationship endpoint without primary record: %x", got)
+			}
+			wantVaults := [][]byte{ws[:], other[:]}
+			slices.SortFunc(wantVaults, bytes.Compare)
+			for _, name := range []string{"a", "alias", "old"} {
+				got := vaults[name]
+				if !slices.EqualFunc(got, wantVaults, bytes.Equal) {
+					t.Fatalf("%s vaults %x", name, got)
+				}
+			}
+		})
 	}
 }

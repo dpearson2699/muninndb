@@ -68,10 +68,10 @@ func sourceVersion(db pebble.Reader) (Version, uint64, error) {
 		if err != nil {
 			return err
 		}
-		if len(b) != 8 {
+		if len(b) != 8 && !(name == "last_applied" && len(b) == 12) {
 			return fmt.Errorf("invalid %s or incomplete snapshot", name)
 		}
-		n := binary.BigEndian.Uint64(b)
+		n := binary.BigEndian.Uint64(b[:8])
 		if old, ok := seen[name]; ok && old != n {
 			return fmt.Errorf("conflicting replication %s", name)
 		}
@@ -153,19 +153,19 @@ func (d decoder) indexOwners() error {
 			case p == prefix.VaultMeta && len(k) == 9:
 				return d.own(p, v, k[1:9])
 			case p == prefix.EntityReverseIndex && len(k) == 33:
-				return d.own(prefix.Entity, k[1:9], k[9:17])
+				return d.referenceEntity(k[1:9], k[9:17], 1)
 			case p == prefix.EntityEngramLink && len(k) == 33:
-				return d.own(prefix.Entity, k[25:], k[1:9])
+				return d.referenceEntity(k[25:], k[1:9], 0)
 			case p == prefix.Relationship:
 				a, b, ok := keys.RelationshipEndpoints(k)
 				if ok {
-					if err := d.own(prefix.Entity, a[:], k[1:9]); err != nil {
+					if err := d.referenceEntity(a[:], k[1:9], 0); err != nil {
 						return err
 					}
-					return d.own(prefix.Entity, b[:], k[1:9])
+					return d.referenceEntity(b[:], k[1:9], 0)
 				}
 			case len(k) == 33 && (p == prefix.RelEntityIndex || p == prefix.ProspectiveIntent):
-				return d.own(prefix.Entity, k[9:17], k[1:9])
+				return d.referenceEntity(k[9:17], k[1:9], 0)
 			}
 			return nil
 		})
@@ -193,6 +193,9 @@ func (d decoder) read(visit func(Record) error) error {
 	}
 	return scan(d.source, nil, nil, func(k, v []byte) error {
 		r := Record{SourceKey: bytes.Clone(k), SourceValue: bytes.Clone(v), Disposition: Convert}
+		if d.version.Migration < 6 && len(k) == 9 && k[0] == prefix.Entity {
+			return d.readLegacyEntity(r, visit)
+		}
 		if err := d.decode(&r); err != nil {
 			return fmt.Errorf("decode legacy family %x: %w", k[:min(len(k), 1)], err)
 		}
@@ -286,17 +289,11 @@ func (d decoder) decode(r *Record) error {
 	if p >= prefix.Capability && p <= prefix.VaultConfig {
 		return d.credential(r, p)
 	}
-	if p == prefix.DigestFlags || p == prefix.Entity && len(k) == 9 {
-		kind := prefix.Engram
-		if p == prefix.Entity {
-			if d.version.Migration >= 6 || !migrate.IsLegacyEntityRecord(k, v) {
-				return r.unresolved()
-			}
-			kind = prefix.Entity
-		} else if len(k) != 17 || len(v) != 1 {
+	if p == prefix.DigestFlags {
+		if len(k) != 17 || len(v) != 1 {
 			return r.unresolved()
 		}
-		owner, err := d.owner(kind, k[1:])
+		owner, err := d.owner(prefix.Engram, k[1:])
 		if err != nil {
 			return err
 		}
@@ -305,11 +302,7 @@ func (d decoder) decode(r *Record) error {
 		}
 		r.Vault = owner
 		r.Fields = [][]byte{k[1:], v}
-		if p == prefix.Entity {
-			r.Family = "Entity"
-		} else {
-			r.Family = "DigestFlags"
-		}
+		r.Family = "DigestFlags"
 		return nil
 	}
 	if len(k) < 9 {
@@ -401,10 +394,14 @@ func (d decoder) decode(r *Record) error {
 			return errors.New("invalid ownership record")
 		}
 	case prefix.Contradiction:
-		if len(k) != 31 || len(v) != 24 {
+		if len(k) != 31 || (len(v) != 16 && len(v) != 24) {
 			return r.unresolved()
 		}
-		r.Fields = [][]byte{k[15:], v[:16], v[16:], k[9:13], k[13:15]}
+		var detectedAt []byte
+		if len(v) == 24 {
+			detectedAt = v[16:]
+		}
+		r.Fields = [][]byte{k[15:], v[:16], detectedAt, k[9:13], k[13:15]}
 	case prefix.StateIndex:
 		if len(k) != 26 {
 			return r.unresolved()

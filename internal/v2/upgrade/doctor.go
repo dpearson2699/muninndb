@@ -16,7 +16,7 @@ type Doctor struct {
 type Inspection struct {
 	V1                                          *Version
 	V2                                          *Root
-	MigrationHead                               uint64
+	V1Head, MigrationHead                       uint64
 	LegacyBytes, V2Bytes, Reclaimable           uint64
 	MetadataChanged, Diverged, LosslessRollback bool
 }
@@ -37,7 +37,8 @@ func (d Doctor) Inspect() (Inspection, error) {
 			return result, err
 		}
 		err = g.source.read(func(db *pebble.DB) error {
-			version, _, err := sourceVersion(db)
+			version, head, err := sourceVersion(db)
+			result.V1Head = head
 			result.V1 = &version
 			return err
 		})
@@ -173,13 +174,14 @@ func (d Doctor) RemoveLegacyDB(confirmed bool) error {
 	if err != nil {
 		return err
 	}
-	moved := filepath.Join(quarantine, legacy)
-	if err = publish(g.source.path, moved); err != nil {
+	defer os.Remove(quarantine)
+	original := g.source.path
+	if err = g.source.move(filepath.Join(quarantine, legacy)); err != nil {
 		return err
 	}
 	if hasWAL {
 		if err = publish(wal, filepath.Join(quarantine, "wal")); err != nil {
-			return errors.Join(err, publish(moved, g.source.path))
+			return errors.Join(err, g.source.move(original))
 		}
 	}
 	if err = syncPath(quarantine); err != nil {
@@ -188,9 +190,7 @@ func (d Doctor) RemoveLegacyDB(confirmed bool) error {
 	if err = syncPath(d.Dir); err != nil {
 		return err
 	}
-	err = g.source.lock.Close()
-	g.source = nil
-	if err != nil {
+	if err = g.source.close(); err != nil {
 		return err
 	}
 	if err = os.RemoveAll(quarantine); err != nil {

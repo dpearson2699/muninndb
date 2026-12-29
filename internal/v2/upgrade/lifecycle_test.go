@@ -70,7 +70,7 @@ func TestStartupSafety(t *testing.T) {
 func TestSweepOnlyAbandonedStages(t *testing.T) {
 	dir := t.TempDir()
 	seed(t, dir, Version{2, 7}, nil)
-	dead := filepath.Join(dir, ".v2-import-2147483647-abc123")
+	dead := filepath.Join(dir, ".v2-import-2147483647-1")
 	active := filepath.Join(dir, fmt.Sprintf(".v2-import-%d-abc123", os.Getpid()))
 	wrong := filepath.Join(dir, ".v2-import-2147483647-do-not-delete")
 	link := filepath.Join(dir, ".v2-import-2147483647-def456")
@@ -245,7 +245,7 @@ func TestBackupBudget(t *testing.T) {
 	must(t, file.Truncate(20*gib))
 	must(t, file.Close())
 	root := filepath.Join(dir, backupRoot)
-	dead := filepath.Join(root, ".backup-2147483647-abcdef.staging")
+	dead := filepath.Join(root, ".backup-2147483647-2.staging")
 	active := filepath.Join(root, fmt.Sprintf(".backup-%d-abcdef.staging", os.Getpid()))
 	completed := filepath.Join(root, "completed")
 	for _, path := range []string{dead, active, completed} {
@@ -406,4 +406,111 @@ func TestDoctorRequiresHealthyMatchedPair(t *testing.T) {
 		_, err := os.Stat(filepath.Join(dir, name))
 		must(t, err)
 	}
+}
+
+func TestFreshStartupSidecars(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"muninn.log", "muninn.pid", "muninn.logdest", "config.yaml", "config.yml", "cluster.yaml", "cluster.yml", ".DS_Store"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0600))
+	}
+	must(t, os.Mkdir(filepath.Join(dir, "models"), 0700))
+	openClose(t, dir)
+	data, err := os.ReadFile(filepath.Join(dir, "muninn.log"))
+	must(t, err)
+	if string(data) != "keep" {
+		t.Fatal("changed startup log")
+	}
+}
+
+func TestFreshStartupRemnants(t *testing.T) {
+	for _, name := range []string{"auth_secret", "CURRENT", "LOCK", "MANIFEST-000001", "000001.sst", "000001.log", "000001.ldb", "unknown", "models", backupRoot, "config.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			if name == backupRoot || name == "config.yaml" {
+				must(t, os.Mkdir(path, 0700))
+			} else {
+				must(t, os.WriteFile(path, nil, 0600))
+			}
+			if s, err := EnsureV2(dir, Options{Target: &target{}}); err == nil {
+				s.Close()
+				t.Fatal("initialized over remnant")
+			}
+			if _, err := os.Stat(filepath.Join(dir, live)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("published v2")
+			}
+		})
+	}
+}
+
+func TestTrialRequiresTargetAndPreparation(t *testing.T) {
+	for _, missing := range []string{"target", "prepare"} {
+		t.Run(missing, func(t *testing.T) {
+			dir := t.TempDir()
+			opt := Options{Target: &target{}}
+			prepare := func(pebble.Reader) error { return nil }
+			if missing == "target" {
+				opt.Target = nil
+			} else {
+				prepare = nil
+			}
+			if err := RunTrial(dir, Update{"trial", "old", "new"}, opt, 0, prepare); err == nil {
+				t.Fatal("accepted incomplete trial")
+			}
+			entries, err := os.ReadDir(dir)
+			must(t, err)
+			if len(entries) != 0 {
+				t.Fatalf("mutated directory: %v", entries)
+			}
+		})
+	}
+}
+
+func TestWindowsDirectorySyncDenied(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	must(t, err)
+	defer dir.Close()
+	file, err := os.CreateTemp(t.TempDir(), "file")
+	must(t, err)
+	defer file.Close()
+	denied := &os.PathError{Op: "sync", Path: dir.Name(), Err: os.ErrPermission}
+	if !windowsDirectorySyncDenied(dir, denied) || windowsDirectorySyncDenied(file, denied) || windowsDirectorySyncDenied(dir, os.ErrInvalid) {
+		t.Fatal("only a denied directory flush may be ignored")
+	}
+}
+
+func TestQuarantineReacquiresLock(t *testing.T) {
+	dir := t.TempDir()
+	seed(t, dir, Version{2, 7}, nil)
+	g, err := exclusive(dir)
+	must(t, err)
+	defer g.close()
+	must(t, g.hold(legacy))
+	original := g.source.path
+	moved := filepath.Join(dir, "quarantined")
+	assertLocked := func(path string) {
+		t.Helper()
+		if other, err := freeze(path); err == nil {
+			other.close()
+			t.Fatalf("child lock lost at %s", path)
+		}
+		if other, err := exclusive(dir); err == nil {
+			other.close()
+			t.Fatal("outer lock lost")
+		}
+		must(t, g.source.read(func(db *pebble.DB) error {
+			_, _, err := sourceVersion(db)
+			return err
+		}))
+	}
+	must(t, os.Mkdir(moved, 0700))
+	if err := g.source.moveUnlocked(moved); err == nil {
+		t.Fatal("overwrote quarantine")
+	}
+	assertLocked(original)
+	must(t, os.Remove(moved))
+	must(t, g.source.moveUnlocked(moved))
+	assertLocked(moved)
+	must(t, g.source.moveUnlocked(original))
+	assertLocked(original)
 }

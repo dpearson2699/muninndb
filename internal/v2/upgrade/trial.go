@@ -98,12 +98,13 @@ func (g *guard) restore(b backup) error {
 	if err != nil {
 		return err
 	}
+	var current *frozen
 	if exists {
-		f, err := freeze(dst)
+		current, err = freeze(dst)
 		if err != nil {
 			return err
 		}
-		defer f.lock.Close()
+		defer current.close()
 	}
 	var saved backup
 	err = readJSON(marker, &saved)
@@ -134,7 +135,8 @@ func (g *guard) restore(b backup) error {
 			if err != nil {
 				return err
 			}
-			if err = publish(dst, filepath.Join(quarantine, live)); err != nil {
+			defer os.Remove(quarantine)
+			if err = current.move(filepath.Join(quarantine, live)); err != nil {
 				return err
 			}
 			if err = syncPath(quarantine); err != nil {
@@ -161,6 +163,9 @@ func (g *guard) restore(b backup) error {
 }
 
 func RunTrial(dir string, u Update, opt Options, workspace uint64, prepare func(pebble.Reader) error) error {
+	if opt.Target == nil || prepare == nil {
+		return errors.New("trial requires a v2 target and preparation function")
+	}
 	g, err := exclusive(dir)
 	if err != nil {
 		return err

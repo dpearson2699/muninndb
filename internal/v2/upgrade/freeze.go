@@ -82,6 +82,51 @@ func freeze(path string) (*frozen, error) {
 	return &frozen{path, lock}, nil
 }
 
+func (f *frozen) close() error {
+	if f.lock == nil {
+		return nil
+	}
+	err := f.lock.Close()
+	f.lock = nil
+	return err
+}
+
+func (f *frozen) rename(to string) error {
+	if err := publish(f.path, to); err != nil {
+		return err
+	}
+	f.path = to
+	return nil
+}
+
+func (f *frozen) moveUnlocked(to string) error {
+	dir, err := os.Open(f.path)
+	if err != nil {
+		return err
+	}
+	before, err := dir.Stat()
+	if err = errors.Join(err, dir.Close()); err != nil {
+		return err
+	}
+	if err = f.close(); err != nil {
+		return err
+	}
+	moveErr := f.rename(to)
+	current, err := freeze(f.path)
+	if err != nil {
+		return errors.Join(moveErr, err)
+	}
+	f.lock = current.lock
+	after, err := os.Lstat(f.path)
+	if err != nil {
+		return errors.Join(moveErr, err)
+	}
+	if !os.SameFile(before, after) {
+		return errors.Join(moveErr, errors.New("database directory replaced during quarantine"))
+	}
+	return moveErr
+}
+
 func (f *frozen) open(readOnly bool) (*pebble.DB, error) {
 	return pebble.Open(f.path, &pebble.Options{ReadOnly: readOnly, ErrorIfNotExists: true, Lock: f.lock})
 }
@@ -118,10 +163,10 @@ func exclusive(dir string) (*guard, error) {
 func (g *guard) close() error {
 	var err error
 	if g.target != nil {
-		err = g.target.lock.Close()
+		err = g.target.close()
 	}
 	if g.source != nil {
-		err = errors.Join(err, g.source.lock.Close())
+		err = errors.Join(err, g.source.close())
 	}
 	return errors.Join(err, g.outer.Close())
 }

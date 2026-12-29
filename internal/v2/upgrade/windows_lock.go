@@ -80,3 +80,5 @@ func freeBytes(path string) (uint64, error) {
 	err = windows.GetDiskFreeSpaceEx(p, &n, nil, nil)
 	return n, err
 }
+
+func (f *frozen) move(to string) error { return f.moveUnlocked(to) }

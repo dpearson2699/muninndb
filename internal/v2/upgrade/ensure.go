@@ -129,6 +129,16 @@ func EnsureV2(dir string, opt Options) (*Session, error) {
 	return &Session{db, g.source != nil, g}, nil
 }
 
+func startupSidecar(entry os.DirEntry) bool {
+	switch entry.Name() {
+	case "models":
+		return entry.IsDir()
+	case outer, "muninn.log", "muninn.pid", "muninn.logdest", "config.yaml", "config.yml", "cluster.yaml", "cluster.yml", ".DS_Store":
+		return entry.Type().IsRegular()
+	}
+	return false
+}
+
 func (g *guard) ensure(opt Options) (state, error) {
 	var zero state
 	if err := g.resume(); err != nil {
@@ -167,8 +177,8 @@ func (g *guard) ensure(opt Options) (state, error) {
 				return zero, err
 			}
 			for _, e := range entries {
-				if e.Name() != outer {
-					return zero, errors.New("refusing fresh initialization in nonempty directory")
+				if !startupSidecar(e) {
+					return zero, fmt.Errorf("refusing fresh initialization with unexpected entry %q", e.Name())
 				}
 			}
 		}

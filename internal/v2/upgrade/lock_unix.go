@@ -71,3 +71,5 @@ func freeBytes(path string) (uint64, error) {
 	}
 	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
 }
+
+func (f *frozen) move(to string) error { return f.rename(to) }
