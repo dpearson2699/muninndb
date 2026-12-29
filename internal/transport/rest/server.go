@@ -406,6 +406,10 @@ func (s *Server) Handler() http.Handler {
 	return s.server.Handler
 }
 
+func (s *Server) SetAdminLoginHandler(login http.HandlerFunc) {
+	s.mux.HandleFunc("POST /api/auth/login", s.withPublicMiddleware(login))
+}
+
 // SetCoordinator wires in the cluster coordinator. Pass nil to disable cluster endpoints.
 // Must be called before Serve.
 func (s *Server) SetCoordinator(coord Coordinator) {
@@ -1232,7 +1236,7 @@ func (s *Server) sendError(r *http.Request, w http.ResponseWriter, statusCode in
 	w.WriteHeader(statusCode)
 
 	displayMsg := message
-	if statusCode >= 500 {
+	if statusCode >= 500 && !(statusCode == http.StatusServiceUnavailable && code == ErrShardUnavailable && message == ErrClusterUnavailable.Error()) {
 		slog.Error("rest: internal error", "code", code, "message", message, "status", statusCode)
 		displayMsg = "an internal error occurred"
 	}

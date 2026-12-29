@@ -604,7 +604,7 @@ func (s *Store) stageBaseline(ctx context.Context, fence RoleFence) (Replication
 	if entryCount == 0 && fence.Role == RoleUnknown && pinnedRoot.seq == 0 {
 		return ReplicationPosition{}, nil
 	}
-	if entryCount == 0 {
+	if entryCount == 0 && fence.Role != RoleUnknown {
 		return ReplicationPosition{}, ErrInvalidRequest
 	}
 	var kvSum [32]byte
@@ -1969,7 +1969,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		return len(envelopes)
 	}
 	auth := s.roleFence
-	if auth.Role == RoleUnknown || !local && auth.Role != RoleStandalone && !s.leaderAuthorityValid(auth) {
+	if !local && auth.Role != RoleStandalone && !s.leaderAuthorityValid(auth) {
 		s.failBatch(envelopes, ErrNotLeader)
 		return len(envelopes)
 	}

@@ -26,13 +26,14 @@ const (
 var errDaemonExitedEarly = errors.New("daemon exited before becoming ready")
 
 type healthProbeResult struct {
-	ready     bool
-	migrating bool
-	status    string
-	phase     string
-	pid       int
-	bootNonce string
-	validJSON bool
+	ready            bool
+	migrating        bool
+	status           string
+	phase            string
+	pid              int
+	bootNonce        string
+	validJSON        bool
+	formationTimeout time.Duration
 }
 
 type daemonReadyOptions struct {
@@ -71,10 +72,11 @@ func probeDaemonHealthOnce(ctx context.Context, u string, insecure bool) (health
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var payload struct {
-		Status    string `json:"status"`
-		Phase     string `json:"phase"`
-		PID       int    `json:"pid"`
-		BootNonce string `json:"boot_nonce"`
+		Status           string `json:"status"`
+		Phase            string `json:"phase"`
+		PID              int    `json:"pid"`
+		BootNonce        string `json:"boot_nonce"`
+		FormationSeconds int64  `json:"formation_timeout_seconds"`
 	}
 	if len(body) == 0 || json.Unmarshal(body, &payload) != nil || strings.TrimSpace(payload.Status) == "" {
 		return healthProbeResult{}, nil
@@ -84,11 +86,12 @@ func probeDaemonHealthOnce(ctx context.Context, u string, insecure bool) (health
 		return healthProbeResult{}, nil
 	}
 	res := healthProbeResult{
-		status:    status,
-		phase:     payload.Phase,
-		pid:       payload.PID,
-		bootNonce: payload.BootNonce,
-		validJSON: true,
+		status:           status,
+		phase:            payload.Phase,
+		pid:              payload.PID,
+		bootNonce:        payload.BootNonce,
+		validJSON:        true,
+		formationTimeout: time.Duration(payload.FormationSeconds) * time.Second,
 	}
 	switch status {
 	case "migrating":
@@ -130,6 +133,7 @@ func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-c
 	}
 	deadline := time.Now().Add(opts.startupTimeout)
 	migrating := false
+	forming := false
 	lastPhase := ""
 	exited := func(err error) error {
 		if err != nil {
@@ -183,6 +187,11 @@ func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-c
 			}
 			if res.status == "failed" || res.status == "error" {
 				return fmt.Errorf("daemon reported %s during startup", res.status)
+			}
+			if res.phase == "cluster_formation" && !forming {
+				forming = true
+				migrating = false
+				deadline = time.Now().Add(max(35*time.Second, res.formationTimeout+10*time.Second))
 			}
 			if res.migrating {
 				if !migrating {

@@ -102,7 +102,8 @@ type Node struct {
 	log                      LogStore
 	sessions                 sync.Map
 	serial                   chan struct{}
-	campaigning, pulling     atomic.Bool
+	campaigning              atomic.Bool
+	pulling                  chan struct{}
 	state                    State
 	failed                   bool
 	grantUntil, restartUntil time.Duration
@@ -156,7 +157,7 @@ func New(c Config, clock Clock, store StateStore, sink StorageSink, log LogStore
 	if s.HistoryID != c.HistoryID || s.BarrierID != (Digest{}) && s.BarrierID != policy || s.LeaderTerm > s.Term || s.LeaderID != "" && !members[s.LeaderID].candidate() || s.VotedFor != "" && !members[s.VotedFor].candidate() {
 		return nil, ErrBarrier
 	}
-	n := &Node{cfg: c, members: members, policy: policy, voters: voters, clock: clock, transport: transport, store: store, sink: sink, log: log, state: s, serial: make(chan struct{}, 1), paused: true}
+	n := &Node{cfg: c, members: members, policy: policy, voters: voters, clock: clock, transport: transport, store: store, sink: sink, log: log, state: s, serial: make(chan struct{}, 1), pulling: make(chan struct{}, 1), paused: true}
 	if s.Term != 0 {
 		n.restartUntil = deadline(clock.Mono(), c.GrantDuration)
 	}

@@ -215,17 +215,17 @@ func (s *Server) handleAdminClusterAddNode(w http.ResponseWriter, r *http.Reques
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "addr is required")
 		return
 	}
+	members, ok := s.coordinator.(dynamicMembership)
+	if !ok {
+		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
+		return
+	}
 	tm := s.joinTokenManager()
 	if tm != nil {
 		if err := tm.Validate(req.Token); err != nil {
 			s.sendError(r, w, http.StatusUnauthorized, ErrAuthFailed, fmt.Sprintf("token: %v", err))
 			return
 		}
-	}
-	members, ok := s.coordinator.(dynamicMembership)
-	if !ok {
-		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
-		return
 	}
 	members.ConnManager().AddPeer("pending-"+req.Addr, req.Addr)
 	s.EmitAudit(r, "cluster.node_add", "system", req.Addr, "ok", nil)
@@ -371,6 +371,9 @@ func (s *Server) handleAdminClusterSettings(w http.ResponseWriter, r *http.Reque
 		if req.ReconcileHeal != nil {
 			members.SetReconcileOnHeal(*req.ReconcileHeal)
 		}
+	} else if s.coordinator != nil {
+		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, "protocol 3 does not support live settings changes")
+		return
 	}
 	if err := s.applyAndPersistSettings(req); err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, fmt.Sprintf("persist settings: %v", err))

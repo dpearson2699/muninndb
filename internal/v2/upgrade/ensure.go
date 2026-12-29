@@ -158,9 +158,9 @@ func EnsureV2(dir string, opt Options) (*Session, error) {
 
 func startupSidecar(entry os.DirEntry) bool {
 	switch entry.Name() {
-	case "models":
+	case "models", "cluster-tls":
 		return entry.IsDir()
-	case outer, "muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
+	case outer, "auth_secret", "muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
 		"muninn.yaml", "muninn.yml", "config.yaml", "config.yml",
 		"node-identity", "cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store":
 		return entry.Type().IsRegular()

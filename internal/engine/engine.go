@@ -1858,7 +1858,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// S3: an explicit req.ReadOnly (already the effective value computed by the
 	// MCP/REST/gRPC handler — credential-observe OR request read_only) also
 	// forces this; it can only ADD read-only-ness, never remove it.
-	actReq.ReadOnly = auth.ObserveFromContext(ctx) || req.ReadOnly
+	actReq.ReadOnly = auth.ObserveFromContext(ctx) || req.ReadOnly || e.isFollower()
 
 	// A read-only recall must not stamp L1 cache recency on ANY engram it
 	// reads — phase 6, entity-boost injection, supersession, version-head and

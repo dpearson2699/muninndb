@@ -511,7 +511,7 @@ func TestClusterDisable_ServerError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	rc := runClusterDisable([]string{"--addr", server.URL, "--yes"})
+	rc := runClusterDisable([]string{"--addr", server.URL, "--yes"}, func(string) error { return nil })
 	if rc != 1 {
 		t.Errorf("expected exit code 1 on server error, got %d", rc)
 	}

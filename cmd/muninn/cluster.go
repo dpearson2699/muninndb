@@ -31,33 +31,24 @@ func runCluster(args []string) {
 	sub := remaining[0]
 	subArgs := remaining[1:]
 
+	login := func(addr string) error {
+		return authenticateAdminAt(addr, username, password, prompted)
+	}
 	switch sub {
 	case "info":
 		runClusterInfo(subArgs)
 	case "status":
 		runClusterStatus(subArgs)
 	case "failover":
-		runClusterFailover(subArgs, func() error { return authenticateAdmin(username, password, prompted) })
+		runClusterFailover(subArgs, login)
 	case "add-node":
 		runClusterAddNode(subArgs)
 	case "remove-node":
 		runClusterRemoveNode(subArgs)
 	case "enable":
-		if err := authenticateAdmin(username, password, prompted); err != nil {
-			fmt.Fprintf(os.Stderr, "Authentication failed: %v\n", err)
-			fmt.Fprintln(os.Stderr, "Is muninn running? Try: muninn status")
-			osExit(1)
-			return
-		}
-		osExit(runClusterEnable(subArgs))
+		osExit(runClusterEnable(subArgs, login))
 	case "disable":
-		if err := authenticateAdmin(username, password, prompted); err != nil {
-			fmt.Fprintf(os.Stderr, "Authentication failed: %v\n", err)
-			fmt.Fprintln(os.Stderr, "Is muninn running? Try: muninn status")
-			osExit(1)
-			return
-		}
-		osExit(runClusterDisable(subArgs))
+		osExit(runClusterDisable(subArgs, login))
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown cluster subcommand: %q\n", sub)
 		printClusterHelp()
@@ -235,7 +226,7 @@ func runClusterStatus(args []string) {
 }
 
 // runClusterFailover triggers a manual failover/election.
-func runClusterFailover(args []string, login func() error) {
+func runClusterFailover(args []string, login func(string) error) {
 	fs := flag.NewFlagSet("cluster failover", flag.ContinueOnError)
 	addr := fs.String("addr", clusterAddrDefault(), "Server address")
 	yes := fs.Bool("yes", false, "Skip confirmation prompt")
@@ -256,7 +247,7 @@ func runClusterFailover(args []string, login func() error) {
 	}
 
 	if *target != "" {
-		if err := login(); err != nil {
+		if err := login(*addr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			osExit(1)
 			return
@@ -325,7 +316,7 @@ func runClusterRemoveNode(args []string) {
 }
 
 // runClusterEnable enables cluster mode on a running node via the admin API.
-func runClusterEnable(args []string) int {
+func runClusterEnable(args []string, login func(string) error) int {
 	fs := flag.NewFlagSet("cluster enable", flag.ContinueOnError)
 	addr := fs.String("addr", clusterAddrDefault(), "MuninnDB admin address")
 	role := fs.String("role", "primary", "Node role: primary|replica|sentinel|observer")
@@ -377,6 +368,10 @@ func runClusterEnable(args []string) int {
 		return 1
 	}
 
+	if err := login(*addr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	body, err := httpPostJSON(*addr+"/api/admin/cluster/enable", data)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -399,7 +394,7 @@ func runClusterEnable(args []string) int {
 }
 
 // runClusterDisable disables cluster mode on a running node via the admin API.
-func runClusterDisable(args []string) int {
+func runClusterDisable(args []string, login func(string) error) int {
 	fs := flag.NewFlagSet("cluster disable", flag.ContinueOnError)
 	addr := fs.String("addr", clusterAddrDefault(), "MuninnDB admin address")
 	yes := fs.Bool("yes", false, "Skip confirmation prompt")
@@ -417,6 +412,10 @@ func runClusterDisable(args []string) int {
 		}
 	}
 
+	if err := login(*addr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if _, err := httpPostJSON(*addr+"/api/admin/cluster/disable", nil); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

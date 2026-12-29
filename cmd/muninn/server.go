@@ -20,6 +20,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1343,7 +1344,7 @@ func runServer() {
 	defer bound.CloseAll()
 
 	bootNonce := os.Getenv("MUNINN_BOOT_NONCE")
-	setStartupPhase, stopStartupProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), clientTLS, os.Getpid(), bootNonce)
+	setStartupPhase, stopStartupProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), clientTLS, os.Getpid(), bootNonce, coordinator.formationTimeout())
 	defer func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
 		stopStartupProbes(stopCtx)
@@ -1354,10 +1355,13 @@ func runServer() {
 	if coordinator != nil {
 		target = upgrade.NewClusterTarget(coordinator.dataset, coordinator.history)
 	}
-	session, err := upgrade.EnsureV2(*dataDir, upgrade.Options{Target: target})
+	session, err := upgrade.EnsureV2(*dataDir, upgrade.Options{Target: target, Progress: func(p upgrade.Progress) { setStartupPhase("migrating", p.Phase) }})
 	if err != nil {
 		slog.Error("upgrade database", "err", err)
 		os.Exit(1)
+	}
+	if session.Coexists {
+		slog.Info("legacy database retained; after verification run muninn doctor remove-legacy-db")
 	}
 	setStartupPhase("initializing", "subsystems")
 	clock := policy.NewSystemClock()
@@ -1382,10 +1386,12 @@ func runServer() {
 	store := v2bridge.New(rt, clock)
 	authStore := auth.NewV2Store(rt, clock)
 	if coordinator != nil {
+		setStartupPhase("initializing", "cluster_formation")
 		if err := coordinator.start(rt, bound.Take("cluster")); err != nil {
 			slog.Error("start cluster", "err", err)
 			os.Exit(1)
 		}
+		setStartupPhase("initializing", "subsystems")
 	}
 	secretPath := filepath.Join(*dataDir, "auth_secret")
 	var sessionSecret []byte
@@ -1503,13 +1509,6 @@ func runServer() {
 	// Signal handling context — created early so workers can inherit it for graceful shutdown.
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Create cognitive workers with storage adapters
-	hebbianWorkerImpl := cognitive.NewHebbianWorker(cognitive.NewHebbianStoreAdapter(store))
-	contradictWorkerImpl := cognitive.NewContradictWorker(cognitive.NewContradictStoreAdapter(store))
-	confidenceWorkerImpl := cognitive.NewConfidenceWorker(cognitive.NewConfidenceStoreAdapter(store))
-
-	// Create PAS transition worker, wiring it to the TransitionCache.
-	transitionWorkerImpl := cognitive.NewTransitionWorker(ctx)
 	actEngine.SetTransitionStore(store.TransitionCache())
 
 	// Write-time twin check (COG-36): off | shadow | 1, default off. An
@@ -1540,9 +1539,6 @@ func runServer() {
 		FTSIndex:         ftsIndex,
 		ActivationEngine: actEngine,
 		TriggerSystem:    trigSystem,
-		HebbianWorker:    hebbianWorkerImpl,
-		ContradictWorker: contradictWorkerImpl.Worker,
-		ConfidenceWorker: confidenceWorkerImpl.Worker,
 		Embedder:         embedder,
 		HNSWRegistry:     hnswRegistry,
 		EmbedModelName:   embedInfo.Model,
@@ -1553,8 +1549,6 @@ func runServer() {
 		ReplicaProbe:  replicaProbe,
 		WriteGate:     clusterWriteGate,
 	})
-
-	eng.SetTransitionWorker(transitionWorkerImpl)
 
 	latTracker := latency.New()
 	eng.SetLatencyTracker(latTracker)
@@ -1680,19 +1674,6 @@ func runServer() {
 	}
 	trigSystem.Start(ctx)
 
-	// Start cognitive workers.
-	// HebbianWorker auto-starts its own goroutine in NewHebbianWorker; do NOT call Run again.
-	contradictDone := make(chan struct{})
-	go func() {
-		defer close(contradictDone)
-		_ = contradictWorkerImpl.Worker.Run(ctx)
-	}()
-	confidenceDone := make(chan struct{})
-	go func() {
-		defer close(confidenceDone)
-		_ = confidenceWorkerImpl.Worker.Run(ctx)
-	}()
-
 	// Start retroactive embed processor if a real embedder is configured.
 	// It runs continuously, picking up newly written engrams via Notify() or its poll ticker.
 	var retroProcessor *plugin.RetroactiveProcessor
@@ -1712,9 +1693,6 @@ func runServer() {
 		}
 
 		retroProcessor.Start(ctx)
-		if coordinator != nil && coordinator.IsLeader() {
-			retroProcessor.Notify()
-		}
 		slog.Info("retroactive embed processor started")
 	}
 
@@ -1728,22 +1706,7 @@ func runServer() {
 		}
 
 		enrichProcessor.Start(ctx)
-		if coordinator != nil && coordinator.IsLeader() {
-			enrichProcessor.Notify()
-		}
 		slog.Info("retroactive enrich processor started")
-	}
-
-	// Wire engine → processors: chain Notify calls so every Write wakes all active workers.
-	switch {
-	case retroProcessor != nil && enrichProcessor != nil:
-		embedNotify := retroProcessor.Notify
-		enrichNotify := enrichProcessor.Notify
-		eng.SetOnWrite(func() { embedNotify(); enrichNotify() })
-	case retroProcessor != nil:
-		eng.SetOnWrite(retroProcessor.Notify)
-	case enrichProcessor != nil:
-		eng.SetOnWrite(enrichProcessor.Notify)
 	}
 
 	// Register every active processor with the engine. ClearVault uses this
@@ -1757,6 +1720,26 @@ func runServer() {
 		activeRetroProcs = append(activeRetroProcs, enrichProcessor)
 	}
 	eng.SetRetroactiveProcessors(activeRetroProcs...)
+	cognition := daemonCognition{engine: eng, store: store, processors: activeRetroProcs}
+	if len(activeRetroProcs) > 0 {
+		eng.SetOnWrite(cognition.notify)
+	}
+	if coordinator == nil {
+		cognition.setLeader(true)
+	} else {
+		coordinator.setCognition(&cognition)
+	}
+
+	uiSrv, err := ui.NewServer(webFS, restWrapper, restServer.Handler(), authStore, sessionSecret, ring, clientTLS, corsOrigins)
+	if err != nil {
+		slog.Error("create ui server", "err", err)
+		os.Exit(1)
+	}
+	uiSrv.SetStreamRegistry(streamRegistry)
+	if auditLogger != nil {
+		uiSrv.SetAuditLogger(auditLogger)
+	}
+	restServer.SetAdminLoginHandler(uiSrv.ServeHTTP)
 
 	probeStopCtx, probeStopCancel := context.WithTimeout(context.Background(), time.Second)
 	stopStartupProbes(probeStopCtx)
@@ -1797,15 +1780,6 @@ func runServer() {
 		}
 	}()
 
-	uiSrv, err := ui.NewServer(webFS, restWrapper, restServer.Handler(), authStore, sessionSecret, ring, clientTLS, corsOrigins)
-	if err != nil {
-		slog.Error("create ui server", "err", err)
-		os.Exit(1)
-	}
-	uiSrv.SetStreamRegistry(streamRegistry)
-	if auditLogger != nil {
-		uiSrv.SetAuditLogger(auditLogger)
-	}
 	if err := uiSrv.StartListener(ctx, uiLn); err != nil {
 		slog.Error("start ui server", "err", err)
 		os.Exit(1)
@@ -1851,6 +1825,9 @@ func runServer() {
 	}
 
 	slog.Info("shutting down")
+	if coordinator != nil {
+		coordinator.setCognition(nil)
+	}
 	transports := []transportShutdown{
 		{name: "mbp", shutdown: mbpServer.Shutdown, forceClose: mbpServer.Close},
 		{name: "rest", shutdown: restServer.Shutdown, forceClose: restServer.Close},
@@ -1866,22 +1843,17 @@ func runServer() {
 		})
 	}
 	var bgWorkers []namedStop
-	if embedPlugin != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "embed_plugin", stop: embedPlugin.Close})
-	}
 	if retroProcessor != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "retro_embed", stop: func() error { retroProcessor.Stop(); return nil }})
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_embed", stop: func() error { retroProcessor.Stop(); return embedPlugin.Close() }})
 	}
 	if enrichProcessor != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "retro_enrich", stop: func() error { enrichProcessor.Stop(); return nil }})
-	}
-	if enrichPlugin != nil {
-		if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
-			bgWorkers = append(bgWorkers, namedStop{name: "enrich_plugin", stop: closer.Close})
-		}
-	}
-	if coordinator != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "cluster_coordinator", stop: coordinator.Stop})
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_enrich", stop: func() error {
+			enrichProcessor.Stop()
+			if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
+				return closer.Close()
+			}
+			return nil
+		}})
 	}
 	if backupDone != nil {
 		bgWorkers = append(bgWorkers, namedStop{
@@ -1899,13 +1871,18 @@ func runServer() {
 		transports:        transports,
 		backgroundWorkers: bgWorkers,
 		stopEngine:        eng.Stop,
-		cognitiveWorkers: []namedStop{
-			{name: "hebbian", stop: func() error { hebbianWorkerImpl.Stop(); return nil }},
-			{name: "transition", stop: func() error { transitionWorkerImpl.Stop(); return nil }},
-			{name: "contradict", stop: func() error { <-contradictDone; return nil }},
-			{name: "confidence", stop: func() error { <-confidenceDone; return nil }},
+		cognitiveWorkers: []namedStop{{name: "cognition", stop: func() error {
+			cognition.setLeader(false)
+			return nil
+		}}},
+		closeStore: func() error {
+			var clusterErr error
+			if coordinator != nil {
+				store.TransitionCache().Close()
+				clusterErr = coordinator.Stop()
+			}
+			return errors.Join(clusterErr, store.Close(), session.Close())
 		},
-		closeStore: func() error { return errors.Join(store.Close(), session.Close()) },
 	}
 	if auditLogger != nil {
 		plan.closeAudit = auditLogger.Close
@@ -1919,4 +1896,47 @@ func runServer() {
 	} else {
 		slog.Info("shutdown complete")
 	}
+}
+
+type daemonCognition struct {
+	engine     *engine.Engine
+	store      *v2bridge.Store
+	processors []*plugin.RetroactiveProcessor
+	stop       func()
+}
+
+func (d *daemonCognition) notify() {
+	for _, p := range d.processors {
+		p.Notify()
+	}
+}
+
+func (d *daemonCognition) setLeader(leader bool) {
+	if leader == (d.stop != nil) {
+		return
+	}
+	if !leader {
+		d.stop()
+		d.stop = nil
+		return
+	}
+	eng, store := d.engine, d.store
+	ctx, cancel := context.WithCancel(context.Background())
+	hebbian := cognitive.NewHebbianWorker(cognitive.NewHebbianStoreAdapter(store))
+	contradict := cognitive.NewContradictWorker(cognitive.NewContradictStoreAdapter(store))
+	confidence := cognitive.NewConfidenceWorker(cognitive.NewConfidenceStoreAdapter(store))
+	transition := cognitive.NewTransitionWorker(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = contradict.Worker.Run(ctx) })
+	wg.Go(func() { _ = confidence.Worker.Run(ctx) })
+	eng.SetTransitionWorker(transition)
+	eng.SetCognitiveWorkers(hebbian, contradict.Worker, confidence.Worker)
+	d.stop = func() {
+		eng.ClearCognitiveWorkers()
+		cancel()
+		hebbian.Stop()
+		transition.Stop()
+		wg.Wait()
+	}
+	d.notify()
 }

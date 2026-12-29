@@ -4,10 +4,11 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
-var ErrClusterUnavailable = errors.New("cluster has no healthy write authority")
+var ErrClusterUnavailable = app.ErrClusterUnavailable
 
 // StatusNotCortex is the HTTP status for a write that reached a node which is
 // not the cluster Cortex.
@@ -62,7 +63,7 @@ func (s *Server) withCortexWrite(h http.HandlerFunc) http.HandlerFunc {
 // when the error carries one.
 func (s *Server) sendNotCortex(r *http.Request, w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrClusterUnavailable) {
-		s.sendError(r, w, http.StatusServiceUnavailable, ErrShardUnavailable, err.Error())
+		s.sendAppError(r, w, ErrClusterUnavailable)
 		return
 	}
 	var nle *mbp.NotLeaderError

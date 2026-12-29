@@ -39,6 +39,8 @@ type daemonCluster struct {
 	mu               sync.RWMutex
 	peers            map[string]replication.State
 	sampled          time.Time
+	roleMu           sync.Mutex
+	cognition        *daemonCognition
 }
 
 func configureCluster(cfg config.ClusterConfig) (*daemonCluster, error) {
@@ -107,6 +109,13 @@ func (c *daemonCluster) configureRuntime(cfg *runtime.Config, dir string) error 
 	return nil
 }
 
+func (c *daemonCluster) formationTimeout() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return max(30*time.Second, 3*c.node.GrantDuration)
+}
+
 func (c *daemonCluster) start(rt *runtime.Runtime, ln net.Listener) error {
 	c.rt = rt
 	c.wire = rt.Replication.Wire
@@ -122,7 +131,7 @@ func (c *daemonCluster) start(rt *runtime.Runtime, ln net.Listener) error {
 	})
 	ready := make(chan struct{})
 	c.wg.Go(func() { c.run(ctx, ready) })
-	timeout := time.NewTimer(max(30*time.Second, 3*c.node.GrantDuration))
+	timeout := time.NewTimer(c.formationTimeout())
 	defer timeout.Stop()
 	select {
 	case <-ready:
@@ -134,16 +143,77 @@ func (c *daemonCluster) start(rt *runtime.Runtime, ln net.Listener) error {
 	}
 }
 
+func (c *daemonCluster) setCognition(d *daemonCognition) {
+	c.roleMu.Lock()
+	defer c.roleMu.Unlock()
+	c.cognition = d
+	if d != nil {
+		d.setLeader(!c.IsFollower())
+	}
+}
+
+func (c *daemonCluster) updateRole() {
+	c.roleMu.Lock()
+	defer c.roleMu.Unlock()
+	if c.cognition != nil {
+		c.cognition.setLeader(!c.IsFollower())
+	}
+}
+
+func (c *daemonCluster) drainCognition(ctx context.Context) error {
+	c.roleMu.Lock()
+	defer c.roleMu.Unlock()
+	if !c.IsLeader() {
+		return replication.ErrFenced
+	}
+	if c.cognition == nil {
+		return nil
+	}
+	c.cognition.setLeader(false)
+	return c.cognition.store.TransitionCache().Flush(ctx)
+}
+
+func (c *daemonCluster) waitForFollowers(ctx context.Context) error {
+	for c.IsLeader() {
+		peers, err := c.wire.Node.Peers()
+		if err != nil {
+			return err
+		}
+		caughtUp := true
+		for _, peer := range peers {
+			if peer.Lag > 0 {
+				caughtUp = false
+				break
+			}
+		}
+		if caughtUp {
+			return nil
+		}
+		if err := waitLease(ctx, 10*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *daemonCluster) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), min(3*time.Second, 2*c.interval()+time.Second))
+	defer cancel()
+	if err := c.waitForFollowers(ctx); err != nil {
+		slog.Warn("cluster followers have not confirmed final writes", "err", err)
+	}
 	c.cancel()
 	err := c.rt.Replication.StopWire()
 	c.wg.Wait()
 	return err
 }
 
+func (c *daemonCluster) interval() time.Duration {
+	return min(time.Duration(c.cfg.HeartbeatMS)*time.Millisecond, c.node.GrantDuration/4)
+}
+
 func (c *daemonCluster) run(ctx context.Context, ready chan struct{}) {
-	interval := min(time.Duration(c.cfg.HeartbeatMS)*time.Millisecond, c.node.GrantDuration/4)
-	tick := time.NewTicker(interval)
+	tick := time.NewTicker(c.interval())
 	defer tick.Stop()
 	var prune <-chan time.Time
 	if c.cfg.PruneIntervalSec > 0 {
@@ -152,11 +222,14 @@ func (c *daemonCluster) run(ctx context.Context, ready chan struct{}) {
 		prune = timer.C
 	}
 	lastHealthy := time.Now()
+	holdoff := c.node.GrantDuration
 	for ctx.Err() == nil {
-		c.sync(ctx, time.Since(lastHealthy))
+		c.sync(ctx, time.Since(lastHealthy) >= holdoff)
+		c.updateRole()
 		state, code := c.rt.Replication.Status()
 		if code == http.StatusOK {
 			lastHealthy = time.Now()
+			holdoff = 2 * c.node.GrantDuration
 		}
 		if ready != nil && (code == http.StatusOK || state.Halted) {
 			close(ready)
@@ -176,7 +249,7 @@ func (c *daemonCluster) run(ctx context.Context, ready chan struct{}) {
 	}
 }
 
-func (c *daemonCluster) sync(ctx context.Context, unhealthy time.Duration) {
+func (c *daemonCluster) sync(ctx context.Context, electionDue bool) {
 	if c.IsLeader() && !c.transferring.Load() {
 		if err := c.rt.Replication.Renew(ctx); err != nil {
 			slog.Debug("cluster lease renewal", "err", err)
@@ -230,7 +303,7 @@ func (c *daemonCluster) sync(ctx context.Context, unhealthy time.Duration) {
 			return
 		}
 	}
-	if s.BarrierID == (replication.Digest{}) || unhealthy >= 2*c.node.GrantDuration {
+	if (s.BarrierID == (replication.Digest{}) || electionDue) && c.wire.Node.ShouldCampaign(peers) {
 		if err := c.Promote(ctx); err != nil {
 			slog.Debug("cluster election", "err", err)
 		}
@@ -246,7 +319,10 @@ func (c *daemonCluster) GracefulFailover(ctx context.Context, target string) err
 	if !c.transferring.CompareAndSwap(false, true) {
 		return replication.ErrFenced
 	}
-	defer c.transferring.Store(false)
+	defer func() { c.transferring.Store(false); c.updateRole() }()
+	if err := c.drainCognition(ctx); err != nil {
+		return err
+	}
 	_, err := c.rt.Replication.Handoff(ctx, uuid.NewString(), target)
 	return err
 }
@@ -267,7 +343,7 @@ func (c *daemonCluster) IsLeader() bool {
 	return code == http.StatusOK && s.LeaderID == c.node.ID
 }
 
-func (c *daemonCluster) IsFollower() bool { return !c.IsLeader() }
+func (c *daemonCluster) IsFollower() bool { return c.transferring.Load() || !c.IsLeader() }
 
 func (c *daemonCluster) CurrentEpoch() uint64 { s, _ := c.rt.Replication.Status(); return s.Term }
 
