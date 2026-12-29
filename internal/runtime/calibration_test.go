@@ -14,6 +14,7 @@ import (
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/stretchr/testify/require"
@@ -417,4 +418,135 @@ func TestCalibrationFloorStatus(t *testing.T) {
 	check(s, optOut, calibration.Pending)
 	manager.Stop()
 	check(s, calibration.Policy{}, calibration.Unavailable)
+}
+
+func awaitCalibration(t *testing.T, ctx context.Context, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestOverlappingMatureCalibrations(t *testing.T) {
+	for _, order := range []string{"newer first", "older first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cfg := config()
+			probes(t, &cfg, nil, nil)
+			r := openRuntime(t, cfg)
+			ready := make(chan chan struct{})
+			require.NoError(t, r.Calibration.PauseUpdates(cfg.Corpus, ready))
+			alpha := vault(t, r, cfg, "alpha")
+			s := model(2)
+			space := register(t, r, alpha, s)
+			ids := make([][16]byte, 250)
+			for i := range ids {
+				ids[i] = remember(t, r, cfg, alpha, space, i, []float32{5, 0})
+			}
+			p := calibration.Policy{}
+			schedule := func() func() {
+				t.Helper()
+				_, done, err := r.Calibration.Schedule(ctx, alpha, s, p)
+				require.NoError(t, err)
+				select {
+				case resume := <-ready:
+					return func() {
+						t.Helper()
+						close(resume)
+						awaitCalibration(t, ctx, done)
+					}
+				case err := <-done:
+					t.Fatalf("probe exited before save: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				return nil
+			}
+			older := schedule()
+			for i, id := range ids {
+				var cmd storage.Prepared
+				var err error
+				if i < 64 {
+					cmd, err = storage.PreparePutVector(id, space, codec.Vector{Origin: codec.VectorOriginCaller, Dim: 2, Codec: codec.VectorCodecRawFloat32, Float32: []float32{5, 1}}, storage.PriorityInteractive)
+				} else {
+					cmd, err = storage.PrepareSoftDelete(id, nil)
+				}
+				require.NoError(t, err)
+				_, err = r.Submit(ctx, alpha, cmd)
+				require.NoError(t, err)
+			}
+			newer := schedule()
+			check := func(want float64) {
+				t.Helper()
+				floor, err := r.Calibration.Floor(ctx, alpha, s, p)
+				require.NoError(t, err)
+				require.Equal(t, calibration.VaultCalibrated, floor.Basis)
+				require.InDelta(t, want, floor.B, 0.000001)
+			}
+			if order == "newer first" {
+				newer()
+				check(0.925668)
+				older()
+			} else {
+				older()
+				check(0.830000)
+				newer()
+			}
+			check(0.925668)
+		})
+	}
+}
+
+func TestCalibrationRevisionsAcrossVaultsAndRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cfg := config()
+	probes(t, &cfg, nil, nil)
+	r := openRuntime(t, cfg)
+	s := model(2)
+	alpha := vault(t, r, cfg, "alpha")
+	beta := vault(t, r, cfg, "beta")
+	space := register(t, r, alpha, s)
+	register(t, r, beta, s)
+	for i := range 64 {
+		remember(t, r, cfg, alpha, space, i, []float32{5, 1})
+	}
+	p := calibration.Policy{}
+	calibrate := func(g policy.Grant) uint64 {
+		t.Helper()
+		_, done, err := r.Calibration.Schedule(ctx, g, s, p)
+		require.NoError(t, err)
+		awaitCalibration(t, ctx, done)
+		rev, err := r.Calibration.SavedSampleRev(g, space)
+		require.NoError(t, err)
+		return rev
+	}
+	first := calibrate(alpha)
+	require.Positive(t, first)
+	saved := calibrate(alpha)
+	require.Greater(t, saved, first)
+	require.Equal(t, first, calibrate(beta))
+	prior, err := r.Calibration.Floor(ctx, beta, s, p)
+	require.NoError(t, err)
+	require.Equal(t, calibration.ModelCorpusPrior, prior.Basis)
+	mature, err := r.Calibration.Floor(ctx, alpha, s, p)
+	require.NoError(t, err)
+	require.Equal(t, calibration.VaultCalibrated, mature.Basis)
+	require.InDelta(t, 0.925668, mature.B, 0.000001)
+	require.NoError(t, r.Close(ctx))
+	probes(t, &cfg, nil, nil)
+	r = openRuntime(t, cfg)
+	restored, err := r.Calibration.SavedSampleRev(alpha, space)
+	require.NoError(t, err)
+	require.Equal(t, saved, restored)
+	require.Greater(t, calibrate(alpha), restored)
+
+	submit(t, r, alpha, storage.PrepareClearVault(cfg.Storage.Clock))
+	fresh := grant(t, r, "alpha")
+	register(t, r, fresh, s)
+	require.Equal(t, first, calibrate(fresh))
 }

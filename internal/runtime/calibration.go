@@ -6,6 +6,8 @@ import (
 	"errors"
 	"iter"
 	"maps"
+	"math"
+	"sync"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/provider"
@@ -30,6 +32,18 @@ type CalibrationAdapter struct {
 	backends    map[spaces.SpaceID]Backend
 	bundled     spaces.SpaceID
 	coordinator *calibration.Coordinator
+	mu          sync.Mutex
+	revisions   map[sampleKey]sampleRevision
+}
+
+type sampleKey struct {
+	vault [16]byte
+	space [32]byte
+}
+
+type sampleRevision struct {
+	incarnation [16]byte
+	revision    uint64
 }
 
 func newCalibration(r *Runtime, c Config, metadata metadataStore) (*CalibrationAdapter, error) {
@@ -48,6 +62,7 @@ func newCalibration(r *Runtime, c Config, metadata metadataStore) (*CalibrationA
 		r.managers[b.Manager] = true
 	}
 	if len(a.backends) > 0 {
+		a.revisions = make(map[sampleKey]sampleRevision)
 		lane := calibration.StandaloneBackground
 		if r.Replication != nil {
 			lane = calibration.CortexBackground
@@ -311,6 +326,36 @@ func (a *CalibrationAdapter) Floor(ctx context.Context, g policy.Grant, s spaces
 	return calibration.Resolve(target, p, saved, calibration.Pending)
 }
 
+func (a *CalibrationAdapter) pinSample(ctx context.Context, g policy.Grant, space [32]byte) (storage.View, uint64, error) {
+	release, err := a.runtime.enter(ctx, g, storage.DefaultQueueMaxEnvelopes)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
+	v, err := a.runtime.store.Pin(ctx, g)
+	if err != nil {
+		return nil, 0, err
+	}
+	var saved calibration.Snapshot
+	if err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), space), &saved); err != nil {
+		v.Close()
+		return nil, 0, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	key := sampleKey{g.VaultID(), space}
+	last := saved.Target.SampleRev
+	if previous := a.revisions[key]; previous.incarnation == g.Incarnation() {
+		last = max(last, previous.revision)
+	}
+	if last == math.MaxUint64 {
+		v.Close()
+		return nil, 0, errors.New("calibration sample revision exhausted")
+	}
+	a.revisions[key] = sampleRevision{g.Incarnation(), last + 1}
+	return v, last + 1, nil
+}
+
 func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spaces.SpaceSpec, p calibration.Policy) (work.Ticket, <-chan error, error) {
 	r := a.runtime
 	root, err := r.admit()
@@ -332,16 +377,12 @@ func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spa
 		return 0, nil, storage.ErrNotFound
 	}
 	spec, _ := StorageSpec(s)
-	v, err := r.store.Pin(ctx, g)
+	space := spec.SpaceID()
+	v, revision, err := a.pinSample(ctx, g, space)
 	if err != nil {
 		return 0, nil, err
 	}
-	var saved calibration.Snapshot
-	if err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), spec.SpaceID()), &saved); err != nil {
-		v.Close()
-		return 0, nil, err
-	}
-	target := a.target(g, profile, saved.Target.SampleRev+1)
+	target := a.target(g, profile, revision)
 	if p.SemanticFloor != nil {
 		f := *p.SemanticFloor
 		p.SemanticFloor = &f
@@ -355,7 +396,7 @@ func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spa
 		v.Close()
 		return 0, nil, err
 	}
-	request := calibrationRequest{view: v, grant: g, space: spec.SpaceID(), policy: p}
+	request := calibrationRequest{view: v, grant: g, space: space, policy: p}
 	run, cancel := context.WithCancel(context.WithValue(ctx, calibrationKey{}, request))
 	stop := context.AfterFunc(r.background, cancel)
 	result := a.coordinator.Schedule(run, target, p)
