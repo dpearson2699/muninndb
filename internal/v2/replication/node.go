@@ -69,11 +69,12 @@ type State struct {
 	Halted, InstallingSnapshot, Incomplete, Repairing bool
 	BarrierID                                         Digest
 	UnknownLoss                                       bool
-	Pending, Completed                                Handoff
+	Pending, Completed, Resolved                      Handoff
+	PreviousCompletions                               [4]Handoff
 }
 
-func (s State) complete() bool {
-	return !s.Halted && !s.InstallingSnapshot && !s.Incomplete && !s.Repairing && s.Head == s.Applied && s.Head.valid()
+func (s State) eligible() bool {
+	return !s.Halted && !s.InstallingSnapshot && !s.Incomplete && s.Head == s.Applied && s.Head.valid()
 }
 
 type StateStore interface {
@@ -104,6 +105,7 @@ type Node struct {
 	state                    State
 	failed                   bool
 	grantUntil, restartUntil time.Duration
+	grantedTerm              uint64
 	authority                AuthoritySnapshot
 	following                stream
 	paused                   bool
@@ -216,7 +218,7 @@ func (n *Node) Status() (State, int) {
 	n.enter()
 	defer n.leave()
 	code := http.StatusOK
-	if n.failed || !n.state.complete() || n.members[n.cfg.ID] != Sentinel && (n.state.BarrierID != n.policy || !n.live() && !n.following.live(n)) {
+	if n.failed || n.state.Repairing || !n.state.eligible() || n.members[n.cfg.ID] != Sentinel && (n.state.BarrierID != n.policy || !n.live() && !n.following.live(n)) {
 		code = http.StatusServiceUnavailable
 	}
 	return n.state, code
@@ -246,9 +248,9 @@ func (n *Node) handle(ctx context.Context, peer string, key Digest, q Request) (
 	case Fetch:
 		return n.fetch(ctx, peer, q.Position)
 	case Resolve:
-		return Reply{State: n.state}, nil
+		return n.resolve(peer, q.Handoff)
 	case Barrier:
-		if n.members[peer] != Cortex || n.members[n.cfg.ID] != Sentinel && (!n.state.complete() || n.state.Head != n.cfg.Anchor) {
+		if n.members[peer] != Cortex || n.members[n.cfg.ID] != Sentinel && (!n.state.eligible() || n.state.Head != n.cfg.Anchor) {
 			return Reply{}, ErrBarrier
 		}
 		if n.members[n.cfg.ID] != Sentinel {

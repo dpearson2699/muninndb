@@ -172,7 +172,11 @@ func (n *Node) register(id string, key Digest) {
 
 func (n *Node) authenticated(id string, key Digest) bool {
 	actual, ok := n.sessions.Load(id)
-	return ok && actual == key
+	if !ok {
+		return false
+	}
+	expected := actual.(Digest)
+	return hmac.Equal(expected[:], key[:])
 }
 
 type PeerTransport interface {

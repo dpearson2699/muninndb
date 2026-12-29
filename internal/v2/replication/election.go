@@ -14,7 +14,8 @@ func (n *Node) vote(candidate string, q Request) error {
 		return ErrFenced
 	}
 	same := q.Term == s.Term && s.VotedFor == candidate
-	if n.clock.Mono() < n.restartUntil || !same && (q.Term == s.Term || n.clock.Mono() < n.grantUntil) {
+	now := n.clock.Mono()
+	if now < n.restartUntil || !same && q.Term == s.Term || now < n.grantUntil && q.Term != n.grantedTerm {
 		return ErrFenced
 	}
 	if !same {
@@ -26,6 +27,7 @@ func (n *Node) vote(candidate string, q Request) error {
 		}
 	}
 	if q.Op == Grant {
+		n.grantedTerm = q.Term
 		n.grantUntil = deadline(n.clock.Mono(), n.cfg.GrantDuration)
 	}
 	return nil
@@ -79,7 +81,7 @@ func (n *Node) elect(ctx context.Context, term uint64, h Handoff, external bool)
 	}
 	n.enter()
 	before := n.state
-	blocked := n.failed || n.live() || before.Pending.ID != "" || !before.complete() || !n.members[n.cfg.ID].candidate() || term <= before.Term
+	blocked := n.failed || n.live() || before.Pending.ID != "" || !before.eligible() || !n.members[n.cfg.ID].candidate() || term <= before.Term
 	n.leave()
 	if blocked {
 		return ErrFenced
@@ -128,30 +130,46 @@ func (n *Node) elect(ctx context.Context, term uint64, h Handoff, external bool)
 	}
 	n.enter()
 	defer n.leave()
-	if n.failed || n.state != positions[n.cfg.ID] || !n.state.complete() || n.state.Pending.ID != "" {
+	if n.failed || n.state != positions[n.cfg.ID] || !n.state.eligible() || n.state.Pending.ID != "" {
 		return ErrFenced
 	}
 	if h.ID != "" && (n.state.Head != h.Final || h.From != before.LeaderID || h.Term != term || h.Target != n.cfg.ID) {
 		return ErrPosition
 	}
+	delete(positions, n.cfg.ID)
+	resuming := before.LeaderID == n.cfg.ID && before.Resolved.Term > before.LeaderTerm && before.Resolved != before.Completed
+	automatic := !bootstrap && !resuming && h.ID == ""
 	for id, s := range positions {
-		if !s.complete() || !n.proven(s.Head) {
+		if !n.proven(s.Head) || s.Applied.Seq > s.Head.Seq || s.Applied != s.Head && !n.proven(s.Applied) {
 			return fmt.Errorf("%w: %s", ErrPosition, id)
 		}
-		if !bootstrap && h.ID == "" && id != before.LeaderID && s.Head == n.state.Head && id < n.cfg.ID {
+		tied := s.Head == n.state.Head && s.LeaderTerm == n.state.LeaderTerm
+		if automatic && tied && s.eligible() && s.Pending.ID == "" && id < n.cfg.ID {
 			return fmt.Errorf("%w: prefer %s", ErrPosition, id)
+		}
+	}
+	if len(positions) > 0 {
+		retention, err := n.log.Retention()
+		if err != nil {
+			return err
+		}
+		for id, s := range positions {
+			if err := n.syncAck(retention, id, s.Head); err != nil {
+				return err
+			}
 		}
 	}
 	if n.clock.Mono() >= until || ctx.Err() != nil {
 		return ErrQuorum
 	}
 	s := n.state
+	s.Repairing = false
 	s.LeaderID = n.cfg.ID
 	s.LeaderTerm = term
 	s.BarrierID = n.policy
 	s.UnknownLoss = s.UnknownLoss || !bootstrap && h.ID == "" && before.LeaderID != n.cfg.ID
 	if h.ID != "" {
-		s.Completed = h
+		s.completeHandoff(h)
 	}
 	if err := n.save(s); err != nil {
 		return err

@@ -60,17 +60,28 @@ func (d *disk) read(k []byte) ([]byte, error) {
 	}
 	return bytes.Clone(b), c.Close()
 }
-func (d *disk) Load() (State, error) {
+
+type diskState struct {
+	State
+	Floor Position
+}
+
+func (d *disk) metadata() (diskState, error) {
 	b, err := d.read(meta)
 	if err != nil {
-		return State{}, err
+		return diskState{}, err
 	}
-	var s State
+	var s diskState
 	return s, json.Unmarshal(b, &s)
 }
 
-func writeState(b *pebble.Batch, s State) error {
-	buf, err := json.Marshal(s)
+func (d *disk) Load() (State, error) {
+	s, err := d.metadata()
+	return s.State, err
+}
+
+func writeState(b *pebble.Batch, s State, floor Position) error {
+	buf, err := json.Marshal(diskState{s, floor})
 	if err != nil {
 		return err
 	}
@@ -92,7 +103,7 @@ func (d *disk) SyncState(s State) error {
 	}
 	b := d.db.NewBatch()
 	defer b.Close()
-	if err := writeState(b, s); err != nil {
+	if err := writeState(b, s, d.retention.Floor); err != nil {
 		return err
 	}
 	return b.Commit(pebble.Sync)
@@ -103,7 +114,7 @@ func (d *disk) Prepare(_ context.Context, e Entry, s State) (*pebble.Batch, erro
 		d.prepare()
 	}
 	b := d.db.NewBatch()
-	if err := writeState(b, s); err != nil {
+	if err := writeState(b, s, d.retention.Floor); err != nil {
 		b.Close()
 		return nil, err
 	}
@@ -133,10 +144,11 @@ func (d *disk) SizeAndAge(seq uint64) (uint64, time.Duration, error) {
 }
 func (d *disk) Retention() (Retention, error) {
 	r := d.retention
-	s, err := d.Load()
+	s, err := d.metadata()
 	if err != nil {
 		return r, err
 	}
+	r.Floor = s.Floor
 	for i := r.Floor.Seq; i < s.Head.Seq; i++ {
 		size, _, err := d.SizeAndAge(i + 1)
 		if err != nil {
@@ -158,8 +170,18 @@ func (d *disk) SyncPrune(p PrunePlan) error {
 	if err := b.DeleteRange(p.Start, p.End, nil); err != nil {
 		return err
 	}
+	s, err := d.Load()
+	if err != nil {
+		return err
+	}
+	if err := writeState(b, s, p.Floor); err != nil {
+		return err
+	}
+	if err := b.Commit(pebble.Sync); err != nil {
+		return err
+	}
 	d.retention.Floor = p.Floor
-	return b.Commit(pebble.Sync)
+	return nil
 }
 
 type root struct {
@@ -212,15 +234,15 @@ func (d *disk) Stage(_ context.Context, _ Manifest) (Stage, error) {
 }
 func (s *staging) Put(r Record) error { return s.b.Set(r.Key, r.Value, nil) }
 func (s *staging) Close()             { s.b.Close() }
-func (s *staging) InstallSync(state State) error {
-	if err := writeState(s.b, state); err != nil {
+func (s *staging) InstallSync(state State, floor Position) error {
+	if err := writeState(s.b, state, floor); err != nil {
 		return err
 	}
 	if err := s.b.Commit(pebble.Sync); err != nil {
 		return err
 	}
 	s.installed++
-	s.retention.Floor = state.Head
+	s.retention.Floor = floor
 	return nil
 }
 
@@ -304,8 +326,12 @@ func (net *network) advance(d time.Duration) {
 
 func cluster(t *testing.T, extra ...Member) *network {
 	t.Helper()
+	return newNetwork(t, append([]Member{{"c", Cortex}, {"a", Lobe}}, extra...)...)
+}
+
+func newNetwork(t *testing.T, members ...Member) *network {
+	t.Helper()
 	net := &network{nodes: map[string]*Node{}, clocks: map[string]*fakeClock{}, disks: map[string]*disk{}, configs: map[string]Config{}, isolated: map[string]bool{}}
-	members := append([]Member{{"c", Cortex}, {"a", Lobe}}, extra...)
 	for _, m := range members {
 		policy := Policy{ClusterID: "cluster", MembershipGen: 1, HistoryID: Digest{1}, ManifestDigest: Digest{2}, Members: slices.Clone(members), GrantDuration: grant, MaxClockDriftPPM: 10000}
 		net.configs[m.ID] = Config{ID: m.ID, Secret: bytes.Repeat([]byte{1}, 32), Policy: policy}

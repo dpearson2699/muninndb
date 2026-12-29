@@ -88,12 +88,90 @@ func TestHandoffDrainTimeout(t *testing.T) {
 	must(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = c.Handoff(ctx, "timeout", "a")
+	h, err := c.Handoff(ctx, "timeout", "a")
 	want(t, err, ErrHandoffOutcomeUnknown)
 	_, err = a.Commit(t.Context(), nil)
 	want(t, err, ErrFenced)
 	_, err = c.Admit()
 	want(t, err, ErrFenced)
+	checkAbortedHandoff(t, net, h)
+}
+
+func checkAbortedHandoff(t *testing.T, net *network, h Handoff) {
+	t.Helper()
+	c := net.nodes["c"]
+	must(t, c.ResolveHandoff(t.Context(), h.ID, h.Term))
+	s, err := net.disks["c"].Load()
+	must(t, err)
+	if s.Pending != (Handoff{}) || s.Completed == h {
+		t.Fatal(s)
+	}
+	_, err = c.Admit()
+	want(t, err, ErrFenced)
+	net.restart(t, "a")
+	net.advance(grant)
+	if _, err := c.call(t.Context(), "a", Request{Op: Transfer, Handoff: h}); err == nil {
+		t.Fatal("delayed transfer succeeded")
+	}
+	must(t, c.Promote(t.Context(), h.Term+1))
+	write(t, c, "resumed")
+}
+
+func TestResolveUndeliveredHandoff(t *testing.T) {
+	for _, phase := range []string{"confirm", "transfer"} {
+		t.Run(phase, func(t *testing.T) {
+			net := cluster(t)
+			net.start(t)
+			c := net.nodes["c"]
+			if phase == "confirm" {
+				net.isolated["a"] = true
+			} else {
+				net.intercept = func(_, _ string, q Request, _ *Reply) {
+					if q.Op == Confirm {
+						net.isolated["a"] = true
+					}
+				}
+			}
+			h, err := c.Handoff(t.Context(), "lost", "a")
+			want(t, err, ErrHandoffOutcomeUnknown)
+			want(t, c.ResolveHandoff(t.Context(), h.ID, h.Term), ErrHandoffOutcomeUnknown)
+			delete(net.isolated, "a")
+			checkAbortedHandoff(t, net, h)
+		})
+	}
+}
+
+func TestResolveAfterSubsequentHandoff(t *testing.T) {
+	net := cluster(t, Member{"b", Lobe})
+	net.start(t)
+	c, a := net.nodes["c"], net.nodes["a"]
+	net.drop = Transfer
+	h, err := c.Handoff(t.Context(), "first", "a")
+	want(t, err, ErrHandoffOutcomeUnknown)
+	net.drop = 0
+	_, err = a.Handoff(t.Context(), "second", "b")
+	must(t, err)
+	net.restart(t, "a")
+	must(t, c.ResolveHandoff(t.Context(), h.ID, h.Term))
+	if s, _ := c.Status(); s.Pending != (Handoff{}) || s.Completed != h {
+		t.Fatal(s)
+	}
+}
+
+func TestCatchUpResolvesPendingHandoff(t *testing.T) {
+	net := cluster(t)
+	net.start(t)
+	c, a := net.nodes["c"], net.nodes["a"]
+	net.drop = Transfer
+	h, err := c.Handoff(t.Context(), "first", "a")
+	want(t, err, ErrHandoffOutcomeUnknown)
+	net.drop = 0
+	must(t, c.CatchUp(t.Context(), "a"))
+	if s, _ := c.Status(); s.Pending != (Handoff{}) || s.Completed != h {
+		t.Fatal("pending handoff survived catch-up")
+	}
+	_, err = a.Handoff(t.Context(), "back", "c")
+	must(t, err)
 }
 
 func TestContinuityAndRediscovery(t *testing.T) {
@@ -301,11 +379,144 @@ func TestSnapshotRequiresExplicitPrefixAndLiveAuthority(t *testing.T) {
 		}
 	}
 	want(t, a.CatchUp(t.Context(), "c"), ErrPosition)
+	net.intercept = func(_, _ string, _ Request, r *Reply) {
+		if r.Snapshot != nil {
+			r.Snapshot.(*sender).manifest.Position.Seq++
+		}
+	}
+	before, _ := a.Status()
+	link := a.following
+	want(t, a.CatchUp(t.Context(), "c"), ErrPosition)
+	if s, _ := a.Status(); s != before || a.following != link {
+		t.Fatal("malformed manifest changed follower state")
+	}
 	net.intercept = nil
 	net.disks["a"].onStage = func() { net.advance(grant) }
 	want(t, a.CatchUp(t.Context(), "c"), ErrPosition)
 	s, status := a.Status()
 	if s.Head != (Position{}) || status != 503 || net.disks["a"].installed != 0 {
 		t.Fatal(s, status)
+	}
+}
+
+func TestSnapshotBoundaryAfterSuffixAndPromotion(t *testing.T) {
+	net := cluster(t, Member{"b", Lobe})
+	net.start(t)
+	c, a, b := net.nodes["c"], net.nodes["a"], net.nodes["b"]
+	for range 67 {
+		p := write(t, c, "base")
+		net.disks["c"].sizes[p.Seq] = MaxFrame
+	}
+	must(t, c.Prune(t.Context()))
+	must(t, b.CatchUp(t.Context(), "c"))
+	must(t, a.CatchUp(t.Context(), "c"))
+	base, err := net.disks["c"].Entry(67)
+	must(t, err)
+	head := write(t, c, "suffix")
+	must(t, a.CatchUp(t.Context(), "c"))
+	p, err := a.Apply(t.Context(), "c", a.following.session, 1, base)
+	must(t, err)
+	if p != head {
+		t.Fatal(p)
+	}
+	net.restart(t, "a")
+	a = net.nodes["a"]
+	net.isolated["c"] = true
+	net.advance(grant)
+	must(t, a.Promote(t.Context(), 2))
+	r, err := b.call(t.Context(), "a", Request{Op: Fetch, Position: base.Position})
+	must(t, err)
+	if r.Conflict || r.Entry == nil || r.Entry.Position != head {
+		t.Fatal("missing replay from snapshot boundary")
+	}
+	must(t, b.CatchUp(t.Context(), "a"))
+	d := net.disks["a"]
+	proof, err := d.read(ProofKey(67))
+	must(t, err)
+	if Digest(proof) != base.Digest || d.retention.Floor != base.Position {
+		t.Fatal("missing snapshot proof or floor")
+	}
+}
+
+func TestFollowerRepublishesAfterLeaseExpiresDuringSync(t *testing.T) {
+	for _, kind := range []string{"entry", "snapshot"} {
+		t.Run(kind, func(t *testing.T) {
+			net := cluster(t)
+			net.start(t)
+			c, a := net.nodes["c"], net.nodes["a"]
+			d, clock := net.disks["a"], net.clocks["a"]
+			head := write(t, c, "base")
+			expireAfterCheck := func() {
+				clock.afterRead = func() { clock.advance(grant); clock.afterRead = nil }
+			}
+			if kind == "snapshot" {
+				for range 65 {
+					head = write(t, c, "large")
+					net.disks["c"].sizes[head.Seq] = MaxFrame
+				}
+				must(t, c.Prune(t.Context()))
+				net.intercept = func(_, _ string, q Request, _ *Reply) {
+					if q.Op == Validate {
+						expireAfterCheck()
+					}
+				}
+			} else {
+				d.prepare = expireAfterCheck
+			}
+			want(t, a.CatchUp(t.Context(), "c"), ErrUncertain)
+			if s, code := a.Status(); !s.Halted || code != 503 || s.Head != head || d.published == head {
+				t.Fatal("expected unpublished durable head", s.Head, code)
+			}
+			must(t, a.CatchUp(t.Context(), "c"))
+			if s, code := a.Status(); s.Halted || code != 200 || d.published != head {
+				t.Fatal("recovery failed to publish", d.published, code)
+			}
+			a.enter()
+			snap, err := a.snapshot(t.Context())
+			a.leave()
+			must(t, err)
+			snap.Close()
+		})
+	}
+}
+
+func TestResolveDuringTransfer(t *testing.T) {
+	for _, phase := range []string{"waiting", "campaigning"} {
+		t.Run(phase, func(t *testing.T) {
+			net := cluster(t)
+			net.start(t)
+			c := net.nodes["c"]
+			var resolved bool
+			if phase == "waiting" {
+				net.clocks["a"].wait = func(d time.Duration) {
+					must(t, c.ResolveHandoff(t.Context(), "move", 2))
+					resolved = true
+					net.advance(d)
+				}
+			} else {
+				net.intercept = func(from, _ string, q Request, _ *Reply) {
+					if from == "a" && q.Op == Grant {
+						want(t, c.ResolveHandoff(t.Context(), "move", 2), ErrHandoffOutcomeUnknown)
+						resolved = true
+					}
+				}
+			}
+			h, err := c.Handoff(t.Context(), "move", "a")
+			if phase == "waiting" {
+				want(t, err, ErrHandoffOutcomeUnknown)
+				_, err = net.nodes["a"].Admit()
+				want(t, err, ErrFenced)
+			} else {
+				must(t, err)
+				write(t, net.nodes["a"], "transferred")
+			}
+			if !resolved {
+				t.Fatal("transfer did not reach resolution point")
+			}
+			must(t, c.ResolveHandoff(t.Context(), h.ID, h.Term))
+			if s, _ := c.Status(); s.Pending != (Handoff{}) || (s.Completed == h) != (phase == "campaigning") {
+				t.Fatal(s)
+			}
+		})
 	}
 }

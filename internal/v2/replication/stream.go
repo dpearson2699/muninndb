@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
 	"time"
 )
@@ -28,14 +29,14 @@ func (n *Node) fetch(ctx context.Context, peer string, p Position) (Reply, error
 		r.Conflict = true
 	} else {
 		r.ProvenPrefix = &p
-		if err := n.log.SyncAck(peer, p); err != nil {
+		retention, err := n.log.Retention()
+		if err != nil {
+			return Reply{}, err
+		}
+		if err := n.syncAck(retention, peer, p); err != nil {
 			return Reply{}, err
 		}
 		if p != n.state.Head {
-			retention, err := n.log.Retention()
-			if err != nil {
-				return Reply{}, err
-			}
 			if p.Seq < retention.Floor.Seq {
 				r.Snapshot, err = n.snapshot(ctx)
 				if err != nil {
@@ -113,7 +114,7 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 	n.enter()
 	defer n.leave()
 	s := r.State
-	if n.failed || n.state != before || n.live() || s.LeaderID != link.leader || s.Term != s.LeaderTerm || s.Term < before.Term || s.Term == before.Term && before.VotedFor != "" && before.VotedFor != link.leader || s.HistoryID != before.HistoryID || s.BarrierID != n.policy || !s.complete() {
+	if n.failed || n.state != before || n.live() || s.LeaderID != link.leader || s.Term != s.LeaderTerm || s.Term < before.Term || s.Term == before.Term && before.VotedFor != "" && before.VotedFor != link.leader || s.HistoryID != before.HistoryID || s.BarrierID != n.policy || !s.eligible() {
 		return false, ErrFenced
 	}
 	if r.Remaining <= 0 || time.Duration(r.Remaining) > n.cfg.GrantDuration || n.clock.Mono() >= link.until || !n.authenticated(link.leader, link.session) {
@@ -125,11 +126,21 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 	if r.ProvenPrefix == nil || *r.ProvenPrefix != before.Head {
 		return false, ErrPosition
 	}
+	var m Manifest
+	if r.Snapshot != nil {
+		m = r.Snapshot.Manifest()
+		if m.Position != s.Head || before.Head.Seq >= s.Head.Seq {
+			return false, ErrPosition
+		}
+	}
 	local := before
 	local.Applied = before.Head
-	if s.Term > local.Term {
-		local.Term = s.Term
-		local.VotedFor = ""
+	local.Term = s.Term
+	if n.members[n.cfg.ID] != Observer {
+		local.VotedFor = link.leader
+	}
+	if local.Pending.ID != "" && s.Term >= local.Pending.Term {
+		local.resolvePending(s.completedHandoff(local.Pending))
 	}
 	local.LeaderID = link.leader
 	local.LeaderTerm = s.Term
@@ -149,14 +160,16 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 	}
 	n.following = link
 	if r.Snapshot != nil {
-		m := r.Snapshot.Manifest()
-		if m.Position != s.Head || before.Head.Seq >= s.Head.Seq {
-			return false, ErrPosition
-		}
 		n.leave()
 		err := n.install(ctx, link, local, r.Snapshot, m)
 		n.enter()
 		return false, err
+	}
+	if before.Halted {
+		if !link.live(n) {
+			return false, errors.Join(ErrRediscover, n.halt())
+		}
+		n.sink.Publish(local)
 	}
 	if local.Head == s.Head {
 		if !link.live(n) {
@@ -173,7 +186,7 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 func (n *Node) Apply(ctx context.Context, peer string, key Digest, leaderTerm uint64, e Entry) (Position, error) {
 	n.enter()
 	defer n.leave()
-	if n.following.term != leaderTerm || n.following.leader != peer || n.following.session != key || !n.authenticated(peer, key) {
+	if n.following.term != leaderTerm || n.following.leader != peer || !hmac.Equal(n.following.session[:], key[:]) || !n.authenticated(peer, key) {
 		return Position{}, ErrAuthentication
 	}
 	if err := n.apply(ctx, n.following, e); err != nil {

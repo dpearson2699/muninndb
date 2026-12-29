@@ -45,7 +45,21 @@ func (n *Node) proven(p Position) bool {
 		return true
 	}
 	d, err := n.log.Proof(p.Seq)
-	return err == nil && d == p.Digest
+	if err == nil {
+		return d == p.Digest
+	}
+	r, err := n.log.Retention()
+	return err == nil && p == r.Floor
+}
+
+func (n *Node) syncAck(r Retention, id string, p Position) error {
+	if prev, ok := r.Acks[id]; ok && prev.Seq >= p.Seq {
+		if prev.Seq == p.Seq && prev != p {
+			return ErrPosition
+		}
+		return nil
+	}
+	return n.log.SyncAck(id, p)
 }
 
 type PeerStatus struct {

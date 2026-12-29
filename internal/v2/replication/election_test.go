@@ -310,3 +310,168 @@ func TestTieAndDelayedQuorumReplies(t *testing.T) {
 	net.intercept = nil
 	must(t, net.nodes["a"].Promote(t.Context(), 4))
 }
+
+func TestPromotionAfterLastEntryBeforeFinalFetch(t *testing.T) {
+	net := cluster(t, Member{"s", Sentinel})
+	net.start(t)
+	a := net.nodes["a"]
+	head := write(t, net.nodes["c"], "tail")
+	net.intercept = func(_, _ string, q Request, r *Reply) {
+		if q.Op == Fetch && r.Entry != nil {
+			net.isolated["c"] = true
+		}
+	}
+	want(t, a.CatchUp(t.Context(), "c"), ErrUnavailable)
+	if s, code := a.Status(); !s.Repairing || s.Applied != head || code != 503 {
+		t.Fatal(s, code)
+	}
+	net.advance(grant)
+	must(t, a.Promote(t.Context(), 2))
+	if s, code := a.Status(); s.Repairing || s.Head != head || code != 200 {
+		t.Fatal(s, code)
+	}
+}
+
+func TestElectionWithUnhealthyPeer(t *testing.T) {
+	for name, change := range map[string]func(*State){
+		"repairing":  func(s *State) { s.Repairing = true },
+		"installing": func(s *State) { s.InstallingSnapshot = true },
+		"halted":     func(s *State) { s.Halted = true },
+	} {
+		for _, mode := range []string{"promote", "handoff"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				net := cluster(t, Member{"b", Lobe})
+				net.start(t)
+				a, b, c := net.nodes["a"], net.nodes["b"], net.nodes["c"]
+				write(t, c, "prefix")
+				must(t, b.CatchUp(t.Context(), "c"))
+				s, _ := b.Status()
+				change(&s)
+				must(t, net.disks["b"].SyncState(s))
+				net.restart(t, "b")
+				head := write(t, c, "tail")
+				must(t, a.CatchUp(t.Context(), "c"))
+				if mode == "promote" {
+					net.isolated["c"] = true
+					net.advance(grant)
+					must(t, a.Promote(t.Context(), 2))
+				} else {
+					_, err := c.Handoff(t.Context(), "move", "a")
+					must(t, err)
+				}
+				if got := write(t, a, "next"); got.Seq != head.Seq+1 {
+					t.Fatal(got)
+				}
+			})
+		}
+	}
+}
+
+func TestTieIgnoresIneligiblePeerButRequiresAppliedProof(t *testing.T) {
+	for _, divergent := range []bool{false, true} {
+		net := cluster(t, Member{"b", Lobe})
+		net.start(t)
+		a, b := net.nodes["a"], net.nodes["b"]
+		write(t, net.nodes["c"], "prefix")
+		write(t, net.nodes["c"], "tail")
+		must(t, a.CatchUp(t.Context(), "c"))
+		must(t, b.CatchUp(t.Context(), "c"))
+		s, _ := a.Status()
+		s.Incomplete = true
+		if divergent {
+			s.Applied = Position{1, Digest{7}}
+		}
+		must(t, net.disks["a"].SyncState(s))
+		net.restart(t, "a")
+		net.isolated["c"] = true
+		net.advance(grant)
+		err := b.Promote(t.Context(), 2)
+		if divergent {
+			want(t, err, ErrPosition)
+		} else {
+			must(t, err)
+		}
+	}
+}
+
+func TestEqualHeadPrefersLatestLeaderAfterRestart(t *testing.T) {
+	net := newNetwork(t, Member{"primary-1", Cortex}, Member{"replica-1", Lobe}, Member{"sentinel-1", Sentinel})
+	c, a := net.nodes["primary-1"], net.nodes["replica-1"]
+	must(t, c.Promote(t.Context(), 1))
+	write(t, c, "base")
+	must(t, a.CatchUp(t.Context(), "primary-1"))
+	net.isolated["primary-1"] = true
+	net.advance(grant)
+	must(t, a.Promote(t.Context(), 2))
+	delete(net.isolated, "primary-1")
+	net.restart(t, "replica-1")
+	net.advance(grant)
+	a = net.nodes["replica-1"]
+	must(t, a.Promote(t.Context(), 3))
+	if p := write(t, a, "next"); p.Seq != 2 {
+		t.Fatal(p)
+	}
+}
+
+func TestRejoinedVoterRenewsLeaderWithoutSentinel(t *testing.T) {
+	net := cluster(t, Member{"s", Sentinel})
+	net.start(t)
+	c, a := net.nodes["c"], net.nodes["a"]
+	net.isolated["c"] = true
+	net.advance(grant)
+	must(t, a.Promote(t.Context(), 2))
+	delete(net.isolated, "c")
+	must(t, c.CatchUp(t.Context(), "a"))
+	net.isolated["s"] = true
+	net.advance(grant / 2)
+	must(t, a.Renew(t.Context()))
+	s, err := net.disks["c"].Load()
+	must(t, err)
+	if s.Term != 2 || s.VotedFor != "a" {
+		t.Fatal(s)
+	}
+	net.advance(grant / 2)
+	write(t, a, "renewed")
+}
+
+func TestPromotionPreservesLaggingPeerProofThroughHardPrune(t *testing.T) {
+	net := cluster(t, Member{"b", Lobe})
+	net.start(t)
+	a, b, c := net.nodes["a"], net.nodes["b"], net.nodes["c"]
+	for range 5 {
+		write(t, c, "prefix")
+	}
+	must(t, b.CatchUp(t.Context(), "c"))
+	write(t, c, "tail")
+	must(t, a.CatchUp(t.Context(), "c"))
+	net.isolated["c"] = true
+	net.advance(grant)
+	must(t, a.Promote(t.Context(), 2))
+	var head Position
+	for range 65 {
+		head = write(t, a, "large")
+		net.disks["a"].sizes[head.Seq] = MaxFrame
+	}
+	must(t, a.Prune(t.Context()))
+	must(t, b.CatchUp(t.Context(), "a"))
+	if s, code := b.Status(); code != 200 || s.Head != head || net.disks["b"].installed != 1 {
+		t.Fatal(s, code)
+	}
+}
+
+func TestRejoinedVoterHonorsOutstandingGrant(t *testing.T) {
+	net := cluster(t, Member{"s", Sentinel})
+	net.start(t)
+	a, c := net.nodes["a"], net.nodes["c"]
+	net.isolated["c"] = true
+	net.advance(grant - time.Millisecond)
+	net.clocks["a"].advance(time.Millisecond)
+	net.clocks["s"].advance(time.Millisecond)
+	must(t, a.Promote(t.Context(), 2))
+	delete(net.isolated, "c")
+	must(t, c.CatchUp(t.Context(), "a"))
+	net.isolated["s"] = true
+	want(t, a.Renew(t.Context()), ErrQuorum)
+	net.advance(time.Millisecond)
+	must(t, a.Renew(t.Context()))
+}

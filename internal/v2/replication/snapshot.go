@@ -38,7 +38,7 @@ type Snapshot interface {
 
 type Stage interface {
 	Put(Record) error
-	InstallSync(State) error
+	InstallSync(state State, floor Position) error
 	Close()
 }
 
@@ -152,6 +152,9 @@ func (n *Node) install(ctx context.Context, link stream, local State, snap Snaps
 	if count != m.Count || Digest(h.Sum(nil)) != m.Digest {
 		return ErrCorrupt
 	}
+	if err := stage.Put(Record{ProofKey(m.Position.Seq), m.Position.Digest[:]}); err != nil {
+		return err
+	}
 	start := n.clock.Mono()
 	r, err := n.call(ctx, link.leader, Request{Op: Validate, Term: link.term, Position: m.Position})
 	if err != nil {
@@ -169,7 +172,7 @@ func (n *Node) install(ctx context.Context, link stream, local State, snap Snaps
 	local.Applied = m.Position
 	local.Head = m.Position
 	local.InstallingSnapshot = false
-	if err := stage.InstallSync(local); err != nil {
+	if err := stage.InstallSync(local, m.Position); err != nil {
 		n.failed = true
 		n.fence()
 		return errors.Join(ErrUncertain, err)
