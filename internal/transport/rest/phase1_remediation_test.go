@@ -17,14 +17,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
@@ -32,6 +37,7 @@ import (
 type realRESTEnv struct {
 	srv       *Server
 	eng       *engine.Engine
+	db        *pebble.DB
 	pstore    *storage.PebbleStore
 	authStore *auth.Store
 	reg       *stream.Registry
@@ -80,6 +86,7 @@ func newRealRESTEnv(t *testing.T, publicDefault bool) *realRESTEnv {
 	return &realRESTEnv{
 		srv:       srv,
 		eng:       eng,
+		db:        db,
 		pstore:    pstore,
 		authStore: authStore,
 		reg:       reg,
@@ -87,7 +94,29 @@ func newRealRESTEnv(t *testing.T, publicDefault bool) *realRESTEnv {
 	}
 }
 
+func extractSSEErrorData(t *testing.T, body string) (string, map[string]string) {
+	t.Helper()
+	lines := strings.Split(body, "\n")
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "event: error" {
+			for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+				if raw, ok := strings.CutPrefix(lines[j], "data: "); ok {
+					var parsed map[string]string
+					if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+						t.Fatalf("unmarshal SSE error data %q: %v", raw, err)
+					}
+					return raw, parsed
+				}
+			}
+		}
+	}
+	t.Fatalf("no event: error frame found in SSE body %q", body)
+	return "", nil
+}
+
 func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
+	const wantLogoutWire = `{"error":"admin session logged out","reason":"logout"}`
+
 	t.Run("logout immediately drops open cluster events stream and blocks replay", func(t *testing.T) {
 		env := newRealRESTEnv(t, false)
 		env.srv.SetCoordinator(newTestCoordinator(t))
@@ -130,8 +159,12 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 			if time.Since(start) > 500*time.Millisecond {
 				t.Fatalf("cluster events revocation took %v, want <500ms", time.Since(start))
 			}
-			if !strings.Contains(body, "event: error") {
-				t.Fatalf("expected error event on revoked admin cluster stream, got %q", body)
+			raw, parsed := extractSSEErrorData(t, body)
+			if raw != wantLogoutWire {
+				t.Fatalf("hook-schedule logout SSE payload = %s, want %s", raw, wantLogoutWire)
+			}
+			if parsed["reason"] != "logout" || strings.Count(raw, "logout") != 1 {
+				t.Fatalf("unexpected logout payload: %s", raw)
 			}
 		case <-time.After(time.Second):
 			t.Fatal("/api/admin/cluster/events did not close on logout")
@@ -146,6 +179,121 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 		replayResp.Body.Close()
 		if replayResp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("replayed logged-out cookie on /api/admin/cluster/events = %d, want 401", replayResp.StatusCode)
+		}
+	})
+
+	t.Run("logout between commit and notify matches hook payload on keepalive and entry check", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			keepalive time.Duration
+			triggerCh bool
+		}{
+			{name: "keepalive wins before notify", keepalive: 10 * time.Millisecond},
+			{name: "replication notify wins before notify", keepalive: time.Minute, triggerCh: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newRealRESTEnv(t, false)
+				coord := newTestCoordinator(t)
+				env.srv.SetCoordinator(coord)
+				env.srv.sseKeepalive = tc.keepalive
+
+				tok, err := auth.NewSessionToken("admin", env.secret)
+				if err != nil {
+					t.Fatalf("NewSessionToken: %v", err)
+				}
+
+				committed := make(chan struct{})
+				releaseReplicator := make(chan struct{})
+				var once sync.Once
+				env.authStore.SetReplicator(func(_ uint8, _, _ []byte) error {
+					once.Do(func() { close(committed) })
+					<-releaseReplicator
+					return nil
+				})
+
+				ts := httptest.NewServer(env.srv.Handler())
+				defer ts.Close()
+
+				req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
+				req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+				resp, err := ts.Client().Do(req)
+				if err != nil {
+					t.Fatalf("GET /api/admin/cluster/events: %v", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+
+				done := make(chan string, 1)
+				go func() {
+					sc := bufio.NewScanner(resp.Body)
+					var out strings.Builder
+					for sc.Scan() {
+						out.WriteString(sc.Text())
+						out.WriteByte('\n')
+					}
+					done <- out.String()
+				}()
+
+				revokeDone := make(chan error, 1)
+				go func() {
+					_, ok, revErr := env.authStore.RevokeAdminSession(tok, env.secret)
+					if revErr != nil {
+						revokeDone <- revErr
+						return
+					}
+					if !ok {
+						revokeDone <- fmt.Errorf("RevokeAdminSession returned ok=false")
+						return
+					}
+					revokeDone <- nil
+				}()
+
+				select {
+				case <-committed:
+				case <-time.After(2 * time.Second):
+					close(releaseReplicator)
+					t.Fatal("RevokeAdminSession did not reach replicator hook after commit")
+				}
+
+				if tc.triggerCh {
+					if _, err := coord.RepLog().Append(replication.OpSet, []byte("post-logout-entry"), []byte("v")); err != nil {
+						close(releaseReplicator)
+						t.Fatalf("RepLog.Append: %v", err)
+					}
+				}
+
+				select {
+				case body := <-done:
+					if strings.Contains(body, "post-logout-entry") {
+						close(releaseReplicator)
+						t.Fatalf("post-commit entry leaked after logout: %q", body)
+					}
+					raw, parsed := extractSSEErrorData(t, body)
+					if raw != wantLogoutWire {
+						close(releaseReplicator)
+						t.Fatalf("CheckAuth-schedule logout SSE payload = %s, want exact match %s", raw, wantLogoutWire)
+					}
+					if parsed["reason"] != "logout" || strings.Count(raw, "logout") != 1 {
+						close(releaseReplicator)
+						t.Fatalf("unexpected logout payload: %s", raw)
+					}
+				case <-time.After(2 * time.Second):
+					close(releaseReplicator)
+					t.Fatal("/api/admin/cluster/events did not close between commit and notify")
+				}
+
+				close(releaseReplicator)
+				select {
+				case err := <-revokeDone:
+					if err != nil {
+						t.Fatalf("RevokeAdminSession: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("RevokeAdminSession did not finish after releasing replicator")
+				}
+			})
 		}
 	})
 
@@ -197,11 +345,116 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 
 		select {
 		case body := <-done:
-			if !strings.Contains(body, "event: error") {
-				t.Fatalf("expected error event on expired admin cluster stream, got %q", body)
+			raw, parsed := extractSSEErrorData(t, body)
+			if parsed["reason"] != "session_expired" {
+				t.Fatalf("expiry SSE payload = %s, want reason=session_expired", raw)
+			}
+			if parsed["error"] != auth.ErrSessionExpired.Error() {
+				t.Fatalf("expiry SSE error = %q, want %q", parsed["error"], auth.ErrSessionExpired.Error())
 			}
 		case <-time.After(time.Second):
 			t.Fatal("/api/admin/cluster/events did not close on 24h expiry")
+		}
+	})
+
+	t.Run("storage read failure emits auth_revoked distinct from logout and expiry", func(t *testing.T) {
+		var failReads atomic.Bool
+		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
+			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+				return errorfs.ErrInjected
+			}
+			return nil
+		}))
+		cache := pebble.NewCache(0)
+		defer cache.Unref()
+		db, err := pebble.Open("", &pebble.Options{
+			FS:     fs,
+			Cache:  cache,
+			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
+		})
+		if err != nil {
+			t.Fatalf("open pebble: %v", err)
+		}
+		defer db.Close()
+
+		loKey := make([]byte, 18)
+		loKey[0] = prefix.AdminUser
+		loKey[1] = 0x00
+		hiKey := make([]byte, 18)
+		hiKey[0] = prefix.AdminUser
+		hiKey[1] = 0x00
+		for i := 2; i < 18; i++ {
+			hiKey[i] = 0xFF
+		}
+		if err := db.Set(loKey, make([]byte, 8), pebble.Sync); err != nil {
+			t.Fatalf("seed loKey: %v", err)
+		}
+		if err := db.Set(hiKey, make([]byte, 8), pebble.Sync); err != nil {
+			t.Fatalf("seed hiKey: %v", err)
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatalf("db.Flush: %v", err)
+		}
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "admin-password-123"); err != nil {
+			t.Fatalf("CreateAdmin: %v", err)
+		}
+		secret := []byte("rest-storage-err-secret-32-byte!")
+		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
+		if err != nil {
+			t.Fatalf("NewSessionTokenWithTTL: %v", err)
+		}
+
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv := NewServer("127.0.0.1:0", nil, authStore, secret, nil, EmbedInfo{}, EnrichInfo{}, nil, t.TempDir(), nil)
+		defer srv.Close()
+		srv.SetStreamRegistry(reg)
+		srv.SetCoordinator(newTestCoordinator(t))
+		srv.sseKeepalive = 10 * time.Millisecond
+
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/admin/cluster/events: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		done := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			done <- out.String()
+		}()
+
+		failReads.Store(true)
+		select {
+		case body := <-done:
+			failReads.Store(false)
+			raw, parsed := extractSSEErrorData(t, body)
+			if parsed["reason"] != "auth_revoked" {
+				t.Fatalf("storage error SSE payload = %s, want reason=auth_revoked", raw)
+			}
+			if parsed["error"] != "admin session revoked" {
+				t.Fatalf("storage error SSE error = %q, want admin session revoked", parsed["error"])
+			}
+			if strings.Contains(raw, "logout") {
+				t.Fatalf("storage error misreported as logout: %s", raw)
+			}
+		case <-time.After(2 * time.Second):
+			failReads.Store(false)
+			t.Fatal("/api/admin/cluster/events did not close on storage read failure")
 		}
 	})
 }
@@ -903,8 +1156,10 @@ func TestRESTAdminClusterEvents_MidBatchRevocationStopsBeforeFrame2(t *testing.T
 	if strings.Contains(body, "rep-key-2") {
 		t.Fatalf("frame 2 was delivered after admin session revocation: %q", body)
 	}
-	if !strings.Contains(body, "event: error") {
-		t.Fatalf("expected error event on mid-batch revocation, got %q", body)
+	raw, parsed := extractSSEErrorData(t, body)
+	const wantLogoutWire = `{"error":"admin session logged out","reason":"logout"}`
+	if raw != wantLogoutWire || parsed["reason"] != "logout" {
+		t.Fatalf("mid-batch logout SSE payload = %s, want %s", raw, wantLogoutWire)
 	}
 }
 
@@ -1149,5 +1404,70 @@ func TestREST_MixedCaseRelationAliasesCanonicalized(t *testing.T) {
 			}
 			assertStamped(t, base.ID, "link "+tc.name)
 		})
+	}
+}
+
+func TestRESTRead_MalformedRelationshipRowReturnsRemainingValidRows(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+
+	wResp, err := env.eng.Write(ctx, &mbp.WriteRequest{
+		Vault:   "default",
+		Concept: "rest-malformed-rel",
+		Content: "Ada built Engine, wrote Notes, and designed Loom",
+		Entities: []mbp.InlineEntity{
+			{Name: "Ada", Type: "person"},
+			{Name: "Engine", Type: "concept"},
+			{Name: "Notes", Type: "concept"},
+			{Name: "Loom", Type: "concept"},
+		},
+		EntityRelationships: []mbp.InlineEntityRelationship{
+			{FromEntity: "Ada", ToEntity: "Engine", RelType: "built", Weight: 0.9},
+			{FromEntity: "Ada", ToEntity: "Notes", RelType: "wrote", Weight: 0.8},
+			{FromEntity: "Ada", ToEntity: "Loom", RelType: "designed", Weight: 0.7},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	id, err := storage.ParseULID(wResp.ID)
+	if err != nil {
+		t.Fatalf("ParseULID: %v", err)
+	}
+	ws := env.pstore.ResolveVaultPrefix("default")
+
+	iter, err := storage.PrefixIterator(env.db, keys.RelationshipEngramPrefix(ws, [16]byte(id)))
+	if err != nil {
+		t.Fatalf("PrefixIterator: %v", err)
+	}
+	var substantiveKeys [][]byte
+	for valid := iter.First(); valid; valid = iter.Next() {
+		if !bytes.Contains(iter.Value(), []byte("co_occurs_with")) {
+			substantiveKeys = append(substantiveKeys, bytes.Clone(iter.Key()))
+		}
+	}
+	if err := iter.Close(); err != nil {
+		t.Fatalf("iter.Close: %v", err)
+	}
+	if len(substantiveKeys) != 3 {
+		t.Fatalf("got %d substantive relationship keys, want 3", len(substantiveKeys))
+	}
+	if err := env.db.Set(substantiveKeys[0], []byte{0xff, 0x00, 0xfe}, pebble.NoSync); err != nil {
+		t.Fatalf("corrupt first relationship key: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/engrams/"+wResp.ID+"?read_only=true", nil)
+	w := httptest.NewRecorder()
+	env.srv.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/engrams/%s = %d (%q), want 200", wResp.ID, w.Code, w.Body.String())
+	}
+	var got ReadResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal ReadResponse: %v", err)
+	}
+	if len(got.EntityRelationships) != 2 {
+		t.Fatalf("GET /api/engrams/%s returned %d entity_relationships (%+v), want 2 valid rows",
+			wResp.ID, len(got.EntityRelationships), got.EntityRelationships)
 	}
 }

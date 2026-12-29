@@ -374,8 +374,15 @@ func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 	if err := batch.Delete(replHaltKey(), nil); err != nil {
 		return err
 	}
-	if err := position.commit(batch); err != nil {
-		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, err)
+	if a.applyGuard != nil {
+		a.applyGuard.Lock()
+	}
+	commitErr := position.commit(batch)
+	if a.applyGuard != nil {
+		a.applyGuard.Unlock()
+	}
+	if commitErr != nil {
+		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, commitErr)
 	}
 	a.snapshotPending = position == nil
 	a.lastApplied, a.lastSum, a.hasSum = seq, 0, false

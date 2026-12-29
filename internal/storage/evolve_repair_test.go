@@ -198,4 +198,25 @@ func TestRepairEvolveEntityCarry_MidIteratorErrorOnEntityCheckAndPredecessorScan
 	require.NotZero(t, flags&digestEntitiesFlag)
 	require.Zero(t, flags&digestRelationshipsFlag)
 	require.Equal(t, uint64(0), revs.Relationships)
+
+	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, succID, RelationshipRecord{
+		FromEntity: "Alpha", ToEntity: "Beta", RelType: "invokes", Weight: 0.7, Source: "inline",
+	}))
+	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, succID, RelationshipRecord{
+		FromEntity: "Beta", ToEntity: "Alpha", RelType: "notifies", Weight: 0.6, Source: "inline",
+	}))
+
+	var tolerant []RelationshipRecord
+	require.NoError(t, store.ScanEngramRelationships(ctx, ws, succID, func(rec RelationshipRecord) error {
+		tolerant = append(tolerant, rec)
+		return nil
+	}))
+	require.Len(t, tolerant, 2, "tolerant scan must skip malformed row and yield remaining valid rows")
+
+	var strictSeen []RelationshipRecord
+	err = store.ScanEngramRelationshipsStrict(ctx, ws, succID, func(rec RelationshipRecord) error {
+		strictSeen = append(strictSeen, rec)
+		return nil
+	})
+	require.Error(t, err, "strict scan must abort on malformed relationship row")
 }

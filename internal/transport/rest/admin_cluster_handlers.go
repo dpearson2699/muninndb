@@ -359,6 +359,60 @@ func (s *Server) handleAdminClusterTestNode(w http.ResponseWriter, r *http.Reque
 	s.sendJSON(w, http.StatusOK, resp)
 }
 
+type clusterEventErrorPayload struct {
+	Error  string `json:"error"`
+	Reason string `json:"reason"`
+}
+
+func classifyClusterEventsAuthErr(err error) error {
+	switch {
+	case errors.Is(err, auth.ErrSessionLoggedOut):
+		return stream.AuthRevokedWithReason("logout", err)
+	case errors.Is(err, auth.ErrSessionExpired):
+		return stream.AuthRevokedWithReason("session_expired", err)
+	default:
+		return err
+	}
+}
+
+func clusterEventsAuthErrorPayload(handle *stream.Handle, err error) clusterEventErrorPayload {
+	var revTyped *stream.AuthRevokedError
+	reason := handle.CloseReason()
+	if reason == "" {
+		if errors.As(err, &revTyped) && revTyped.Reason != "" {
+			reason = revTyped.Reason
+		} else if errors.As(context.Cause(handle.Context()), &revTyped) && revTyped.Reason != "" {
+			reason = revTyped.Reason
+		}
+	}
+
+	switch {
+	case reason == "logout" || errors.Is(err, auth.ErrSessionLoggedOut):
+		return clusterEventErrorPayload{
+			Error:  "admin session logged out",
+			Reason: "logout",
+		}
+	case reason == "session_expired" || errors.Is(err, auth.ErrSessionExpired):
+		return clusterEventErrorPayload{
+			Error:  auth.ErrSessionExpired.Error(),
+			Reason: "session_expired",
+		}
+	case errors.Is(err, auth.ErrSessionInvalid):
+		return clusterEventErrorPayload{
+			Error:  auth.ErrSessionInvalid.Error(),
+			Reason: "session_invalid",
+		}
+	default:
+		if reason == "" || reason == "closed" {
+			reason = "auth_revoked"
+		}
+		return clusterEventErrorPayload{
+			Error:  "admin session revoked",
+			Reason: reason,
+		}
+	}
+}
+
 func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -372,11 +426,7 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		if auth.AdminSessionFromContext(r.Context()) {
 			reqCtx := r.Context()
 			authCheck = func() error {
-				err := s.authStore.StreamStillAuthorized(reqCtx, "")
-				if errors.Is(err, auth.ErrSessionLoggedOut) {
-					return stream.AuthRevokedWithReason("logout", err)
-				}
-				return err
+				return classifyClusterEventsAuthErr(s.authStore.StreamStillAuthorized(reqCtx, ""))
 			}
 		} else if len(s.sessionSecret) > 0 {
 			if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
@@ -385,11 +435,7 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 				}
 				tok := cookie.Value
 				authCheck = func() error {
-					err := s.authStore.ValidateAdminSession(tok, s.sessionSecret)
-					if errors.Is(err, auth.ErrSessionLoggedOut) {
-						return stream.AuthRevokedWithReason("logout", err)
-					}
-					return err
+					return classifyClusterEventsAuthErr(s.authStore.ValidateAdminSession(tok, s.sessionSecret))
 				}
 			}
 		}
@@ -442,31 +488,39 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 	defer ping.Stop()
 
 	ctx := handle.Context()
+	emitTerminal := func(err error) {
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(ctx), stream.ErrAuthRevoked) {
+			payload, _ := json.Marshal(clusterEventsAuthErrorPayload(handle, err))
+			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+			flusher.Flush()
+			return
+		}
+		reason := handle.CloseReason()
+		if reason != "" && reason != "closed" {
+			_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+			flusher.Flush()
+		}
+	}
+
 	var lastSeq uint64
 	for {
 		select {
 		case <-ctx.Done():
-			reason := handle.CloseReason()
-			if errors.Is(context.Cause(ctx), stream.ErrAuthRevoked) && r.Context().Err() == nil {
-				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":\"admin session revoked\"}\n\n")
-				flusher.Flush()
-			} else if reason != "" && reason != "closed" && r.Context().Err() == nil {
-				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
-				flusher.Flush()
-			}
+			emitTerminal(context.Cause(ctx))
 			return
 		case <-ping.C:
 			if err := handle.CheckAuth(); err != nil {
-				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", err.Error())
-				flusher.Flush()
+				emitTerminal(err)
 				return
 			}
 			_, _ = fmt.Fprintf(w, "event: ping\ndata: {}\n\n")
 			flusher.Flush()
 		case <-ch:
 			if err := handle.CheckAuth(); err != nil {
-				_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", err.Error())
-				flusher.Flush()
+				emitTerminal(err)
 				return
 			}
 			entries, err := s.coordinator.RepLog().ReadSince(lastSeq, 50)
@@ -475,8 +529,7 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 			}
 			for _, e := range entries {
 				if err := handle.CheckAuth(); err != nil {
-					_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", err.Error())
-					flusher.Flush()
+					emitTerminal(err)
 					return
 				}
 				data, _ := json.Marshal(map[string]any{

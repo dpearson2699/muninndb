@@ -32,7 +32,7 @@ func vaultPeers(t *testing.T) (*storage.PebbleStore, *auth.Store, *storage.Pebbl
 		})
 		t.Cleanup(func() { require.NoError(t, ps.Close()) })
 		applier := NewApplier(db)
-		applier.SetApplyGuard(ps.TransitionCache().FlushGuard())
+		applier.SetApplyGuard(ps.ApplyGuard())
 		applier.SetCommitHooks(ps.InvalidateCommittedRepr, ps.InvalidateAllCaches)
 		return ps, auth.NewStore(db), applier, func(dst *Applier) { peer = dst }
 	}
@@ -99,7 +99,7 @@ func TestApplierVaultNameResolutionAfterReplacement(t *testing.T) {
 	ps := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
 	defer ps.Close()
 	applier := NewApplier(db)
-	applier.SetApplyGuard(ps.TransitionCache().FlushGuard())
+	applier.SetApplyGuard(ps.ApplyGuard())
 	applier.SetCommitHooks(ps.InvalidateCommittedRepr, ps.InvalidateAllCaches)
 	const name = "renamed"
 	ws := ps.VaultPrefix("source")

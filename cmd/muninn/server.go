@@ -1485,6 +1485,32 @@ func runServer() {
 		slog.Info(writetwin.StartLogMsg, "mode", writeTwinMode.String())
 	}
 
+	var replicaProbe func() bool
+	var clusterWriteGate engine.WriteGate
+	if coordinator != nil {
+		replicaProbe = coordinator.IsFollower
+		clusterWriteGate = func() error {
+			if coordinator.IsLeader() {
+				return nil
+			}
+			leaderID := coordinator.CortexID()
+			var leaderAddr string
+			if leaderID != "" && leaderID != clusterCfg.NodeID {
+				for _, n := range coordinator.KnownNodes() {
+					if n.NodeID == leaderID {
+						leaderAddr = n.Addr
+						break
+					}
+				}
+			}
+			return &mbp.NotLeaderError{
+				Role:       string(coordinator.Role()),
+				LeaderID:   leaderID,
+				LeaderAddr: leaderAddr,
+			}
+		}
+	}
+
 	// Build engine API - pass the full worker implementations
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            store,
@@ -1502,6 +1528,8 @@ func runServer() {
 		// label pipeline's credential/session hashes, so ids survive restarts.
 		QueryIDSecret: sessionSecret,
 		WriteTwinMode: writeTwinMode,
+		ReplicaProbe:  replicaProbe,
+		WriteGate:     clusterWriteGate,
 	})
 
 	eng.SetTransitionWorker(transitionWorkerImpl)
@@ -1762,26 +1790,7 @@ func runServer() {
 	// leader hint instead of a generic failure. gRPC and MBP map the engine's
 	// error at their own error boundaries.
 	if coordinator != nil {
-		gate := func() error {
-			if coordinator.IsLeader() {
-				return nil
-			}
-			leaderID := coordinator.CortexID()
-			var leaderAddr string
-			if leaderID != "" && leaderID != clusterCfg.NodeID {
-				for _, n := range coordinator.KnownNodes() {
-					if n.NodeID == leaderID {
-						leaderAddr = n.Addr
-						break
-					}
-				}
-			}
-			return &mbp.NotLeaderError{
-				Role:       string(coordinator.Role()),
-				LeaderID:   leaderID,
-				LeaderAddr: leaderAddr,
-			}
-		}
+		gate := clusterWriteGate
 		eng.SetWriteGate(gate)
 		authStore.SetWriteGate(gate)
 		restServer.SetWriteGate(gate)

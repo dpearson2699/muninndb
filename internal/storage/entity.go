@@ -549,6 +549,14 @@ func (ps *PebbleStore) ScanRelationships(ctx context.Context, ws [8]byte, fn fun
 // lookups because it uses the per-engram prefix (0x21|ws|engramID) rather than a full
 // vault scan.
 func (ps *PebbleStore) ScanEngramRelationships(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error {
+	return ps.scanEngramRelationships(ctx, ws, engramID, false, fn)
+}
+
+func (ps *PebbleStore) ScanEngramRelationshipsStrict(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error {
+	return ps.scanEngramRelationships(ctx, ws, engramID, true, fn)
+}
+
+func (ps *PebbleStore) scanEngramRelationships(ctx context.Context, ws [8]byte, engramID ULID, strictDecode bool, fn func(record RelationshipRecord) error) error {
 	prefix := keys.RelationshipEngramPrefix(ws, [16]byte(engramID))
 	rawIter, err := PrefixIterator(ps.db, prefix)
 	if err != nil {
@@ -568,8 +576,11 @@ func (ps *PebbleStore) ScanEngramRelationships(ctx context.Context, ws [8]byte, 
 		}
 		var rec RelationshipRecord
 		if err := msgpack.Unmarshal(val, &rec); err != nil {
-			firstErr = fmt.Errorf("scan engram relationships: decode: %w", err)
-			break
+			if strictDecode {
+				firstErr = fmt.Errorf("scan engram relationships: decode: %w", err)
+				break
+			}
+			continue
 		}
 		if err := fn(rec); err != nil {
 			firstErr = err

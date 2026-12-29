@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -858,4 +861,550 @@ func TestEvolveEntityLinkRepair_DeterministicUpdatedAtAcrossReplicas(t *testing.
 		ExpectedUpdatedAt: t0,
 	})
 	require.ErrorIs(t, err, ErrEnrichmentConflict, "pre-repair ExpectedUpdatedAt must still conflict")
+}
+
+func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(t *testing.T) {
+	setupLeaderFollower := func(t *testing.T) (
+		leaderEng *Engine,
+		followerEng *Engine,
+		followerStore *storage.PebbleStore,
+		followerDB *pebble.DB,
+		applier *replication.Applier,
+		drainToFollower func() int,
+		ws [8]byte,
+		oldULID storage.ULID,
+		succID storage.ULID,
+	) {
+		t.Helper()
+		ctx := context.Background()
+
+		var replMu sync.Mutex
+		var pending []replication.ReplicationEntry
+		var nextSeq uint64
+
+		leaderDB := openMemPebble(t)
+		leaderStore := storage.NewPebbleStore(leaderDB, storage.PebbleStoreConfig{
+			CacheSize: 1000,
+			RepLogAppend: func(op uint8, key, value []byte) error {
+				replMu.Lock()
+				nextSeq++
+				pending = append(pending, replication.ReplicationEntry{
+					Seq:   nextSeq,
+					Op:    replication.WALOp(op),
+					Key:   bytes.Clone(key),
+					Value: bytes.Clone(value),
+				})
+				replMu.Unlock()
+				return nil
+			},
+		})
+		t.Cleanup(func() { _ = leaderStore.Close() })
+		leaderFTS := fts.New(leaderDB)
+		leaderEng = newRepairEngine(leaderStore, leaderFTS, time.Hour)
+		t.Cleanup(leaderEng.Stop)
+
+		followerDB = openMemPebble(t)
+		followerStore = storage.NewPebbleStore(followerDB, storage.PebbleStoreConfig{CacheSize: 1000})
+		t.Cleanup(func() { _ = followerStore.Close() })
+		followerFTS := fts.New(followerDB)
+		followerEng = newRepairEngine(followerStore, followerFTS, time.Hour)
+		t.Cleanup(followerEng.Stop)
+
+		applier = replication.NewApplier(followerDB)
+		applier.SetApplyGuard(followerStore.ApplyGuard())
+		applier.SetCommitHooks(
+			func(repr []byte) {
+				followerStore.InvalidateCommittedRepr(repr)
+				followerStore.NoteCommittedRepr(repr)
+			},
+			func() {
+				followerStore.InvalidateAllCaches()
+				followerStore.ResetAllRetired()
+			},
+		)
+
+		drainToFollower = func() int {
+			replMu.Lock()
+			batch := pending
+			pending = nil
+			replMu.Unlock()
+			for _, entry := range batch {
+				require.NoError(t, applier.Apply(entry))
+			}
+			return len(batch)
+		}
+
+		resp, err := leaderEng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "test",
+			Concept: "repl-race",
+			Content: "Carl planted rosemary",
+			Entities: []mbp.InlineEntity{
+				{Name: "Carl", Type: "person"},
+				{Name: "rosemary", Type: "concept"},
+			},
+			EntityRelationships: []mbp.InlineEntityRelationship{
+				{FromEntity: "Carl", ToEntity: "rosemary", RelType: "planted", Weight: 0.9},
+			},
+		})
+		require.NoError(t, err)
+		ws = leaderStore.ResolveVaultPrefix("test")
+		oldULID, err = storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		succID = simulateStrippedEvolve(t, leaderEng, ws, oldULID, "Carl planted rosemary (v2)")
+		require.Positive(t, drainToFollower())
+		require.Empty(t, engramEntities(t, followerEng, ws, succID), "precondition: follower successor is stripped")
+		return leaderEng, followerEng, followerStore, followerDB, applier, drainToFollower, ws, oldULID, succID
+	}
+
+	assertNoOrphanKeys := func(t *testing.T, db *pebble.DB, ws [8]byte, id storage.ULID) {
+		t.Helper()
+		for _, pfx := range [][]byte{
+			keys.EntityEngramLinkPrefix(ws, [16]byte(id)),
+			keys.RelationshipEngramPrefix(ws, [16]byte(id)),
+		} {
+			iter, err := storage.PrefixIterator(db, pfx)
+			require.NoError(t, err)
+			hasAny := iter.First()
+			require.NoError(t, iter.Close())
+			require.False(t, hasAny, "unexpected orphan key under prefix %x", pfx[:1])
+		}
+		for _, name := range []string{"Carl", "rosemary"} {
+			revKey := keys.EntityReverseIndexKey(keys.EntityNameHash(name), ws, [16]byte(id))
+			_, closer, err := db.Get(revKey)
+			if err == nil {
+				_ = closer.Close()
+			}
+			require.ErrorIs(t, err, pebble.ErrNotFound, "unexpected orphan 0x23 reverse link for %s", name)
+			relIdxKey := keys.RelEntityIndexKey(ws, keys.EntityNameHash(name), [16]byte(id))
+			_, closer, err = db.Get(relIdxKey)
+			if err == nil {
+				_ = closer.Close()
+			}
+			require.ErrorIs(t, err, pebble.ErrNotFound, "unexpected orphan 0x26 rel-entity index for %s", name)
+		}
+	}
+
+	t.Run("replicated hard delete while repair paused before commit", func(t *testing.T) {
+		ctx := context.Background()
+		leaderEng, followerEng, followerStore, followerDB, _, drainToFollower, ws, _, succID := setupLeaderFollower(t)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		repairDone := make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			followerEng.repairEvolveVault(ctx, "test")
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+
+		_, err := leaderEng.Forget(ctx, &mbp.ForgetRequest{
+			Vault: "test",
+			ID:    succID.String(),
+			Hard:  true,
+		})
+		require.NoError(t, err)
+		require.Positive(t, drainToFollower())
+
+		close(resume)
+		select {
+		case <-repairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("repair did not finish after resume")
+		}
+		restore()
+
+		_, err = followerStore.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "replicated hard delete must not be resurrected by repair")
+		_, _, stateErr := followerStore.GetDigestState(ctx, ws, succID)
+		require.ErrorIs(t, stateErr, pebble.ErrNotFound)
+		assertNoOrphanKeys(t, followerDB, ws, succID)
+		for _, state := range []storage.LifecycleState{storage.StateActive, storage.StateSoftDeleted, storage.StateArchived} {
+			var found bool
+			require.NoError(t, followerStore.ScanEngramsByState(ctx, ws, state, func(id storage.ULID) error {
+				if id == succID {
+					found = true
+				}
+				return nil
+			}))
+			require.False(t, found)
+		}
+	})
+
+	t.Run("replicated vault clear while repair paused before commit", func(t *testing.T) {
+		ctx := context.Background()
+		leaderEng, followerEng, followerStore, followerDB, _, drainToFollower, ws, oldULID, succID := setupLeaderFollower(t)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		repairDone := make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			followerEng.repairEvolveVault(ctx, "test")
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+
+		require.NoError(t, leaderEng.ClearVault(ctx, "test"))
+		require.Positive(t, drainToFollower())
+
+		close(resume)
+		select {
+		case <-repairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("repair did not finish after resume")
+		}
+		restore()
+
+		_, err := followerStore.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "replicated vault clear must not leave resurrected successor")
+		_, err = followerStore.GetEngramUncached(ctx, ws, oldULID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "replicated vault clear must leave predecessor absent")
+		_, _, stateErr := followerStore.GetDigestState(ctx, ws, succID)
+		require.ErrorIs(t, stateErr, pebble.ErrNotFound)
+		assertNoOrphanKeys(t, followerDB, ws, succID)
+		mark, err := followerStore.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, uint8(0), mark, "repair must not stamp 0x2B watermark onto a cleared vault")
+	})
+
+	t.Run("replicated vault delete while repair paused before commit", func(t *testing.T) {
+		ctx := context.Background()
+		leaderEng, followerEng, followerStore, followerDB, _, drainToFollower, ws, oldULID, succID := setupLeaderFollower(t)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		repairDone := make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			followerEng.repairEvolveVault(ctx, "test")
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+
+		require.NoError(t, leaderEng.DeleteVault(ctx, "test"))
+		require.Positive(t, drainToFollower())
+
+		close(resume)
+		select {
+		case <-repairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("repair did not finish after resume")
+		}
+		restore()
+
+		_, err := followerStore.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "replicated vault delete must not leave resurrected successor")
+		_, err = followerStore.GetEngramUncached(ctx, ws, oldULID)
+		require.ErrorIs(t, err, storage.ErrNotFound)
+		_, _, stateErr := followerStore.GetDigestState(ctx, ws, succID)
+		require.ErrorIs(t, stateErr, pebble.ErrNotFound)
+		assertNoOrphanKeys(t, followerDB, ws, succID)
+		require.False(t, followerStore.VaultNameExists("test"))
+		mark, err := followerStore.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, uint8(0), mark, "repair must not stamp 0x2B watermark onto a deleted vault")
+	})
+
+	t.Run("follower suppresses out-of-band repair and receives leader-replicated repair and hard delete", func(t *testing.T) {
+		ctx := context.Background()
+
+		leaderDB := openMemPebble(t)
+		leaderLog := replication.NewReplicationLog(leaderDB)
+		leaderStore := storage.NewPebbleStore(leaderDB, storage.PebbleStoreConfig{
+			CacheSize:    1000,
+			RepLogAppend: replication.LocalAppendFunc(nil, leaderLog),
+			RepLogCommit: replication.LocalCommitFunc(nil, leaderLog),
+		})
+		t.Cleanup(func() { _ = leaderStore.Close() })
+		leaderFTS := fts.New(leaderDB)
+		leaderDelay := time.Hour
+		leaderEng := NewEngine(EngineConfig{
+			Store:             leaderStore,
+			FTSIndex:          leaderFTS,
+			ActivationEngine:  activation.New(leaderStore, &ftsAdapter{leaderFTS}, nil, &noopEmbedder{}),
+			TriggerSystem:     trigger.New(leaderStore, &ftsTrigAdapter{leaderFTS}, nil, &noopEmbedder{}),
+			Embedder:          &noopEmbedder{},
+			EvolveRepairDelay: &leaderDelay,
+		})
+		t.Cleanup(leaderEng.Stop)
+
+		followerDB := openMemPebble(t)
+		followerStore := storage.NewPebbleStore(followerDB, storage.PebbleStoreConfig{
+			CacheSize: 1000,
+			RepLogCommit: func(_ *pebble.Batch, _ func() error) error {
+				return mbp.ErrNotLeader
+			},
+		})
+		t.Cleanup(func() { _ = followerStore.Close() })
+		followerFTS := fts.New(followerDB)
+		followerDelay := time.Millisecond
+		followerEng := NewEngine(EngineConfig{
+			Store:             followerStore,
+			FTSIndex:          followerFTS,
+			ActivationEngine:  activation.New(followerStore, &ftsAdapter{followerFTS}, nil, &noopEmbedder{}),
+			TriggerSystem:     trigger.New(followerStore, &ftsTrigAdapter{followerFTS}, nil, &noopEmbedder{}),
+			Embedder:          &noopEmbedder{},
+			EvolveRepairDelay: &followerDelay,
+			ReplicaProbe:      func() bool { return true },
+		})
+		t.Cleanup(followerEng.Stop)
+
+		applier := replication.NewApplier(followerDB)
+		applier.SetApplyGuard(followerStore.ApplyGuard())
+		applier.SetCommitHooks(
+			func(repr []byte) {
+				followerStore.InvalidateCommittedRepr(repr)
+				followerStore.NoteCommittedRepr(repr)
+			},
+			func() {
+				followerStore.InvalidateAllCaches()
+				followerStore.ResetAllRetired()
+			},
+		)
+
+		var syncedSeq uint64
+		syncLog := func() int {
+			entries, err := leaderLog.ReadSince(syncedSeq, 1000)
+			require.NoError(t, err)
+			for _, e := range entries {
+				require.NoError(t, applier.Apply(e))
+				syncedSeq = e.Seq
+			}
+			return len(entries)
+		}
+
+		resp, err := leaderEng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "test",
+			Concept: "leader-repair",
+			Content: "Ada built Engine",
+			Entities: []mbp.InlineEntity{
+				{Name: "Ada", Type: "person"},
+				{Name: "Engine", Type: "concept"},
+			},
+			EntityRelationships: []mbp.InlineEntityRelationship{
+				{FromEntity: "Ada", ToEntity: "Engine", RelType: "built", Weight: 0.9},
+			},
+		})
+		require.NoError(t, err)
+		ws := leaderStore.ResolveVaultPrefix("test")
+		oldULID, err := storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		succID := simulateStrippedEvolve(t, leaderEng, ws, oldULID, "Ada refined Engine")
+		require.Positive(t, syncLog())
+
+		select {
+		case <-followerEng.evolveRepairDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("follower startup repair goroutine did not exit")
+		}
+		followerEng.repairEvolveVault(ctx, "test")
+		require.Empty(t, engramEntities(t, followerEng, ws, succID), "follower must not perform un-replicated repair")
+		mark, err := followerStore.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, uint8(0), mark, "follower must not set local 0x2B watermark")
+
+		leaderEng.repairEvolveVault(ctx, "test")
+		require.Positive(t, syncLog())
+		require.ElementsMatch(t, []string{"Ada", "Engine"}, engramEntities(t, followerEng, ws, succID))
+		require.Len(t, engramRelationships(t, followerEng, ws, succID), 2)
+		mark, err = followerStore.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, evolveRepairVersion, mark, "leader repair watermark must replicate to follower")
+
+		_, err = leaderEng.Forget(ctx, &mbp.ForgetRequest{
+			Vault: "test",
+			ID:    succID.String(),
+			Hard:  true,
+		})
+		require.NoError(t, err)
+		require.Positive(t, syncLog())
+
+		_, err = followerStore.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound)
+		assertNoOrphanKeys(t, followerDB, ws, succID)
+	})
+
+	t.Run("replicated update while repair paused preserves update and carries links", func(t *testing.T) {
+		ctx := context.Background()
+		leaderEng, followerEng, followerStore, _, _, drainToFollower, ws, _, succID := setupLeaderFollower(t)
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		repairDone := make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			followerEng.repairEvolveVault(ctx, "test")
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+
+		require.NoError(t, leaderEng.store.UpdateConfidence(ctx, ws, succID, 0.42))
+		require.Positive(t, drainToFollower())
+
+		close(resume)
+		select {
+		case <-repairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("repair did not finish after resume")
+		}
+		restore()
+
+		after, err := followerStore.GetEngramUncached(ctx, ws, succID)
+		require.NoError(t, err)
+		require.InDelta(t, float32(0.42), after.Confidence, 1e-6, "replicated confidence update must not be overwritten by stale staged repair bytes")
+		require.ElementsMatch(t, []string{"Carl", "rosemary"}, engramEntities(t, followerEng, ws, succID))
+	})
+
+	t.Run("non-leader write gate suppresses startup repair", func(t *testing.T) {
+		ctx := context.Background()
+		_, followerEng, followerStore, _, _, _, ws, _, succID := setupLeaderFollower(t)
+		followerEng.SetWriteGate(func() error { return &NotLeaderError{Role: "unknown"} })
+
+		followerEng.repairEvolveVault(ctx, "test")
+		require.Empty(t, engramEntities(t, followerEng, ws, succID))
+		mark, err := followerStore.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, uint8(0), mark)
+	})
+}
+
+func TestRead_MalformedRelationshipRowDoesNotHideSubsequentValidRows(t *testing.T) {
+	db := openMemPebble(t)
+	eng, _, _, cleanup := newEngineOverDB(t, db)
+	defer cleanup()
+	ctx := context.Background()
+
+	resp, err := eng.Write(ctx, &mbp.WriteRequest{
+		Vault:   "test",
+		Concept: "read-tolerant-rels",
+		Content: "Ada built Engine, wrote Notes, and designed Loom",
+		Entities: []mbp.InlineEntity{
+			{Name: "Ada", Type: "person"},
+			{Name: "Engine", Type: "concept"},
+			{Name: "Notes", Type: "concept"},
+			{Name: "Loom", Type: "concept"},
+		},
+		EntityRelationships: []mbp.InlineEntityRelationship{
+			{FromEntity: "Ada", ToEntity: "Engine", RelType: "built", Weight: 0.9},
+			{FromEntity: "Ada", ToEntity: "Notes", RelType: "wrote", Weight: 0.8},
+			{FromEntity: "Ada", ToEntity: "Loom", RelType: "designed", Weight: 0.7},
+		},
+	})
+	require.NoError(t, err)
+	ws := eng.store.ResolveVaultPrefix("test")
+	id, err := storage.ParseULID(resp.ID)
+	require.NoError(t, err)
+
+	var relKeys [][]byte
+	iter, err := storage.PrefixIterator(db, keys.RelationshipEngramPrefix(ws, [16]byte(id)))
+	require.NoError(t, err)
+	for valid := iter.First(); valid; valid = iter.Next() {
+		relKeys = append(relKeys, bytes.Clone(iter.Key()))
+	}
+	require.NoError(t, iter.Close())
+	require.GreaterOrEqual(t, len(relKeys), 3)
+
+	var substantiveKeys [][]byte
+	var expectedValid []mbp.InlineEntityRelationship
+	for _, k := range relKeys {
+		val, closer, gErr := db.Get(k)
+		require.NoError(t, gErr)
+		raw := bytes.Clone(val)
+		require.NoError(t, closer.Close())
+		if !bytes.Contains(raw, []byte("co_occurs_with")) {
+			substantiveKeys = append(substantiveKeys, k)
+		}
+	}
+	require.Len(t, substantiveKeys, 3)
+
+	require.NoError(t, db.Set(substantiveKeys[0], []byte{0xff, 0x00, 0xfe}, pebble.NoSync))
+	require.NoError(t, eng.store.ScanEngramRelationships(ctx, ws, id, func(r storage.RelationshipRecord) error {
+		if r.RelType != "co_occurs_with" {
+			expectedValid = append(expectedValid, mbp.InlineEntityRelationship{
+				FromEntity: r.FromEntity,
+				ToEntity:   r.ToEntity,
+				RelType:    r.RelType,
+				Weight:     r.Weight,
+			})
+		}
+		return nil
+	}))
+	require.Len(t, expectedValid, 2)
+
+	corruptEntKey := keys.EntityKey(ws, keys.EntityNameHash("Ada"))
+	require.NoError(t, db.Set(corruptEntKey, []byte{0xff, 0x00, 0xfe}, pebble.NoSync))
+
+	readResp, err := eng.Read(ctx, &mbp.ReadRequest{Vault: "test", ID: resp.ID, ReadOnly: true})
+	require.NoError(t, err)
+	require.Equal(t, expectedValid, readResp.EntityRelationships, "malformed first relationship row must not hide the two subsequent valid rows on ordinary Read")
+	require.Len(t, readResp.Entities, 4, "malformed 0x1F entity record must not hide subsequent entities on ordinary Read")
+
+	_, err = eng.Evolve(ctx, "test", resp.ID, "read-tolerant-rels-v2", "Ada updated her designs", nil, "update")
+	require.Error(t, err, "Evolve must fail strictly on malformed predecessor relationship row")
+
+	succID := simulateStrippedEvolve(t, eng, ws, id, "stripped successor")
+	_, _, err = eng.repairEvolveEntityLinksOnce(ws)
+	require.Error(t, err, "repair must fail strictly on malformed predecessor relationship row")
+	eng.repairEvolveVault(ctx, "test")
+	mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	require.NoError(t, err)
+	require.Equal(t, uint8(0), mark, "strict repair failure must leave vault watermark unmarked")
+	require.Empty(t, engramEntities(t, eng, ws, succID))
 }

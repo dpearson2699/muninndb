@@ -180,3 +180,63 @@ func TestServerWiresVaultCountsIntoTheCluster(t *testing.T) {
 			"a promotion that runs first takes the leader role on a follower's stale counts")
 	}
 }
+
+func TestWireApplierToStore_SerializesEvolveRepairWithReplicatedDelete(t *testing.T) {
+	ctx := context.Background()
+	store, db := wiringOpen(t, t.TempDir())
+	defer store.Close()
+
+	ws := store.VaultPrefix("repair-wire")
+	if err := store.WriteVaultName(ws, "repair-wire"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{
+		Concept: "wired-target",
+		Content: "target engram for applier serialization",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	delBatch := db.NewBatch()
+	if err := delBatch.Delete(keys.EngramKey(ws, id), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := delBatch.Delete(keys.MetaKey(ws, id), nil); err != nil {
+		t.Fatal(err)
+	}
+	repr := append([]byte(nil), delBatch.Repr()...)
+	delBatch.Close()
+
+	applier := replication.NewApplier(db)
+	wireApplierToStore(applier, store)
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, gotID storage.ULID) {
+		if op == "RepairEvolveEntityCarry:beforeCommit" && gotID == id {
+			close(paused)
+			<-resume
+		}
+	})
+	defer restore()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, rErr := store.RepairEvolveEntityCarry(ctx, ws, id, []string{"Alice"}, nil, 0x08)
+		errCh <- rErr
+	}()
+
+	<-paused
+	if err := applier.Apply(replication.ReplicationEntry{Seq: 1, Op: replication.OpBatch, Value: repr}); err != nil {
+		close(resume)
+		t.Fatalf("applier.Apply: %v", err)
+	}
+	close(resume)
+	if err := <-errCh; err != nil {
+		t.Fatalf("RepairEvolveEntityCarry: %v", err)
+	}
+	if _, err := store.GetEngramUncached(ctx, ws, id); err == nil {
+		t.Fatal("wireApplierToStore did not prevent paused repair from resurrecting replicated hard delete")
+	}
+}

@@ -17,7 +17,7 @@ import (
 // rest of the process, so its clean Close writes no clean-shutdown marker and
 // the next start recounts (STO-30).
 func wireApplierToStore(applier *replication.Applier, store *storage.PebbleStore) {
-	applier.SetApplyGuard(store.TransitionCache().FlushGuard())
+	applier.SetApplyGuard(store.ApplyGuard())
 	applier.SetCommitHooks(
 		func(repr []byte) {
 			store.InvalidateCommittedRepr(repr)

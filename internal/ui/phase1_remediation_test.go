@@ -702,7 +702,7 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		ts := httptest.NewServer(srv)
 		defer ts.Close()
 
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events?after_seq=0", nil)
 		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
 		resp, err := ts.Client().Do(req)
 		if err != nil {
@@ -940,7 +940,7 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		ts := httptest.NewServer(srv)
 		defer ts.Close()
 
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events?after_seq=0", nil)
 		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
 		resp, err := ts.Client().Do(req)
 		if err != nil {
