@@ -73,7 +73,8 @@ var appendInfra = map[string]bool{
 
 // appendReadOnly: read/query methods, safe for append.
 var appendReadOnly = map[string]bool{
-	"Activate": true, "ActivateWithStructuredFilter": true, "ActivityCounts": true,
+	"VaultSpaceStatus": true,
+	"Activate":         true, "ActivateWithStructuredFilter": true, "ActivityCounts": true,
 	"CountChildren": true, "CountEmbedded": true, "EmbedStats": true,
 	"Explain": true, "ExportGraph": true, "ExportVault": true, "FindByEntity": true,
 	"FindSimilarEntities": true, "GetAnnotations": true, "GetAssociations": true,
@@ -195,6 +196,7 @@ func guardedOps(eng *Engine, ap context.Context) map[string]func() error {
 		"StartMerge":           func() error { _, e := eng.StartMerge(ap, v, "t", false); return e },
 		"StartClone":           func() error { _, e := eng.StartClone(ap, v, "n"); return e },
 		"StartImport":          func() error { _, e := eng.StartImport(ap, v, "", 0, false, nil); return e },
+		"RollbackVaultSpace":   func() error { _, err := eng.RollbackVaultSpace(ap, v); return err },
 		"StartReembedVault":    func() error { _, e := eng.StartReembedVault(ap, v, "m"); return e },
 		"ReindexFTSVault":      func() error { _, e := eng.ReindexFTSVault(ap, v); return e },
 	}

@@ -322,3 +322,20 @@ func TestRing_TotalCapAcrossVaults(t *testing.T) {
 		t.Fatalf("the most recent vault lost entries to the global cap: %d", r.Len(last))
 	}
 }
+
+func TestEstimatedTwinGuardUsesOnlyLaterWrites(t *testing.T) {
+	for _, tc := range []struct {
+		matches int
+		status  string
+	}{{25, GuardOK}, {26, GuardTooHomogeneous}} {
+		holdout := rank1(500-tc.matches, 0.62, tc.matches, 0.95)
+		scores := append(holdout, rank1(490, 0.72, 10, 0.99)...)
+		threshold, status, share := Estimate(scores)
+		if !threshold.OK || threshold.Source != "estimated" || threshold.Value != math.Nextafter(0.7249, 1) || status != tc.status || share != float64(tc.matches)/500 {
+			t.Fatalf("matches=%d threshold=%+v guard=%s share=%v", tc.matches, threshold, status, share)
+		}
+		if short, _, _ := Estimate(scores[:999]); short.OK {
+			t.Fatal("estimated from fewer than 500 training writes")
+		}
+	}
+}
