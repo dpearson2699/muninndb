@@ -1675,10 +1675,11 @@ type ReplicationMeta struct {
 	HeadDigest    [32]byte
 	PruneFloor    uint64
 	HandoffID     [16]byte
+	ProofGen      uint64
 }
 
 func EncodeReplicationMeta(m ReplicationMeta) ([]byte, error) {
-	w := newBinWriter(132 + len(m.LeaderID) + len(m.VotedFor))
+	w := newBinWriter(140 + len(m.LeaderID) + len(m.VotedFor))
 	w.u64(m.Term)
 	w.str(m.LeaderID)
 	w.str(m.VotedFor)
@@ -1688,6 +1689,7 @@ func EncodeReplicationMeta(m ReplicationMeta) ([]byte, error) {
 	w.fixed32(m.HeadDigest)
 	w.u64(m.PruneFloor)
 	w.fixed16(m.HandoffID)
+	w.u64(m.ProofGen)
 	return EncodeEnvelope(KindReplicationMeta, CurrentVersion, w.buf)
 }
 
@@ -1723,6 +1725,9 @@ func DecodeReplicationMeta(raw []byte) (ReplicationMeta, error) {
 		return ReplicationMeta{}, err
 	}
 	if m.HandoffID, err = r.fixed16(); err != nil {
+		return ReplicationMeta{}, err
+	}
+	if m.ProofGen, err = r.u64(); err != nil {
 		return ReplicationMeta{}, err
 	}
 	if err = r.finish(); err != nil {
@@ -1788,19 +1793,26 @@ func DecodeReplHalt(raw []byte) (ReplHalt, error) {
 }
 
 type NodeRoot struct {
-	Format        uint32
-	MinReader     uint32
-	ActiveDataset [16]byte
-	ActiveSeq     uint64
-	HistoryID     [16]byte
-	RootRev       uint64
+	Format          uint32
+	MinReader       uint32
+	ActiveDataset   [16]byte
+	PhysicalDataset [16]byte
+	ActiveSeq       uint64
+	HistoryID       [16]byte
+	RootRev         uint64
 }
 
 func EncodeNodeRoot(n NodeRoot) ([]byte, error) {
-	w := newBinWriter(56)
+	phys := n.PhysicalDataset
+	var zero16 [16]byte
+	if phys == zero16 {
+		phys = n.ActiveDataset
+	}
+	w := newBinWriter(72)
 	w.u32(n.Format)
 	w.u32(n.MinReader)
 	w.fixed16(n.ActiveDataset)
+	w.fixed16(phys)
 	w.u64(n.ActiveSeq)
 	w.fixed16(n.HistoryID)
 	w.u64(n.RootRev)
@@ -1821,6 +1833,9 @@ func DecodeNodeRoot(raw []byte) (NodeRoot, error) {
 		return NodeRoot{}, err
 	}
 	if n.ActiveDataset, err = r.fixed16(); err != nil {
+		return NodeRoot{}, err
+	}
+	if n.PhysicalDataset, err = r.fixed16(); err != nil {
 		return NodeRoot{}, err
 	}
 	if n.ActiveSeq, err = r.u64(); err != nil {

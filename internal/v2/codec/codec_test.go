@@ -446,7 +446,7 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 		t.Fatalf("ReplicationEntry mismatch: %+v (%v)", got, err)
 	}
 
-	rm := codec.ReplicationMeta{Term: 3, LeaderID: "cortex-1", VotedFor: "node-a", AppliedSeq: 10, AppliedDigest: [32]byte{1}, HeadSeq: 12, HeadDigest: [32]byte{2}, PruneFloor: 4, HandoffID: [16]byte{9}}
+	rm := codec.ReplicationMeta{Term: 3, LeaderID: "cortex-1", VotedFor: "node-a", AppliedSeq: 10, AppliedDigest: [32]byte{1}, HeadSeq: 12, HeadDigest: [32]byte{2}, PruneFloor: 4, HandoffID: [16]byte{9}, ProofGen: 5}
 	b, err = codec.EncodeReplicationMeta(rm)
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +464,7 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 		t.Fatalf("ReplHalt mismatch: %+v (%v)", got, err)
 	}
 
-	nr := codec.NodeRoot{Format: 2, MinReader: 2, ActiveDataset: [16]byte{1}, ActiveSeq: 42, HistoryID: [16]byte{2}, RootRev: 42}
+	nr := codec.NodeRoot{Format: 2, MinReader: 2, ActiveDataset: [16]byte{1}, PhysicalDataset: [16]byte{3}, ActiveSeq: 42, HistoryID: [16]byte{2}, RootRev: 42}
 	b, err = codec.EncodeNodeRoot(nr)
 	if err != nil {
 		t.Fatal(err)
@@ -491,7 +491,7 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 		t.Fatalf("ProvenanceRecord mismatch: %+v (%v)", got, err)
 	}
 
-	job := codec.WorkJob{Stage: 2, SpaceID: [32]byte{5}, EngramID: [16]byte{6}, InputRev: 3, ClaimToken: "tok-1", ProviderGen: 2, LeaderTerm: 4, ClaimedAtNs: 1234, DueAtNs: 5678}
+	job := codec.WorkJob{Stage: 2, SpaceID: [32]byte{5}, EngramID: [16]byte{6}, InputRev: 3, ClaimToken: "tok-1", ProviderGen: 2, LeaderTerm: 4, ClaimedAtNs: 1234, DueAtNs: 5678, InvalidatedFields: codec.EnrichFieldTags | codec.EnrichFieldSummary}
 	b, err = codec.EncodeWorkJob(job)
 	if err != nil {
 		t.Fatal(err)
@@ -564,5 +564,49 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 	}
 	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.ReplicationMetaKey(), metaEnc); !errors.Is(err, prefix.ErrInvalidTopLevel) {
 		t.Fatalf("ReplicationMeta must be rejected as ReplOpSet key, got %v", err)
+	}
+
+	entAEnc, err := codec.EncodeEntityRecord(codec.EntityRecord{Name: "alpha", EntityType: "tech", Confidence: 1, MentionCount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entBEnc, err := codec.EncodeEntityRecord(codec.EntityRecord{Name: "beta", EntityType: "tech", Confidence: 1, MentionCount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.EntityKey(scope, "alpha"), entAEnc); err != nil {
+		t.Fatalf("matching Entity key+payload rejected: %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.EntityKey(scope, "alpha"), entBEnc); !errors.Is(err, codec.ErrMalformedPayload) {
+		t.Fatalf("mismatched Entity key+payload must fail ErrMalformedPayload, got %v", err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(prefix.EntityKey(scope, "alpha"), entBEnc); !errors.Is(err, codec.ErrMalformedPayload) {
+		t.Fatalf("snapshot mismatched Entity key+payload must fail ErrMalformedPayload, got %v", err)
+	}
+
+	relEnc, err := codec.EncodeRelationshipRecord(codec.RelationshipRecord{From: "alpha", Predicate: "uses", To: "beta", Confidence: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relWrongEnc, err := codec.EncodeRelationshipRecord(codec.RelationshipRecord{From: "gamma", Predicate: "uses", To: "beta", Confidence: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.RelationshipKey(scope, id1, "alpha", "uses", "beta"), relEnc); err != nil {
+		t.Fatalf("matching Relationship key+payload rejected: %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.RelationshipKey(scope, id1, "alpha", "uses", "beta"), relWrongEnc); !errors.Is(err, codec.ErrMalformedPayload) {
+		t.Fatalf("mismatched Relationship key+payload must fail ErrMalformedPayload, got %v", err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(prefix.RelationshipKey(scope, id1, "alpha", "uses", "beta"), relWrongEnc); !errors.Is(err, codec.ErrMalformedPayload) {
+		t.Fatalf("snapshot mismatched Relationship key+payload must fail ErrMalformedPayload, got %v", err)
+	}
+
+	archEnc, err := codec.EncodeAssocEdge(codec.AssocEdge{RelType: codec.RelContradicts, Weight: 0.5, Confidence: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.ArchiveAssocKey(scope, id1, uint16(codec.RelRelatesTo), id2), archEnc); !errors.Is(err, codec.ErrMalformedPayload) {
+		t.Fatalf("mismatched ArchiveAssoc key+payload must fail ErrMalformedPayload, got %v", err)
 	}
 }

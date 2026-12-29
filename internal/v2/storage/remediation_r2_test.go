@@ -324,12 +324,14 @@ func TestR2_P1_3_FollowerFiniteLeaseExpiryAndRechecks(t *testing.T) {
 		t.Fatalf("P1-3: PeerGrant without finite deadline must fail ErrInvalidPeerGrant, got %v", err)
 	}
 
+	auth := testSnapshotAuth(t)
 	leader, err := Open(Options{
 		Path:             "p13-leader",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -352,6 +354,7 @@ func TestR2_P1_3_FollowerFiniteLeaseExpiryAndRechecks(t *testing.T) {
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -442,12 +445,14 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 	datasetID := NewULIDAt(clock.NowUnixNano() + 1)
 	ctx := context.Background()
 
+	auth := testSnapshotAuth(t)
 	leader, err := Open(Options{
 		Path:             "p14-leader",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -468,6 +473,7 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -516,8 +522,12 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 	}
 
 	m3 := snap3.Manifest()
-	zeroRowsManifest := BuildSnapshotManifest(datasetID, historyID, m3.Position, m3.PrefixProofs, nil)
-	if _, err := StageSnapshot(ctx, zeroRowsManifest, NewSliceSnapshotIterator(nil), vfs.NewMem(), "zero-rows"); !errors.Is(err, ErrReplicationDigest) {
+	proofs3 := readSnapshotProofs(t, snap3)
+	zeroRowsManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, nil, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageSnapshot(ctx, zeroRowsManifest, NewSliceSnapshotIterator(nil), NewSliceProofIterator(proofs3), auth, vfs.NewMem(), "zero-rows"); !errors.Is(err, ErrReplicationDigest) {
 		t.Fatalf("P1-4: staging zero rows claiming Seq=3 must fail ErrReplicationDigest, got %v", err)
 	}
 
@@ -534,7 +544,11 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tamperedSnap, err := StageSnapshot(ctx, m3, iter3, tamperedFS, "tamper-target")
+	piter3, err := snap3.OpenProofIterator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedSnap, err := StageSnapshot(ctx, m3, iter3, piter3, auth, tamperedFS, "tamper-target")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,6 +583,8 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		TargetSeq:        m3.Position.Seq,
 		TargetDigest:     m3.Position.Digest,
 		ContentDigest:    m3.ContentDigest,
+		ProofsDigest:     m3.ProofsDigest,
+		ManifestDigest:   m3.ManifestDigest,
 		ClearHalt:        true,
 		AllowRollback:    true,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
@@ -588,6 +604,8 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		TargetSeq:        m2.Position.Seq,
 		TargetDigest:     m2.Position.Digest,
 		ContentDigest:    m2.ContentDigest,
+		ProofsDigest:     m2.ProofsDigest,
+		ManifestDigest:   m2.ManifestDigest,
 		ClearHalt:        true,
 		AllowRollback:    false,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
@@ -605,6 +623,8 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		TargetSeq:        m2.Position.Seq,
 		TargetDigest:     m2.Position.Digest,
 		ContentDigest:    wrongContentDigest,
+		ProofsDigest:     m2.ProofsDigest,
+		ManifestDigest:   m2.ManifestDigest,
 		ClearHalt:        true,
 		AllowRollback:    true,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
@@ -623,6 +643,8 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		TargetSeq:        m2.Position.Seq,
 		TargetDigest:     m2.Position.Digest,
 		ContentDigest:    m2.ContentDigest,
+		ProofsDigest:     m2.ProofsDigest,
+		ManifestDigest:   m2.ManifestDigest,
 		ClearHalt:        true,
 		AllowRollback:    true,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
@@ -639,13 +661,13 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 	}
 
 	brokenProofs := []codec.ReplicationChainProof{
-		m3.PrefixProofs[1],
+		proofs3[1],
 		{
-			Seq:         m3.PrefixProofs[2].Seq,
-			Term:        m3.PrefixProofs[2].Term,
-			HistoryID:   m3.PrefixProofs[2].HistoryID,
+			Seq:         proofs3[2].Seq,
+			Term:        proofs3[2].Term,
+			HistoryID:   proofs3[2].HistoryID,
 			PrevDigest:  [32]byte{0xDE, 0xAD},
-			EntryDigest: m3.PrefixProofs[2].EntryDigest,
+			EntryDigest: proofs3[2].EntryDigest,
 		},
 	}
 	iter3b, _ := snap3.OpenIterator()
@@ -661,13 +683,11 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		rows3 = append(rows3, kv)
 	}
 	_ = iter3b.Close()
-	brokenManifest := BuildSnapshotManifest(datasetID, historyID, m3.Position, brokenProofs, rows3)
-	brokenSnap, err := StageSnapshot(ctx, brokenManifest, NewSliceSnapshotIterator(rows3), vfs.NewMem(), "broken-chain")
+	brokenManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, brokenProofs, rows3, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer brokenSnap.Close()
-	if err := follower.InstallSnapshot(ctx, peer, brokenSnap); !errors.Is(err, ErrReplicationDigest) {
+	if _, err := StageSnapshot(ctx, brokenManifest, NewSliceSnapshotIterator(rows3), NewSliceProofIterator(brokenProofs), auth, vfs.NewMem(), "broken-chain"); !errors.Is(err, ErrReplicationDigest) {
 		t.Fatalf("P1-4: broken PrevDigest chain proof must fail ErrReplicationDigest, got %v", err)
 	}
 }
@@ -813,12 +833,14 @@ func TestR2_P1_6_DatasetAuthorizationBoundToPinnedAndDecisionRoots(t *testing.T)
 	sharedIncID := NewULIDAt(clock.NowUnixNano() + 4)
 	ctx := context.Background()
 
+	auth := testSnapshotAuth(t)
 	d2Leader, err := Open(Options{
 		Path:             "p16-d2-leader",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        d2,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -834,7 +856,10 @@ func TestR2_P1_6_DatasetAuthorizationBoundToPinnedAndDecisionRoots(t *testing.T)
 	defer d2Leader.Close()
 
 	d2Admin, _ := policy.IssueGrant(policy.GrantSpec{Principal: "admin", Mode: policy.ModeAdmin, DatasetID: d2, OpClass: policy.OpAdmin})
-	pvD2 := &PreparedCreateVault{Name: "shared", VaultID: sharedVaultID, IncarnationID: sharedIncID, estBytes: 128}
+	pvD2, err := prepareCreateVaultWithIDs("shared", sharedVaultID, sharedIncID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d2Leader.Submit(ctx, d2Admin, pvD2); err != nil {
 		t.Fatal(err)
 	}
@@ -856,6 +881,7 @@ func TestR2_P1_6_DatasetAuthorizationBoundToPinnedAndDecisionRoots(t *testing.T)
 		Clock:            clock,
 		DatasetID:        d1,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -871,7 +897,10 @@ func TestR2_P1_6_DatasetAuthorizationBoundToPinnedAndDecisionRoots(t *testing.T)
 	defer node.Close()
 
 	d1Admin, _ := policy.IssueGrant(policy.GrantSpec{Principal: "admin", Mode: policy.ModeAdmin, DatasetID: d1, OpClass: policy.OpAdmin})
-	pvD1 := &PreparedCreateVault{Name: "shared", VaultID: sharedVaultID, IncarnationID: sharedIncID, estBytes: 128}
+	pvD1, err := prepareCreateVaultWithIDs("shared", sharedVaultID, sharedIncID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := node.Submit(ctx, d1Admin, pvD1); err != nil {
 		t.Fatal(err)
 	}
@@ -903,6 +932,8 @@ func TestR2_P1_6_DatasetAuthorizationBoundToPinnedAndDecisionRoots(t *testing.T)
 		TargetSeq:        mD2.Position.Seq,
 		TargetDigest:     mD2.Position.Digest,
 		ContentDigest:    mD2.ContentDigest,
+		ProofsDigest:     mD2.ProofsDigest,
+		ManifestDigest:   mD2.ManifestDigest,
 		ClearHalt:        true,
 		AllowRollback:    true,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
@@ -1011,12 +1042,14 @@ func TestR2_P1_7_CacheGenerationIsolationAcrossSnapshotReplacement(t *testing.T)
 	datasetID := NewULIDAt(clock.NowUnixNano() + 1)
 	ctx := context.Background()
 
+	auth := testSnapshotAuth(t)
 	leaderA, err := Open(Options{
 		Path:             "p17-leader-a",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -1037,6 +1070,7 @@ func TestR2_P1_7_CacheGenerationIsolationAcrossSnapshotReplacement(t *testing.T)
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -1098,6 +1132,7 @@ func TestR2_P1_7_CacheGenerationIsolationAcrossSnapshotReplacement(t *testing.T)
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -1141,6 +1176,8 @@ func TestR2_P1_7_CacheGenerationIsolationAcrossSnapshotReplacement(t *testing.T)
 		TargetSeq:        mPrefix.Position.Seq,
 		TargetDigest:     mPrefix.Position.Digest,
 		ContentDigest:    mPrefix.ContentDigest,
+		ProofsDigest:     mPrefix.ProofsDigest,
+		ManifestDigest:   mPrefix.ManifestDigest,
 		ClearHalt:        true,
 		AllowRollback:    true,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
@@ -1356,12 +1393,14 @@ func TestR2_P2_3_LargeMultiVectorSnapshotOver18MiBInstallsCleanly(t *testing.T) 
 	datasetID := NewULIDAt(clock.NowUnixNano() + 1)
 	ctx := context.Background()
 
+	auth := testSnapshotAuth(t)
 	leader, err := Open(Options{
 		Path:             "p23-leader",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: 50 * time.Microsecond,
 	})
 	if err != nil {
@@ -1459,6 +1498,7 @@ func TestR2_P2_3_LargeMultiVectorSnapshotOver18MiBInstallsCleanly(t *testing.T) 
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -2091,12 +2131,14 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 	t.Run("incremental_replica_apply", func(t *testing.T) {
 		historyID := NewULIDAt(clock.NowUnixNano() + 500)
 		datasetID := NewULIDAt(clock.NowUnixNano() + 501)
+		auth := testSnapshotAuth(t)
 		leader, err := Open(Options{
 			Path:             "p32-repl-leader",
 			FS:               vfs.NewMem(),
 			Clock:            clock,
 			DatasetID:        datasetID,
 			HistoryID:        historyID,
+			SnapshotAuth:     auth,
 			GroupCommitDelay: -1,
 			InitialRole: RoleFence{
 				Role:              RoleLeader,
@@ -2118,6 +2160,7 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 			Clock:            clock,
 			DatasetID:        datasetID,
 			HistoryID:        historyID,
+			SnapshotAuth:     auth,
 			GroupCommitDelay: -1,
 			InitialRole: RoleFence{
 				Role:              RoleFollower,
@@ -2183,6 +2226,7 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 				Clock:            clock,
 				DatasetID:        datasetID,
 				HistoryID:        historyID,
+				SnapshotAuth:     auth,
 				GroupCommitDelay: -1,
 				InitialRole: RoleFence{
 					Role:              RoleFollower,
@@ -2205,11 +2249,12 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 
 		fCtrl := reopenFollower()
 		beforeFull := blockReads(fCtrl.db)
-		incs, _, err := scanVaultRegistrations(fCtrl.db, datasetID)
+		physDS := fCtrl.PhysicalDatasetID()
+		incs, _, err := scanVaultRegistrations(fCtrl.db, physDS)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := scanRetiredBitmapPagesForVaults(fCtrl.db, datasetID, incs); err != nil {
+		if _, err := scanRetiredBitmapPagesForVaults(fCtrl.db, physDS, incs); err != nil {
 			t.Fatal(err)
 		}
 		fullScanBlocks := blockReads(fCtrl.db) - beforeFull

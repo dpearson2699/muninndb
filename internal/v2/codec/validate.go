@@ -124,8 +124,18 @@ func validateAuthValue(key, value []byte) error {
 		}
 		return nil
 	case prefix.KindAuthArchiveAssoc:
-		_, err := DecodeAssocEdge(value)
-		return err
+		_, _, relType, _, err := prefix.ParseArchiveAssocKey(key)
+		if err != nil {
+			return err
+		}
+		edge, err := DecodeAssocEdge(value)
+		if err != nil {
+			return err
+		}
+		if uint16(edge.RelType) != relType {
+			return ErrMalformedPayload
+		}
+		return nil
 	case prefix.KindAuthLineageMember:
 		_, err := DecodeLineageMember(value)
 		return err
@@ -169,14 +179,40 @@ func validateAuthValue(key, value []byte) error {
 		}
 		return nil
 	case prefix.KindAuthEntity:
-		_, err := DecodeEntityRecord(value)
-		return err
+		_, name, err := prefix.ParseEntityKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := DecodeEntityRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec.Name != name {
+			return ErrMalformedPayload
+		}
+		return nil
 	case prefix.KindAuthEntityMention:
+		if _, _, ent, err := prefix.ParseEntityMentionKey(key); err != nil || ent == "" {
+			return prefix.ErrInvalidKey
+		}
 		return DecodeMarker(value)
 	case prefix.KindAuthRelationship:
-		_, err := DecodeRelationshipRecord(value)
-		return err
+		_, _, from, pred, to, err := prefix.ParseRelationshipKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := DecodeRelationshipRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec.From != from || rec.Predicate != pred || rec.To != to {
+			return ErrMalformedPayload
+		}
+		return nil
 	case prefix.KindAuthCoOccurrence:
+		if _, a, b, err := prefix.ParseCoOccurrenceKey(key); err != nil || a == "" || b == "" || !(a < b) {
+			return prefix.ErrInvalidKey
+		}
 		_, err := DecodeCoOccurrence(value)
 		return err
 	case prefix.KindAuthSpaceSpec:

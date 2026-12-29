@@ -241,12 +241,31 @@ func ParseReplicationEntryKey(key []byte) (uint64, error) {
 	return binary.BigEndian.Uint64(key[2:10]), nil
 }
 
-func ReplicationChainProofKey(seq uint64) []byte {
-	buf := make([]byte, 10)
+func ReplicationChainProofKey(gen, seq uint64) []byte {
+	buf := make([]byte, 18)
 	buf[0] = Replication
 	buf[1] = KindReplChainProof
-	binary.BigEndian.PutUint64(buf[2:10], seq)
+	binary.BigEndian.PutUint64(buf[2:10], gen)
+	binary.BigEndian.PutUint64(buf[10:18], seq)
 	return buf
+}
+
+func ParseReplicationChainProofKey(key []byte) (uint64, uint64, error) {
+	if len(key) != 18 || key[0] != Replication || key[1] != KindReplChainProof {
+		return 0, 0, ErrInvalidKey
+	}
+	return binary.BigEndian.Uint64(key[2:10]), binary.BigEndian.Uint64(key[10:18]), nil
+}
+
+func ReplicationChainProofGenRange(gen uint64) KeyRange {
+	lo := make([]byte, 10)
+	lo[0] = Replication
+	lo[1] = KindReplChainProof
+	binary.BigEndian.PutUint64(lo[2:10], gen)
+	return KeyRange{
+		Lower: lo,
+		Upper: PrefixUpperBound(lo),
+	}
 }
 
 func ReplicationMetaKey() []byte {
@@ -406,7 +425,15 @@ func AssocEdgeKey(scope Scope, src ID16, relType uint16, dst ID16) []byte {
 }
 
 func ParseAssocEdgeKey(key []byte) (Scope, ID16, uint16, ID16, error) {
-	if len(key) != 50+ID16Len+2+ID16Len || key[0] != VaultAuthoritative || key[49] != KindAuthAssocEdge {
+	return parseAssocAuthKey(key, KindAuthAssocEdge)
+}
+
+func ParseArchiveAssocKey(key []byte) (Scope, ID16, uint16, ID16, error) {
+	return parseAssocAuthKey(key, KindAuthArchiveAssoc)
+}
+
+func parseAssocAuthKey(key []byte, kind byte) (Scope, ID16, uint16, ID16, error) {
+	if len(key) != 50+ID16Len+2+ID16Len || key[0] != VaultAuthoritative || key[49] != kind {
 		return Scope{}, ID16{}, 0, ID16{}, ErrInvalidKey
 	}
 	scope, err := DecodeScope(key[1:49])
@@ -490,6 +517,21 @@ func EntityKey(scope Scope, entity string) []byte {
 	return EncodeEscapedString(vaultKindPrefix(VaultAuthoritative, scope, KindAuthEntity), entity)
 }
 
+func ParseEntityKey(key []byte) (Scope, string, error) {
+	if len(key) < 50+2 || key[0] != VaultAuthoritative || key[49] != KindAuthEntity {
+		return Scope{}, "", ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, "", err
+	}
+	entity, rest, err := DecodeEscapedString(key[50:])
+	if err != nil || len(rest) != 0 || entity == "" {
+		return Scope{}, "", ErrInvalidKey
+	}
+	return scope, entity, nil
+}
+
 func EntityMentionKey(scope Scope, id ID16, entity string) []byte {
 	buf := append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthEntityMention), id[:]...)
 	return EncodeEscapedString(buf, entity)
@@ -525,6 +567,31 @@ func RelationshipKey(scope Scope, id ID16, from, pred, to string) []byte {
 
 func RelationshipEngramPrefix(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthRelationship), id[:]...)
+}
+
+func ParseRelationshipKey(key []byte) (Scope, ID16, string, string, string, error) {
+	if len(key) < 50+ID16Len+6 || key[0] != VaultAuthoritative || key[49] != KindAuthRelationship {
+		return Scope{}, ID16{}, "", "", "", ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, ID16{}, "", "", "", err
+	}
+	var id ID16
+	copy(id[:], key[50:66])
+	from, rest, err := DecodeEscapedString(key[66:])
+	if err != nil || from == "" {
+		return Scope{}, ID16{}, "", "", "", ErrInvalidKey
+	}
+	pred, rest, err := DecodeEscapedString(rest)
+	if err != nil || pred == "" {
+		return Scope{}, ID16{}, "", "", "", ErrInvalidKey
+	}
+	to, rest, err := DecodeEscapedString(rest)
+	if err != nil || to == "" || len(rest) != 0 {
+		return Scope{}, ID16{}, "", "", "", ErrInvalidKey
+	}
+	return scope, id, from, pred, to, nil
 }
 
 func CoOccurrenceKey(scope Scope, a, b string) []byte {
@@ -1010,4 +1077,140 @@ func parseVaultIDKey(key []byte, top, kind byte) (Scope, ID16, error) {
 	var id ID16
 	copy(id[:], key[50:66])
 	return scope, id, nil
+}
+
+func DatasetGlobalKindRange(kind byte, datasetID ID16) KeyRange {
+	lo := make([]byte, 2+ID16Len)
+	lo[0] = DatasetGlobal
+	lo[1] = kind
+	copy(lo[2:18], datasetID[:])
+	return KeyRange{Lower: lo, Upper: PrefixUpperBound(lo)}
+}
+
+func VaultTopDatasetRange(top byte, datasetID ID16) KeyRange {
+	lo := make([]byte, 1+ID16Len)
+	lo[0] = top
+	copy(lo[1:17], datasetID[:])
+	return KeyRange{Lower: lo, Upper: PrefixUpperBound(lo)}
+}
+
+func RewriteKeyDatasetID(key []byte, newDatasetID ID16) ([]byte, bool) {
+	if len(key) == 0 {
+		return nil, false
+	}
+	switch key[0] {
+	case DatasetGlobal:
+		if len(key) < 2+ID16Len {
+			return nil, false
+		}
+		cp := make([]byte, len(key))
+		copy(cp, key)
+		copy(cp[2:18], newDatasetID[:])
+		return cp, true
+	case VaultAuthoritative, VaultDerivedIndex, VaultPrivateState, VaultLocalAccelerator:
+		if len(key) < 1+ID16Len {
+			return nil, false
+		}
+		cp := make([]byte, len(key))
+		copy(cp, key)
+		copy(cp[1:17], newDatasetID[:])
+		return cp, true
+	default:
+		return nil, false
+	}
+}
+
+func RewriteRangeDatasetID(lower, upper []byte, expectedDatasetID, newDatasetID ID16) ([]byte, []byte, error) {
+	if err := ValidateReplicatedRange(lower, upper); err != nil {
+		return nil, nil, err
+	}
+	var prefixLen int
+	var expectedPrefix []byte
+	var newPrefix []byte
+	switch lower[0] {
+	case DatasetGlobal:
+		if len(lower) < 2+ID16Len {
+			return nil, nil, ErrInvalidKey
+		}
+		prefixLen = 2 + ID16Len
+		expectedPrefix = make([]byte, prefixLen)
+		expectedPrefix[0] = DatasetGlobal
+		expectedPrefix[1] = lower[1]
+		copy(expectedPrefix[2:18], expectedDatasetID[:])
+		newPrefix = make([]byte, prefixLen)
+		newPrefix[0] = DatasetGlobal
+		newPrefix[1] = lower[1]
+		copy(newPrefix[2:18], newDatasetID[:])
+	case VaultAuthoritative, VaultDerivedIndex, VaultPrivateState:
+		if len(lower) < 1+ID16Len {
+			return nil, nil, ErrInvalidKey
+		}
+		prefixLen = 1 + ID16Len
+		expectedPrefix = make([]byte, prefixLen)
+		expectedPrefix[0] = lower[0]
+		copy(expectedPrefix[1:17], expectedDatasetID[:])
+		newPrefix = make([]byte, prefixLen)
+		newPrefix[0] = lower[0]
+		copy(newPrefix[1:17], newDatasetID[:])
+	default:
+		return nil, nil, ErrInvalidTopLevel
+	}
+
+	if !equalBytes(lower[:prefixLen], expectedPrefix) {
+		return nil, nil, ErrInvalidKey
+	}
+	expectedUpper := PrefixUpperBound(expectedPrefix)
+	if compareBytes(upper, expectedUpper) > 0 {
+		return nil, nil, ErrInvalidKey
+	}
+
+	newLower := make([]byte, len(lower))
+	copy(newLower, lower)
+	copy(newLower[:prefixLen], newPrefix)
+
+	if equalBytes(upper, expectedUpper) {
+		return newLower, PrefixUpperBound(newPrefix), nil
+	}
+	if len(upper) < prefixLen || !equalBytes(upper[:prefixLen], expectedPrefix) {
+		return nil, nil, ErrInvalidKey
+	}
+	newUpper := make([]byte, len(upper))
+	copy(newUpper, upper)
+	copy(newUpper[:prefixLen], newPrefix)
+	return newLower, newUpper, nil
+}
+
+func equalBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func compareBytes(a, b []byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }

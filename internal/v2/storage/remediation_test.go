@@ -150,12 +150,14 @@ func TestP1_2_PeerApplyAndSnapshotFencing(t *testing.T) {
 	datasetID := NewULIDAt(clock.NowUnixNano() + 1)
 	ctx := context.Background()
 
+	auth := testSnapshotAuth(t)
 	leader1, err := Open(Options{
 		Path:             "p12-leader1",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -176,6 +178,7 @@ func TestP1_2_PeerApplyAndSnapshotFencing(t *testing.T) {
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -521,9 +524,14 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 		t.Fatalf("non-M2 ReplOpSet must fail ErrBadMagic, got %v", err)
 	}
 
+	auth := testSnapshotAuth(t)
+	proof1 := []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: historyID, EntryDigest: [32]byte{1}}}
 	badEntries := []KV{{Key: validKey, Value: []byte("not-an-m2-envelope")}}
-	badManifest := BuildSnapshotManifest(datasetID, historyID, ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: historyID, EntryDigest: [32]byte{1}}}, badEntries)
-	if _, err := StageSnapshot(ctx, badManifest, NewSliceSnapshotIterator(badEntries), vfs.NewMem(), "bad-m2"); !errors.Is(err, codec.ErrBadMagic) {
+	badManifest, err := BuildSnapshotManifest(datasetID, historyID, 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, proof1, badEntries, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageSnapshot(ctx, badManifest, NewSliceSnapshotIterator(badEntries), NewSliceProofIterator(proof1), auth, vfs.NewMem(), "bad-m2"); !errors.Is(err, codec.ErrBadMagic) {
 		t.Fatalf("non-M2 snapshot row must fail ErrBadMagic during staging, got %v", err)
 	}
 
@@ -544,8 +552,11 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 	}
 
 	markerSnapEntries := []KV{{Key: validKey, Value: codec.EncodeMarker()}}
-	markerSnapManifest := BuildSnapshotManifest(datasetID, historyID, ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: historyID, EntryDigest: [32]byte{1}}}, markerSnapEntries)
-	if _, err := StageSnapshot(ctx, markerSnapManifest, NewSliceSnapshotIterator(markerSnapEntries), vfs.NewMem(), "bad-kind"); !errors.Is(err, codec.ErrPrefixKindMismatch) {
+	markerSnapManifest, err := BuildSnapshotManifest(datasetID, historyID, 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, proof1, markerSnapEntries, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageSnapshot(ctx, markerSnapManifest, NewSliceSnapshotIterator(markerSnapEntries), NewSliceProofIterator(proof1), auth, vfs.NewMem(), "bad-kind"); !errors.Is(err, codec.ErrPrefixKindMismatch) {
 		t.Fatalf("P1-5: marker envelope at HeaderV2 key in StageSnapshot must fail ErrPrefixKindMismatch, got %v", err)
 	}
 }
@@ -1128,9 +1139,14 @@ func TestP2_3_StrictAdmissionByteBoundsAllQueues(t *testing.T) {
 		t.Fatalf("P2-3: 17 MiB KeyPoint Remember must fail ErrTooLarge, got %v", err)
 	}
 
+	auth := testSnapshotAuth(t)
+	bigProof := []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: env.store.HistoryID(), EntryDigest: [32]byte{1}}}
 	oversizedRow := []KV{{Key: prefix.BodyV2Key(prefix.Scope{DatasetID: env.store.DatasetID(), VaultID: env.vaultID, IncarnationID: env.incID}, [16]byte{1}), Value: make([]byte, 17*1024*1024)}}
-	bigManifest := BuildSnapshotManifest(env.store.DatasetID(), env.store.HistoryID(), ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: env.store.HistoryID(), EntryDigest: [32]byte{1}}}, oversizedRow)
-	if _, err := StageSnapshot(context.Background(), bigManifest, NewSliceSnapshotIterator(oversizedRow), vfs.NewMem(), "big-row"); !errors.Is(err, ErrTooLarge) {
+	bigManifest, err := BuildSnapshotManifest(env.store.DatasetID(), env.store.HistoryID(), 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, bigProof, oversizedRow, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageSnapshot(context.Background(), bigManifest, NewSliceSnapshotIterator(oversizedRow), NewSliceProofIterator(bigProof), auth, vfs.NewMem(), "big-row"); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("P2-3: 17 MiB single snapshot row must fail ErrTooLarge during staging, got %v", err)
 	}
 }
@@ -1587,12 +1603,14 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 	ctx := context.Background()
 	space := (codec.SpaceSpec{Provider: "p", Model: "m", Dim: 2}).SpaceID()
 
+	auth := testSnapshotAuth(t)
 	leader, err := Open(Options{
 		Path:             "p29-leader",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -1613,6 +1631,7 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -1633,6 +1652,7 @@ func TestP2_9_VecSeqCounterAdvancesOnReplicaAndSnapshot(t *testing.T) {
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,

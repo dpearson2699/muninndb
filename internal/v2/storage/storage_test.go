@@ -20,6 +20,36 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
+func testSnapshotAuth(t *testing.T) SnapshotAuthenticator {
+	t.Helper()
+	auth, err := NewHMACSnapshotAuthenticator([]byte("test-cluster-snapshot-auth-key-32"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return auth
+}
+
+func readSnapshotProofs(t *testing.T, snap *VerifiedSnapshot) []codec.ReplicationChainProof {
+	t.Helper()
+	it, err := snap.OpenProofIterator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = it.Close() }()
+	var out []codec.ReplicationChainProof
+	for {
+		p, ok, err := it.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 type testEnv struct {
 	store   *Store
 	clock   *policy.ManualClock
@@ -968,12 +998,14 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	var leaseAlive atomic.Bool
 	leaseAlive.Store(true)
 
+	auth := testSnapshotAuth(t)
 	leader, err := Open(Options{
 		Path:             "leader",
 		FS:               vfs.NewMem(),
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
@@ -997,6 +1029,7 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		Clock:            clock,
 		DatasetID:        datasetID,
 		HistoryID:        historyID,
+		SnapshotAuth:     auth,
 		GroupCommitDelay: -1,
 		InitialRole: RoleFence{
 			Role:              RoleFollower,
@@ -1021,6 +1054,12 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	vcRes := vc.Result.(CreateVaultResult)
 	vid := vcRes.VaultID
 	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vid, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
+
+	olderSnap, err := leader.ExportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer olderSnap.Close()
 
 	pr, _ := PrepareRemember(RememberInput{Concept: "replicated-fact", Content: "nebula protocol replicated atomically"}, clock)
 	rc, err := leader.Submit(ctx, full, pr)
@@ -1102,14 +1141,8 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 	_ = snapIter.Close()
 
 	snapManifest := snap.Manifest()
+	snapProofs := readSnapshotProofs(t, snap)
 
-	olderPos := ReplicationPosition{Seq: 1, Digest: snapManifest.PrefixProofs[0].EntryDigest}
-	olderManifest := BuildSnapshotManifest(datasetID, historyID, olderPos, snapManifest.PrefixProofs[:1], snapEntries)
-	olderSnap, err := StageSnapshot(ctx, olderManifest, NewSliceSnapshotIterator(snapEntries), vfs.NewMem(), "older")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer olderSnap.Close()
 	if err := follower.InstallSnapshot(ctx, peerGrant, olderSnap); !errors.Is(err, ErrReplicationSequence) {
 		t.Fatalf("P1-4: older snapshot without RecoveryGrant must fail ErrReplicationSequence, got %v", err)
 	}
@@ -1126,8 +1159,11 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		}
 		wrongDSEntries = append(wrongDSEntries, KV{Key: kCopy, Value: kv.Value})
 	}
-	wrongDSManifest := BuildSnapshotManifest(wrongDS, historyID, snapManifest.Position, snapManifest.PrefixProofs, wrongDSEntries)
-	wrongDSSnap, err := StageSnapshot(ctx, wrongDSManifest, NewSliceSnapshotIterator(wrongDSEntries), vfs.NewMem(), "wrong-ds")
+	wrongDSManifest, err := BuildSnapshotManifest(wrongDS, historyID, snapManifest.Term, snapManifest.LeaderID, snapManifest.Position, snapProofs, wrongDSEntries, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongDSSnap, err := StageSnapshot(ctx, wrongDSManifest, NewSliceSnapshotIterator(wrongDSEntries), NewSliceProofIterator(snapProofs), auth, vfs.NewMem(), "wrong-ds")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1136,13 +1172,11 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		t.Fatalf("P1-4: wrong dataset snapshot without RecoveryGrant must fail ErrReplicationDigest, got %v", err)
 	}
 
-	unprovenManifest := BuildSnapshotManifest(datasetID, historyID, snapManifest.Position, nil, snapEntries)
-	unprovenSnap, err := StageSnapshot(ctx, unprovenManifest, NewSliceSnapshotIterator(snapEntries), vfs.NewMem(), "unproven")
+	unprovenManifest, err := BuildSnapshotManifest(datasetID, historyID, snapManifest.Term, snapManifest.LeaderID, snapManifest.Position, nil, snapEntries, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unprovenSnap.Close()
-	if err := follower.InstallSnapshot(ctx, peerGrant, unprovenSnap); !errors.Is(err, ErrReplicationDigest) {
+	if _, err := StageSnapshot(ctx, unprovenManifest, NewSliceSnapshotIterator(snapEntries), nil, auth, vfs.NewMem(), "unproven"); !errors.Is(err, ErrReplicationDigest) {
 		t.Fatalf("P1-4: snapshot without prefix continuity proof must fail ErrReplicationDigest, got %v", err)
 	}
 
@@ -1160,6 +1194,8 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		TargetSeq:        snapManifest.Position.Seq,
 		TargetDigest:     snapManifest.Position.Digest,
 		ContentDigest:    snapManifest.ContentDigest,
+		ProofsDigest:     snapManifest.ProofsDigest,
+		ManifestDigest:   snapManifest.ManifestDigest,
 		ClearHalt:        true,
 		ValidUntilMonoNs: clock.MonotonicNano() + int64(time.Hour),
 	})

@@ -19,7 +19,16 @@ const (
 	envInstallRecoverySnap envelopeKind = 4
 	envUpdateRole          envelopeKind = 5
 	envSetHalt             envelopeKind = 6
+	envAnchorStandalone    envelopeKind = 7
 )
+
+type stagedSnapshotCommit struct {
+	manifest          SnapshotManifest
+	stagedPhysDataset [16]byte
+	stagedProofGen    uint64
+	maxVecSeq         uint64
+	firstProofSeq     uint64
+}
 
 type writeEnvelope struct {
 	kind          envelopeKind
@@ -32,7 +41,7 @@ type writeEnvelope struct {
 	peerGrant     policy.PeerGrant
 	recoveryGrant policy.RecoveryGrant
 	replEntry     codec.ReplicationEntry
-	snapshot      *VerifiedSnapshot
+	stagedSnap    *stagedSnapshotCommit
 	roleFence     RoleFence
 	replHalt      codec.ReplHalt
 	done          chan envelopeResult

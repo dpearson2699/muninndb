@@ -55,10 +55,38 @@ func TestZeroGrantAndPeerGrantAlwaysDeny(t *testing.T) {
 		TargetSeq:        3,
 		TargetDigest:     [32]byte{3},
 		ContentDigest:    [32]byte{4},
+		ProofsDigest:     [32]byte{5},
+		ManifestDigest:   [32]byte{6},
 		ClearHalt:        true,
 		ValidUntilMonoNs: 0,
 	}); !errors.Is(err, policy.ErrInvalidRecoveryGrant) {
 		t.Fatalf("RecoveryGrant without finite deadline must fail: %v", err)
+	}
+	if _, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
+		Operator:         "op",
+		HistoryID:        [16]byte{1},
+		TargetDatasetID:  [16]byte{2},
+		TargetSeq:        3,
+		TargetDigest:     [32]byte{3},
+		ContentDigest:    [32]byte{4},
+		ProofsDigest:     [32]byte{5},
+		ClearHalt:        true,
+		ValidUntilMonoNs: 500,
+	}); !errors.Is(err, policy.ErrInvalidRecoveryGrant) {
+		t.Fatalf("RecoveryGrant without ManifestDigest must fail: %v", err)
+	}
+	if _, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
+		Operator:         "op",
+		HistoryID:        [16]byte{1},
+		TargetDatasetID:  [16]byte{2},
+		TargetSeq:        3,
+		TargetDigest:     [32]byte{3},
+		ContentDigest:    [32]byte{4},
+		ManifestDigest:   [32]byte{6},
+		ClearHalt:        true,
+		ValidUntilMonoNs: 500,
+	}); !errors.Is(err, policy.ErrInvalidRecoveryGrant) {
+		t.Fatalf("RecoveryGrant without ProofsDigest must fail: %v", err)
 	}
 	recLive := true
 	rg, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
@@ -68,12 +96,14 @@ func TestZeroGrantAndPeerGrantAlwaysDeny(t *testing.T) {
 		TargetSeq:        3,
 		TargetDigest:     [32]byte{3},
 		ContentDigest:    [32]byte{4},
+		ProofsDigest:     [32]byte{5},
+		ManifestDigest:   [32]byte{6},
 		ClearHalt:        true,
 		AllowRollback:    true,
 		ValidUntilMonoNs: 500,
 		LiveCheck:        func(int64) bool { return recLive },
 	})
-	if err != nil || !rg.Valid() || !rg.LiveAt(499) || rg.LiveAt(500) {
+	if err != nil || !rg.Valid() || !rg.LiveAt(499) || rg.LiveAt(500) || rg.ProofsDigest() != [32]byte{5} || rg.ManifestDigest() != [32]byte{6} {
 		t.Fatalf("valid RecoveryGrant failed: %+v (%v)", rg, err)
 	}
 	recLive = false

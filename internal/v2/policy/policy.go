@@ -209,6 +209,8 @@ type RecoveryGrantSpec struct {
 	TargetSeq        uint64
 	TargetDigest     [32]byte
 	ContentDigest    [32]byte
+	ProofsDigest     [32]byte
+	ManifestDigest   [32]byte
 	ClearHalt        bool
 	AllowRollback    bool
 	ValidUntilMonoNs int64
@@ -223,6 +225,8 @@ type RecoveryGrant struct {
 	targetSeq        uint64
 	targetDigest     [32]byte
 	contentDigest    [32]byte
+	proofsDigest     [32]byte
+	manifestDigest   [32]byte
 	clearHalt        bool
 	allowRollback    bool
 	validUntilMonoNs int64
@@ -232,7 +236,9 @@ type RecoveryGrant struct {
 func IssueRecoveryGrant(spec RecoveryGrantSpec) (RecoveryGrant, error) {
 	var zero16 [16]byte
 	var zero32 [32]byte
-	if spec.Operator == "" || spec.HistoryID == zero16 || spec.TargetDatasetID == zero16 || spec.ContentDigest == zero32 || spec.ValidUntilMonoNs <= 0 {
+	if spec.Operator == "" || spec.HistoryID == zero16 || spec.TargetDatasetID == zero16 ||
+		spec.ContentDigest == zero32 || spec.ProofsDigest == zero32 || spec.ManifestDigest == zero32 ||
+		spec.ValidUntilMonoNs <= 0 {
 		return RecoveryGrant{}, ErrInvalidRecoveryGrant
 	}
 	if spec.TargetSeq > 0 && spec.TargetDigest == zero32 {
@@ -246,6 +252,8 @@ func IssueRecoveryGrant(spec RecoveryGrantSpec) (RecoveryGrant, error) {
 		targetSeq:        spec.TargetSeq,
 		targetDigest:     spec.TargetDigest,
 		contentDigest:    spec.ContentDigest,
+		proofsDigest:     spec.ProofsDigest,
+		manifestDigest:   spec.ManifestDigest,
 		clearHalt:        spec.ClearHalt,
 		allowRollback:    spec.AllowRollback,
 		validUntilMonoNs: spec.ValidUntilMonoNs,
@@ -260,6 +268,8 @@ func (r RecoveryGrant) TargetDatasetID() [16]byte { return r.targetDatasetID }
 func (r RecoveryGrant) TargetSeq() uint64         { return r.targetSeq }
 func (r RecoveryGrant) TargetDigest() [32]byte    { return r.targetDigest }
 func (r RecoveryGrant) ContentDigest() [32]byte   { return r.contentDigest }
+func (r RecoveryGrant) ProofsDigest() [32]byte    { return r.proofsDigest }
+func (r RecoveryGrant) ManifestDigest() [32]byte  { return r.manifestDigest }
 func (r RecoveryGrant) ClearHalt() bool           { return r.clearHalt }
 func (r RecoveryGrant) AllowRollback() bool       { return r.allowRollback }
 func (r RecoveryGrant) LiveAt(nowMonoNs int64) bool {

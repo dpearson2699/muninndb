@@ -664,20 +664,31 @@ func DecodeProvenance(raw []byte) (ProvenanceRecord, error) {
 	return p, nil
 }
 
+const (
+	EnrichFieldSummary       uint16 = 1 << 0
+	EnrichFieldKeyPoints     uint16 = 1 << 1
+	EnrichFieldTags          uint16 = 1 << 2
+	EnrichFieldMemoryType    uint16 = 1 << 3
+	EnrichFieldTypeLabel     uint16 = 1 << 4
+	EnrichFieldEntities      uint16 = 1 << 5
+	EnrichFieldRelationships uint16 = 1 << 6
+)
+
 type WorkJob struct {
-	Stage       uint8
-	SpaceID     [32]byte
-	EngramID    [16]byte
-	InputRev    uint64
-	ClaimToken  string
-	ProviderGen uint64
-	LeaderTerm  uint64
-	ClaimedAtNs int64
-	DueAtNs     int64
+	Stage             uint8
+	SpaceID           [32]byte
+	EngramID          [16]byte
+	InputRev          uint64
+	ClaimToken        string
+	ProviderGen       uint64
+	LeaderTerm        uint64
+	ClaimedAtNs       int64
+	DueAtNs           int64
+	InvalidatedFields uint16
 }
 
 func EncodeWorkJob(j WorkJob) ([]byte, error) {
-	w := newBinWriter(104 + len(j.ClaimToken))
+	w := newBinWriter(106 + len(j.ClaimToken))
 	w.u8(j.Stage)
 	w.fixed32(j.SpaceID)
 	w.fixed16(j.EngramID)
@@ -687,6 +698,7 @@ func EncodeWorkJob(j WorkJob) ([]byte, error) {
 	w.u64(j.LeaderTerm)
 	w.i64(j.ClaimedAtNs)
 	w.i64(j.DueAtNs)
+	w.u16(j.InvalidatedFields)
 	return EncodeEnvelope(KindWorkJob, CurrentVersion, w.buf)
 }
 
@@ -722,6 +734,9 @@ func DecodeWorkJob(raw []byte) (WorkJob, error) {
 		return WorkJob{}, err
 	}
 	if j.DueAtNs, err = r.i64(); err != nil {
+		return WorkJob{}, err
+	}
+	if j.InvalidatedFields, err = r.u16(); err != nil {
 		return WorkJob{}, err
 	}
 	if err = r.finish(); err != nil {

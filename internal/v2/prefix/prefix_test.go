@@ -384,4 +384,52 @@ func TestKeyBuildersParsersAndPolicies(t *testing.T) {
 	if err := prefix.ValidateReplicatedKey(wd); err != nil {
 		t.Fatalf("valid WorkDueIdxKey rejected: %v", err)
 	}
+
+	entKey := prefix.EntityKey(scope, "alpha")
+	if gs, name, err := prefix.ParseEntityKey(entKey); err != nil || gs != scope || name != "alpha" {
+		t.Fatalf("ParseEntityKey failed: (%v, %q, %v)", gs, name, err)
+	}
+	relKey := prefix.RelationshipKey(scope, idA, "alpha", "depends_on", "beta")
+	if gs, rid, from, pred, to, err := prefix.ParseRelationshipKey(relKey); err != nil || gs != scope || rid != idA || from != "alpha" || pred != "depends_on" || to != "beta" {
+		t.Fatalf("ParseRelationshipKey failed: (%v, %x, %q, %q, %q, %v)", gs, rid, from, pred, to, err)
+	}
+	archKey := prefix.ArchiveAssocKey(scope, idA, 5, idB)
+	if gs, src, rel, dst, err := prefix.ParseArchiveAssocKey(archKey); err != nil || gs != scope || src != idA || rel != 5 || dst != idB {
+		t.Fatalf("ParseArchiveAssocKey failed: %v", err)
+	}
+
+	cpk := prefix.ReplicationChainProofKey(3, 99)
+	if gen, seq, err := prefix.ParseReplicationChainProofKey(cpk); err != nil || gen != 3 || seq != 99 {
+		t.Fatalf("ParseReplicationChainProofKey failed: (%d, %d, %v)", gen, seq, err)
+	}
+	genRng := prefix.ReplicationChainProofGenRange(3)
+	if bytes.Compare(cpk, genRng.Lower) < 0 || bytes.Compare(cpk, genRng.Upper) >= 0 {
+		t.Fatalf("chain proof key outside gen range")
+	}
+	if bytes.Compare(genRng.Upper, prefix.ReplicationMetaKey()) > 0 {
+		t.Fatalf("chain proof gen range escaped into ReplicationMeta")
+	}
+
+	otherDS := prefix.ID16{0x99, 0x88}
+	rwKey, rwOK := prefix.RewriteKeyDatasetID(hk, otherDS)
+	if !rwOK {
+		t.Fatalf("RewriteKeyDatasetID failed on HeaderV2Key")
+	}
+	if gotDS, hasDS := prefix.KeyDatasetID(rwKey); !hasDS || gotDS != otherDS {
+		t.Fatalf("rewritten dataset ID mismatch: %x", gotDS)
+	}
+	allFFScope := prefix.Scope{
+		DatasetID:     scope.DatasetID,
+		VaultID:       prefix.ID16{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+		IncarnationID: prefix.ID16{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+	}
+	clearR := prefix.VaultClearRanges(allFFScope)[0]
+	rwLo, rwHi, err := prefix.RewriteRangeDatasetID(clearR.Lower, clearR.Upper, scope.DatasetID, otherDS)
+	if err != nil {
+		t.Fatalf("RewriteRangeDatasetID all-FF scope failed: %v", err)
+	}
+	wantAllFF := prefix.VaultClearRanges(prefix.Scope{DatasetID: otherDS, VaultID: allFFScope.VaultID, IncarnationID: allFFScope.IncarnationID})[0]
+	if !bytes.Equal(rwLo, wantAllFF.Lower) || !bytes.Equal(rwHi, wantAllFF.Upper) {
+		t.Fatalf("RewriteRangeDatasetID mismatch: got [%x, %x), want [%x, %x)", rwLo, rwHi, wantAllFF.Lower, wantAllFF.Upper)
+	}
 }

@@ -40,9 +40,18 @@ func newCmdScratch(base *pebble.Batch) *cmdScratch {
 	}
 }
 
+func cloneBytesExact(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return cp
+}
+
 func (s *cmdScratch) Set(key, val []byte) {
-	kCopy := append([]byte(nil), key...)
-	vCopy := append([]byte(nil), val...)
+	kCopy := cloneBytesExact(key)
+	vCopy := cloneBytesExact(val)
 	ks := string(kCopy)
 	s.sets[ks] = vCopy
 	delete(s.deletes, ks)
@@ -54,7 +63,7 @@ func (s *cmdScratch) Set(key, val []byte) {
 }
 
 func (s *cmdScratch) Delete(key []byte) {
-	kCopy := append([]byte(nil), key...)
+	kCopy := cloneBytesExact(key)
 	ks := string(kCopy)
 	delete(s.sets, ks)
 	s.deletes[ks] = struct{}{}
@@ -65,8 +74,8 @@ func (s *cmdScratch) Delete(key []byte) {
 }
 
 func (s *cmdScratch) DeleteRange(lower, upper []byte) {
-	lo := append([]byte(nil), lower...)
-	hi := append([]byte(nil), upper...)
+	lo := cloneBytesExact(lower)
+	hi := cloneBytesExact(upper)
 	s.deleteRanges = append(s.deleteRanges, prefix.KeyRange{Lower: lo, Upper: hi})
 	for ks := range s.sets {
 		kb := []byte(ks)

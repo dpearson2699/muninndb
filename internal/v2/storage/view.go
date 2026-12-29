@@ -25,7 +25,7 @@ type pinnedView struct {
 
 func (v *pinnedView) Stamp() Stamp {
 	return Stamp{
-		DatasetID:     v.scope.DatasetID,
+		DatasetID:     v.root.datasetID,
 		VaultID:       v.scope.VaultID,
 		IncarnationID: v.scope.IncarnationID,
 		Seq:           v.root.seq,
@@ -79,6 +79,11 @@ func (v *pinnedView) ExportAuthoritative(ctx context.Context) ([]KV, error) {
 		}
 		k := make([]byte, len(it.Key()))
 		copy(k, it.Key())
+		if v.root.physicalDataset != v.root.datasetID {
+			if rw, ok := prefix.RewriteKeyDatasetID(k, v.root.datasetID); ok {
+				k = rw
+			}
+		}
 		val := make([]byte, len(it.Value()))
 		copy(val, it.Value())
 		out = append(out, KV{Key: k, Value: val})
