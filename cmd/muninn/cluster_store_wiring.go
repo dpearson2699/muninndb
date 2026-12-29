@@ -20,7 +20,7 @@ func wireApplierToStore(applier *replication.Applier, store *storage.PebbleStore
 	applier.SetApplyGuard(store.ApplyGuard())
 	applier.SetCommitHooks(
 		func(repr []byte) {
-			store.InvalidateCommittedRepr(repr)
+			store.InvalidateCommittedCaches(repr)
 			store.NoteCommittedRepr(repr)
 		},
 		func() {
@@ -28,6 +28,7 @@ func wireApplierToStore(applier *replication.Applier, store *storage.PebbleStore
 			store.ResetAllRetired()
 		},
 	)
+	applier.SetPostCommitHook(store.InvalidateCommittedCounts)
 }
 
 // vaultCountResetAtPromotion is the coordinator's BeforeBecomingCortex hook. A

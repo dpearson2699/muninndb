@@ -136,15 +136,15 @@ func (ps *PebbleStore) DeleteEvolveRepairMark(ctx context.Context, ws [8]byte) e
 // strand a partial link set that the "has any link" skip test would then treat
 // as intact forever.
 //
-// Lock order: casLocks.For(succID) -> entityLocks (sorted stripes) ->
-// coOccurrenceLocks (sorted stripes) -> applierMu -> repLogCommit. Writers
-// that respect casLocks (DeleteEngram, CompareAndSet) cannot interleave,
-// entity and pair locks serialize ledger updates with concurrent entity
-// writes, and applierMu serializes the final authoritative re-check and commit
-// against incoming replication batches. When cluster replication is
-// configured, commits route through repLogCommit / replicateBatch so the
-// leader's repair — including 0x1F and 0x24 ledger counts — replicates
-// atomically in causal order and replays idempotently.
+// Lock order: applierMu -> casLocks.For(succID) -> entityLocks (sorted stripes)
+// -> coOccurrenceLocks (sorted stripes) -> repLogCommit. Initial staging runs
+// unlocked so repair never acquires applierMu while holding a writer stripe;
+// commitStagedRepairCarry then takes applierMu before the stripes, re-validates
+// the live vault guard, 0x01 record, links, relationships and digest state,
+// stages the 0x1F/0x24 ledger updates, and commits atomically. When cluster
+// replication is configured, commits route through repLogCommit /
+// replicateBatch so the leader's repair — including 0x1F and 0x24 ledger counts
+// — replicates atomically in causal order and replays idempotently.
 //
 // Returns false if the successor no longer exists, the vault changed, or the
 // successor already has links (all re-checked under lock) — nothing was written.
@@ -153,10 +153,6 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 	if len(entities) == 0 {
 		return false, nil
 	}
-
-	mu := ps.casLocks.For(succID[:])
-	mu.Lock()
-	defer mu.Unlock()
 
 	staged, ok, err := ps.stageRepairEvolveCarry(ctx, ws, succID, entities, rels, digestFlag)
 	if err != nil || !ok {
@@ -399,13 +395,17 @@ func (ps *PebbleStore) commitStagedRepairCarry(ctx context.Context, ws [8]byte, 
 		}
 	}
 
+	ps.applierMu.Lock()
+	defer ps.applierMu.Unlock()
+
+	mu := ps.casLocks.For(succID[:])
+	mu.Lock()
+	defer mu.Unlock()
+
 	unlockEntities := entityStripes.lock(&ps.entityLocks)
 	defer unlockEntities()
 	unlockPairs := pairStripes.lock(&ps.coOccurrenceLocks)
 	defer unlockPairs()
-
-	ps.applierMu.Lock()
-	defer ps.applierMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return false, err

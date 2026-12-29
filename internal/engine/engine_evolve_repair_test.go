@@ -603,7 +603,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 		paused := make(chan struct{})
 		resume := make(chan struct{})
 		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
-			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+			if op == "RepairEvolveEntityCarry:beforeCommitLocked" && id == succID {
 				close(paused)
 				<-resume
 			}
@@ -620,7 +620,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			restore()
 			close(resume)
-			t.Fatal("repair did not reach beforeCommit hook")
+			t.Fatal("repair did not reach beforeCommitLocked hook")
 		}
 		require.True(t, eng.store.EngramStripeHeldForTesting(succID), "repair must hold engram stripe lock across commit")
 
@@ -681,6 +681,75 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 		require.False(t, did, "repair after hard delete must observe ErrNotFound and write nothing")
 		_, err = eng.store.GetEngramUncached(ctx, ws, succID)
 		require.ErrorIs(t, err, storage.ErrNotFound)
+	})
+
+	t.Run("hard delete while repair paused before acquiring locks leaves zero resurrected records", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := context.Background()
+
+		resp, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault: "test", Concept: "hard-delete-staged-race", Content: "Nora deployed service",
+			Entities: []mbp.InlineEntity{
+				{Name: "Nora", Type: "person"},
+				{Name: "service", Type: "concept"},
+			},
+			EntityRelationships: []mbp.InlineEntityRelationship{
+				{FromEntity: "Nora", ToEntity: "service", RelType: "deployed", Weight: 0.9},
+			},
+		})
+		require.NoError(t, err)
+		ws := eng.store.ResolveVaultPrefix("test")
+		oldULID, err := storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		succID := simulateStrippedEvolve(t, eng, ws, oldULID, "Nora upgraded service")
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		repairDone := make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			eng.repairEvolveVault(ctx, "test")
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+		require.False(t, eng.store.EngramStripeHeldForTesting(succID), "repair must not hold engram stripe lock before acquiring applierMu")
+
+		_, delErr := eng.Forget(ctx, &mbp.ForgetRequest{
+			Vault: "test",
+			ID:    succID.String(),
+			Hard:  true,
+		})
+		require.NoError(t, delErr)
+
+		close(resume)
+		select {
+		case <-repairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("repair did not finish after resume")
+		}
+		restore()
+
+		_, err = eng.store.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "hard-deleted successor must not be resurrected")
+		require.Empty(t, engramEntities(t, eng, ws, succID))
+		require.Empty(t, engramRelationships(t, eng, ws, succID))
+		_, _, stateErr := eng.store.GetDigestState(ctx, ws, succID)
+		require.ErrorIs(t, stateErr, pebble.ErrNotFound)
 	})
 }
 
@@ -918,7 +987,7 @@ func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(
 		applier.SetApplyGuard(followerStore.ApplyGuard())
 		applier.SetCommitHooks(
 			func(repr []byte) {
-				followerStore.InvalidateCommittedRepr(repr)
+				followerStore.InvalidateCommittedCaches(repr)
 				followerStore.NoteCommittedRepr(repr)
 			},
 			func() {
@@ -926,6 +995,7 @@ func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(
 				followerStore.ResetAllRetired()
 			},
 		)
+		applier.SetPostCommitHook(followerStore.InvalidateCommittedCounts)
 
 		drainToFollower = func() int {
 			replMu.Lock()
@@ -1200,7 +1270,7 @@ func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(
 		applier.SetApplyGuard(followerStore.ApplyGuard())
 		applier.SetCommitHooks(
 			func(repr []byte) {
-				followerStore.InvalidateCommittedRepr(repr)
+				followerStore.InvalidateCommittedCaches(repr)
 				followerStore.NoteCommittedRepr(repr)
 			},
 			func() {
@@ -1208,6 +1278,7 @@ func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(
 				followerStore.ResetAllRetired()
 			},
 		)
+		applier.SetPostCommitHook(followerStore.InvalidateCommittedCounts)
 
 		var syncedSeq uint64
 		syncLog := func() int {
