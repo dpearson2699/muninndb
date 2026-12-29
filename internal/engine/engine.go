@@ -3781,11 +3781,8 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if newEng.TypeLabel != "" {
 		stageFlags |= plugin.DigestClassified
 	}
-	for _, rec := range carriedRels {
-		if rec.RelType != "co_occurs_with" {
-			stageFlags |= plugin.DigestRelationships
-			break
-		}
+	if hasSubstantiveRelationships(carriedRels) {
+		stageFlags |= plugin.DigestRelationships
 	}
 	if stageFlags != 0 {
 		if err := e.store.SetDigestFlag(ctx, wsPrefix, newULID, stageFlags); err != nil {

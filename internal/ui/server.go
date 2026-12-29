@@ -318,7 +318,11 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		if s.authStore != nil && len(s.sessionSecret) > 0 {
 			tok := cookie.Value
 			authCheck = func() error {
-				return s.authStore.ValidateAdminSession(tok, s.sessionSecret)
+				err := s.authStore.ValidateAdminSession(tok, s.sessionSecret)
+				if errors.Is(err, auth.ErrSessionLoggedOut) {
+					return stream.AuthRevokedWithReason("logout", err)
+				}
+				return err
 			}
 		}
 	}
@@ -366,7 +370,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	emitStopReason := func(err error) {
 		reason := handle.CloseReason()
 		if reason == "" {
-			if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked) {
+			var revTyped *stream.AuthRevokedError
+			if errors.As(err, &revTyped) && revTyped.Reason != "" {
+				reason = revTyped.Reason
+			} else if errors.As(context.Cause(handle.Context()), &revTyped) && revTyped.Reason != "" {
+				reason = revTyped.Reason
+			} else if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked) {
 				reason = "auth_revoked"
 			} else {
 				reason = "closed"

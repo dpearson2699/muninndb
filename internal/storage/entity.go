@@ -375,21 +375,39 @@ func (ps *PebbleStore) ScanEngramEntities(ctx context.Context, ws [8]byte, engra
 		}
 	}
 
-	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
+	rawIter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
 	if err != nil {
 		return fmt.Errorf("scan engram entities: iter: %w", err)
 	}
-	defer iter.Close()
+	iter := ps.scanIter(prefix, rawIter)
 
+	var firstErr error
 	for valid := iter.First(); valid; valid = iter.Next() {
-		val := iter.Value()
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+			break
+		}
+		val, err := iter.ValueAndErr()
+		if err != nil {
+			firstErr = fmt.Errorf("scan engram entities: value: %w", err)
+			break
+		}
 		entityName := string(val)
 		if entityName == "" {
 			continue
 		}
 		if err := fn(entityName); err != nil {
-			return err
+			firstErr = err
+			break
 		}
+	}
+	iterErr := iter.Error()
+	closeErr := iter.Close()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := errors.Join(iterErr, closeErr); err != nil {
+		return fmt.Errorf("scan engram entities: iter: %w", err)
 	}
 	return nil
 }
@@ -531,19 +549,40 @@ func (ps *PebbleStore) ScanRelationships(ctx context.Context, ws [8]byte, fn fun
 // lookups because it uses the per-engram prefix (0x21|ws|engramID) rather than a full
 // vault scan.
 func (ps *PebbleStore) ScanEngramRelationships(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error {
-	relIter, err := PrefixIterator(ps.db, keys.RelationshipEngramPrefix(ws, [16]byte(engramID)))
+	prefix := keys.RelationshipEngramPrefix(ws, [16]byte(engramID))
+	rawIter, err := PrefixIterator(ps.db, prefix)
 	if err != nil {
 		return fmt.Errorf("scan engram relationships: iter: %w", err)
 	}
-	defer relIter.Close()
+	relIter := ps.scanIter(prefix, rawIter)
+	var firstErr error
 	for valid := relIter.First(); valid; valid = relIter.Next() {
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+			break
+		}
+		val, err := relIter.ValueAndErr()
+		if err != nil {
+			firstErr = fmt.Errorf("scan engram relationships: value: %w", err)
+			break
+		}
 		var rec RelationshipRecord
-		if err := msgpack.Unmarshal(relIter.Value(), &rec); err != nil {
-			continue
+		if err := msgpack.Unmarshal(val, &rec); err != nil {
+			firstErr = fmt.Errorf("scan engram relationships: decode: %w", err)
+			break
 		}
 		if err := fn(rec); err != nil {
-			return err
+			firstErr = err
+			break
 		}
+	}
+	iterErr := relIter.Error()
+	closeErr := relIter.Close()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := errors.Join(iterErr, closeErr); err != nil {
+		return fmt.Errorf("scan engram relationships: iter: %w", err)
 	}
 	return nil
 }
@@ -730,7 +769,11 @@ func (ps *PebbleStore) UpsertRelationshipRecord(ctx context.Context, ws [8]byte,
 }
 
 func (ps *PebbleStore) writeRelationshipRecord(batch *pebble.Batch, ws [8]byte, engramID [16]byte, record RelationshipRecord) error {
-	record.UpdatedAt = ps.now().UnixNano()
+	return ps.writeRelationshipRecordAt(batch, ws, engramID, record, ps.now().UnixNano())
+}
+
+func (ps *PebbleStore) writeRelationshipRecordAt(batch *pebble.Batch, ws [8]byte, engramID [16]byte, record RelationshipRecord, updatedAtNs int64) error {
+	record.UpdatedAt = updatedAtNs
 	val, err := msgpack.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("relationship record marshal: %w", err)
@@ -780,10 +823,15 @@ func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, su
 }
 
 func (ps *PebbleStore) UpdateDigestLocked(ctx context.Context, ws [8]byte, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
-	eng, err := ps.GetEngramUncached(context.WithoutCancel(ctx), ws, id)
+	rawBytes, err := ps.readEngramBytes(ws, id)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: get engram: %w", err)
 	}
+	erfEng, err := erf.Decode(rawBytes)
+	if err != nil {
+		return fmt.Errorf("UpdateDigest: decode engram: %w", err)
+	}
+	eng := fromERFEngram(erfEng)
 
 	if summary != "" {
 		eng.Summary = summary
@@ -805,7 +853,7 @@ func (ps *PebbleStore) UpdateDigestLocked(ctx context.Context, ws [8]byte, id UL
 	}
 	eng.UpdatedAt = now
 
-	erfBytes, err := encodeRecordPreservingInline(eng)
+	erfBytes, err := encodeRecordPreservingInline(eng, rawBytes)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: encode engram: %w", err)
 	}

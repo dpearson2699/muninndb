@@ -155,15 +155,27 @@ func (s *Store) NotifyPrincipalsRevoked(principals []string, reason string) {
 	}
 }
 
+type adminRevocationState uint8
+
+const (
+	adminSessionActive adminRevocationState = iota
+	adminSessionLoggedOut
+	adminSessionRevocationUnavailable
+)
+
 func (s *Store) ValidateAdminSession(token string, secret []byte) error {
 	now := s.storeNow()
 	if _, err := ParseSessionTokenAt(token, secret, now); err != nil {
 		return err
 	}
-	if s.IsAdminSessionRevoked(token) {
+	switch s.checkAdminSessionRevocation(token) {
+	case adminSessionLoggedOut:
+		return ErrSessionLoggedOut
+	case adminSessionRevocationUnavailable:
 		return ErrSessionRevoked
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (s *Store) RevokeAdminSession(token string, secret []byte) (string, bool, error) {
@@ -225,8 +237,12 @@ func (s *Store) RevokeAdminSession(token string, secret []byte) (string, bool, e
 }
 
 func (s *Store) IsAdminSessionRevoked(token string) bool {
+	return s.checkAdminSessionRevocation(token) != adminSessionActive
+}
+
+func (s *Store) checkAdminSessionRevocation(token string) adminRevocationState {
 	if s == nil || token == "" {
-		return false
+		return adminSessionActive
 	}
 	hash := adminSessionTokenHash(token)
 	nowUnix := s.storeNow().Unix()
@@ -235,38 +251,38 @@ func (s *Store) IsAdminSessionRevoked(token string) bool {
 	if exp, ok := s.revokedSessions[hash]; ok {
 		if nowUnix < exp {
 			s.revokedMu.Unlock()
-			return true
+			return adminSessionLoggedOut
 		}
 		delete(s.revokedSessions, hash)
 		if s.db == nil {
 			s.revokedMu.Unlock()
-			return false
+			return adminSessionActive
 		}
 	}
 	s.revokedMu.Unlock()
 
 	if s.db == nil {
-		return false
+		return adminSessionActive
 	}
 	val, closer, err := s.db.Get(adminSessionRevocationKey(hash[:]))
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
-			return false
+			return adminSessionActive
 		}
-		return true
+		return adminSessionRevocationUnavailable
 	}
 	if len(val) != 8 {
 		_ = closer.Close()
-		return true
+		return adminSessionRevocationUnavailable
 	}
 	exp := int64(binary.BigEndian.Uint64(val))
 	if err := closer.Close(); err != nil {
-		return true
+		return adminSessionRevocationUnavailable
 	}
 
 	if nowUnix >= exp {
 		_ = s.db.Delete(adminSessionRevocationKey(hash[:]), pebble.NoSync)
-		return false
+		return adminSessionActive
 	}
 
 	s.revokedMu.Lock()
@@ -275,7 +291,7 @@ func (s *Store) IsAdminSessionRevoked(token string) bool {
 	}
 	s.revokedSessions[hash] = exp
 	s.revokedMu.Unlock()
-	return true
+	return adminSessionLoggedOut
 }
 
 func (s *Store) RevokedAdminSessionCount() int {

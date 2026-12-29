@@ -376,6 +376,8 @@ func TestRevokeAdminSession_PersistenceFailureAndFailClosedReads(t *testing.T) {
 		}
 		if err := store.ValidateAdminSession(tok, secret); !errors.Is(err, auth.ErrSessionRevoked) {
 			t.Fatalf("ValidateAdminSession = %v, want ErrSessionRevoked", err)
+		} else if errors.Is(err, auth.ErrSessionLoggedOut) {
+			t.Fatalf("malformed revocation record must not report ErrSessionLoggedOut: %v", err)
 		}
 		if got := store.RevokedAdminSessionCount(); got != 1 {
 			t.Fatalf("RevokedAdminSessionCount = %d, want 1", got)
@@ -447,6 +449,9 @@ func TestRevokeAdminSession_PersistenceFailureAndFailClosedReads(t *testing.T) {
 		}
 		if !errors.Is(valErr, auth.ErrSessionRevoked) {
 			t.Fatalf("ValidateAdminSession under read error = %v, want ErrSessionRevoked", valErr)
+		}
+		if errors.Is(valErr, auth.ErrSessionLoggedOut) {
+			t.Fatalf("storage read error must not report ErrSessionLoggedOut: %v", valErr)
 		}
 
 		if store.IsAdminSessionRevoked(tok) {

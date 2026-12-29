@@ -56,9 +56,40 @@ func (ps *PebbleStore) PendingEngrams(ctx context.Context, exclude uint16, limit
 }
 
 // CountWithFlag returns the number of engrams across all vaults that have the
-// given digest flag bit set. It scans the 0x11 DigestFlags key space directly
-// (a global key space — no vault scope needed).
+// given digest flag bit set. Global-only flags scan the 0x11 DigestFlags key
+// space directly; masks that include vault-scoped enrichment bits scan the
+// 0x01 Engram key space and merge per-vault 0x32 state with 0x11.
 func (ps *PebbleStore) CountWithFlag(ctx context.Context, flag uint16) (int64, error) {
+	if flag&digestVaultScopedMask != 0 {
+		iter, err := PrefixIterator(ps.db, []byte{prefix.Engram})
+		if err != nil {
+			return 0, err
+		}
+		defer iter.Close()
+
+		var count int64
+		for valid := iter.First(); valid; valid = iter.Next() {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			key := iter.Key()
+			if len(key) != 25 {
+				continue
+			}
+			flags, _, err := ps.getDigestStateRaw([8]byte(key[1:9]), [16]byte(key[9:]))
+			if errors.Is(err, pebble.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return 0, fmt.Errorf("count with flag: read flags: %w", err)
+			}
+			if flags&flag != 0 {
+				count++
+			}
+		}
+		return count, errors.Join(iter.Error(), ctx.Err())
+	}
+
 	iter, err := PrefixIterator(ps.db, []byte{prefix.DigestFlags})
 	if err != nil {
 		return 0, err
@@ -140,8 +171,8 @@ func (ps *PebbleStore) SetDigestFlag(ctx context.Context, ws [8]byte, id ULID, f
 }
 
 func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, ws [8]byte, id ULID, flag uint16) error {
-	stageBits := flag & digestEnrichmentStageMask
-	globalBits := flag &^ digestEnrichmentStageMask
+	stageBits := flag & digestVaultScopedMask
+	globalBits := flag &^ digestVaultScopedMask
 
 	var stageDirty, globalDirty bool
 	var nextVault, nextGlobal []byte
@@ -163,7 +194,7 @@ func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, ws [8]byte, id U
 			}
 			if legacy != nil {
 				lFlags, lRevs := decodeDigestState(legacy)
-				curFlags = lFlags & digestEnrichmentStageMask
+				curFlags = lFlags & digestVaultScopedMask
 				revs = lRevs
 			}
 		}
@@ -247,7 +278,7 @@ func (ps *PebbleStore) getDigestStateRaw(ws [8]byte, id [16]byte) (uint16, Diges
 			return 0, DigestStageRevs{}, gErr
 		}
 		if gVal != nil {
-			flags |= decodeDigestFlags(gVal) &^ digestEnrichmentStageMask
+			flags |= decodeDigestFlags(gVal) &^ digestVaultScopedMask
 		}
 		return flags, revs, nil
 	}
@@ -282,7 +313,7 @@ func (ps *PebbleStore) seedCopiedDigestState(ctx context.Context, batch *pebble.
 		return err
 	}
 	flags, revs := decodeDigestState(legacy)
-	stageFlags := flags & digestEnrichmentStageMask
+	stageFlags := flags & digestVaultScopedMask
 	if stageFlags == 0 && revs == (DigestStageRevs{}) {
 		return nil
 	}
@@ -292,9 +323,11 @@ func (ps *PebbleStore) seedCopiedDigestState(ctx context.Context, batch *pebble.
 const (
 	legacyDigestEmbedFailed   uint16 = 0x80
 	legacyDigestEnrichFailed  uint16 = 0x100
+	digestEnrichFlag          uint16 = 0x04
 	digestEntitiesFlag        uint16 = 0x08
 	digestRelationshipsFlag   uint16 = 0x10
 	digestEnrichmentStageMask uint16 = digestEntitiesFlag | digestRelationshipsFlag | digestClassifiedFlag | digestSummarizedFlag
+	digestVaultScopedMask     uint16 = digestEnrichFlag | digestEnrichmentStageMask | legacyDigestEnrichFailed
 	digestStateEncodedLen            = 2 + 4*8
 )
 
@@ -306,7 +339,7 @@ type DigestStageRevs struct {
 }
 
 func encodeVaultDigestState(flags uint16, revs DigestStageRevs) []byte {
-	flags &= digestEnrichmentStageMask
+	flags &= digestVaultScopedMask
 	buf := make([]byte, digestStateEncodedLen)
 	buf[0] = byte(flags)
 	buf[1] = byte(flags >> 8)
@@ -319,7 +352,7 @@ func encodeVaultDigestState(flags uint16, revs DigestStageRevs) []byte {
 
 func decodeVaultDigestState(val []byte) (uint16, DigestStageRevs) {
 	flags, revs := decodeDigestState(val)
-	return flags & digestEnrichmentStageMask, revs
+	return flags & digestVaultScopedMask, revs
 }
 
 func decodeDigestState(val []byte) (uint16, DigestStageRevs) {

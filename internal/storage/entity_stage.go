@@ -228,7 +228,7 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 
 	var erfBytes []byte
 	if digestFieldsChanged {
-		erfBytes, err = encodeRecordPreservingInline(eng)
+		erfBytes, err = encodeRecordPreservingInline(eng, rawBytes)
 		if err != nil {
 			return nil, 0, DigestStageRevs{}, fmt.Errorf("encode engram: %w", err)
 		}

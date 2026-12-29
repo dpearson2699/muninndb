@@ -2,18 +2,23 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/stretchr/testify/require"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/erf"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -74,9 +79,25 @@ func TestEvolveEntityLinkRepair_HealsStrippedSuccessor(t *testing.T) {
 	require.NotEmpty(t, engramRelationships(t, eng, ws, succID),
 		"relationship records must be copied forward too")
 
-	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(succID))
+	flags, revs, err := eng.store.GetDigestState(ctx, ws, succID)
 	require.NoError(t, err)
 	require.NotZero(t, flags&plugin.DigestEntities)
+	require.Zero(t, flags&plugin.DigestRelationships,
+		"auto-generated co_occurs_with alone must not close relationship stage 0x10")
+	require.Equal(t, uint64(1), revs.Entities)
+	require.Equal(t, uint64(1), revs.Relationships,
+		"copying co_occurs_with rows must still advance relationship stage revision")
+
+	cands, _, _, err := eng.GetEnrichmentCandidates(ctx, "test", []string{"relationships"}, storage.ULID{}, 10)
+	require.NoError(t, err)
+	foundSucc := false
+	for _, c := range cands {
+		if c.ID == succID {
+			foundSucc = true
+			require.Contains(t, c.MissingStages, "relationships")
+		}
+	}
+	require.True(t, foundSucc, "repaired successor with only co_occurs_with must remain eligible for relationship enrichment")
 
 	// The repaired links are funded: write gave 1, the repair's carry gives 2,
 	// and hard-deleting the predecessor must return 1 with the pair intact —
@@ -449,4 +470,392 @@ func TestEvolveEntityLinkRepair_AdvancesRelationshipStageRevAndUpdatedAtForCAS(t
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), revs2.Entities)
 	require.Equal(t, uint64(1), revs2.Relationships)
+}
+
+func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
+	t.Run("ClearVault blocked during paused repair and leaves zero resurrected records after clear", func(t *testing.T) {
+		store, ftsIdx, cleanup := repairTestEnv(t)
+		defer cleanup()
+		ctx := context.Background()
+
+		seed := newRepairEngine(store, ftsIdx, time.Hour)
+		resp, err := seed.Write(ctx, &mbp.WriteRequest{
+			Vault: "test", Concept: "clear-race", Content: "Carl planted rosemary",
+			Entities: []mbp.InlineEntity{
+				{Name: "Carl", Type: "person"},
+				{Name: "rosemary", Type: "concept"},
+			},
+		})
+		require.NoError(t, err)
+		ws := store.ResolveVaultPrefix("test")
+		oldULID, err := storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		succID := simulateStrippedEvolve(t, seed, ws, oldULID, "Carl planted rosemary (v2)")
+		seed.Stop()
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		boot := newRepairEngine(store, ftsIdx, time.Millisecond)
+		defer boot.Stop()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("startup repair did not reach beforeCommit hook")
+		}
+
+		clearErr := boot.ClearVault(ctx, "test")
+		require.ErrorIs(t, clearErr, auth.ErrVaultBusy, "ClearVault must be blocked while repair holds vault write admission")
+
+		close(resume)
+		select {
+		case <-boot.evolveRepairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("startup repair did not finish after resume")
+		}
+		restore()
+
+		require.NoError(t, boot.ClearVault(ctx, "test"))
+
+		_, err = store.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "cleared successor must not be resurrected")
+		_, err = store.GetEngramUncached(ctx, ws, oldULID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "cleared predecessor must not be resurrected")
+
+		for _, state := range []storage.LifecycleState{storage.StateActive, storage.StateSoftDeleted, storage.StateArchived} {
+			var ids []storage.ULID
+			require.NoError(t, store.ScanEngramsByState(ctx, ws, state, func(id storage.ULID) error {
+				ids = append(ids, id)
+				return nil
+			}))
+			require.Empty(t, ids, "0x0B state index for state %d must stay empty after clear", state)
+		}
+
+		mark, err := store.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, uint8(0), mark, "clear must remove repair watermark")
+	})
+
+	t.Run("repair skips vault when reset admission is already held", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := context.Background()
+
+		resp, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault: "test", Concept: "reset-held", Content: "Maya wrote docs",
+			Entities: []mbp.InlineEntity{{Name: "Maya", Type: "person"}},
+		})
+		require.NoError(t, err)
+		ws := eng.store.ResolveVaultPrefix("test")
+		oldULID, err := storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		succID := simulateStrippedEvolve(t, eng, ws, oldULID, "Maya revised docs")
+
+		_, releaseReset, err := eng.vaults.BeginReset("test")
+		require.NoError(t, err)
+		eng.repairEvolveVault(ctx, "test")
+		releaseReset()
+
+		require.Empty(t, engramEntities(t, eng, ws, succID), "repair must not run while reset admission is held")
+		mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+		require.NoError(t, err)
+		require.Equal(t, uint8(0), mark, "skipped vault must remain unmarked")
+	})
+
+	t.Run("hard delete while repair paused before commit leaves zero resurrected records", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := context.Background()
+
+		resp, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault: "test", Concept: "hard-delete-race", Content: "Nora deployed service",
+			Entities: []mbp.InlineEntity{
+				{Name: "Nora", Type: "person"},
+				{Name: "service", Type: "concept"},
+			},
+			EntityRelationships: []mbp.InlineEntityRelationship{
+				{FromEntity: "Nora", ToEntity: "service", RelType: "deployed", Weight: 0.9},
+			},
+		})
+		require.NoError(t, err)
+		ws := eng.store.ResolveVaultPrefix("test")
+		oldULID, err := storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		succID := simulateStrippedEvolve(t, eng, ws, oldULID, "Nora upgraded service")
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, id storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && id == succID {
+				close(paused)
+				<-resume
+			}
+		})
+
+		repairDone := make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			eng.repairEvolveVault(ctx, "test")
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			restore()
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+		require.True(t, eng.store.EngramStripeHeldForTesting(succID), "repair must hold engram stripe lock across commit")
+
+		delDone := make(chan error, 1)
+		go func() {
+			_, delErr := eng.Forget(ctx, &mbp.ForgetRequest{
+				Vault: "test",
+				ID:    succID.String(),
+				Hard:  true,
+			})
+			delDone <- delErr
+		}()
+
+		select {
+		case delErr := <-delDone:
+			restore()
+			close(resume)
+			t.Fatalf("hard delete completed while repair still held stripe lock (err=%v)", delErr)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(resume)
+		select {
+		case <-repairDone:
+		case <-time.After(5 * time.Second):
+			restore()
+			t.Fatal("repair did not finish after resume")
+		}
+		restore()
+
+		select {
+		case delErr := <-delDone:
+			require.NoError(t, delErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("hard delete did not complete after repair resumed")
+		}
+
+		_, err = eng.store.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound, "hard-deleted successor must not be resurrected")
+		require.Empty(t, engramEntities(t, eng, ws, succID))
+		require.Empty(t, engramRelationships(t, eng, ws, succID))
+		_, _, stateErr := eng.store.GetDigestState(ctx, ws, succID)
+		require.ErrorIs(t, stateErr, pebble.ErrNotFound)
+
+		for _, state := range []storage.LifecycleState{storage.StateActive, storage.StateSoftDeleted, storage.StateArchived} {
+			var found bool
+			require.NoError(t, eng.store.ScanEngramsByState(ctx, ws, state, func(id storage.ULID) error {
+				if id == succID {
+					found = true
+				}
+				return nil
+			}))
+			require.False(t, found, "0x0B state index for state %d must not contain hard-deleted successor", state)
+		}
+
+		did, err := eng.store.RepairEvolveEntityCarry(ctx, ws, succID, []string{"Nora"}, nil, plugin.DigestEntities)
+		require.NoError(t, err)
+		require.False(t, did, "repair after hard delete must observe ErrNotFound and write nothing")
+		_, err = eng.store.GetEngramUncached(ctx, ws, succID)
+		require.ErrorIs(t, err, storage.ErrNotFound)
+	})
+}
+
+func TestEvolveEntityLinkRepair_CorruptBodyChecksumAbortsAndLeavesUnmarked(t *testing.T) {
+	db := openMemPebble(t)
+	eng, _, _, cleanup := newEngineOverDB(t, db)
+	defer cleanup()
+	ctx := context.Background()
+
+	resp, err := eng.Write(ctx, &mbp.WriteRequest{
+		Vault: "test", Concept: "crc-victim", Content: "Carl planted rosemary",
+		Entities: []mbp.InlineEntity{{Name: "Carl", Type: "person"}},
+	})
+	require.NoError(t, err)
+	ws := eng.store.ResolveVaultPrefix("test")
+	oldULID, err := storage.ParseULID(resp.ID)
+	require.NoError(t, err)
+	succID := simulateStrippedEvolve(t, eng, ws, oldULID, "plain uncompressed body")
+
+	key := keys.EngramKey(ws, succID)
+	rawVal, closer, err := db.Get(key)
+	require.NoError(t, err)
+	corrupted := append([]byte(nil), rawVal...)
+	require.NoError(t, closer.Close())
+	require.Zero(t, corrupted[5]&erf.FlagContentCompressed, "precondition: plain uncompressed content")
+	contentOff := binary.BigEndian.Uint32(corrupted[erf.OffsetContentOff : erf.OffsetContentOff+4])
+	corrupted[contentOff] ^= 0x01
+	require.True(t, erf.VerifyCRC16(corrupted[0:8]), "precondition: header CRC16 still valid")
+	require.False(t, erf.VerifyCRC32(corrupted), "precondition: body CRC32 invalidated")
+	require.NoError(t, db.Set(key, corrupted, pebble.NoSync))
+
+	_, _, err = eng.repairEvolveEntityLinksOnce(ws)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "crc32")
+
+	eng.repairEvolveVault(ctx, "test")
+
+	afterVal, afterCloser, err := db.Get(key)
+	require.NoError(t, err)
+	afterBytes := append([]byte(nil), afterVal...)
+	require.NoError(t, afterCloser.Close())
+	require.False(t, erf.VerifyCRC32(afterBytes), "repair must not stamp a valid CRC32 over corrupted content")
+
+	_, err = eng.store.GetEngramUncached(ctx, ws, succID)
+	require.Error(t, err, "corrupted successor must still fail normal decode")
+
+	mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	require.NoError(t, err)
+	require.Equal(t, uint8(0), mark, "checksum failure must leave vault watermark unmarked")
+}
+
+func TestEvolveEntityLinkRepair_PredecessorCorruptRelationshipAbortsAndLeavesUnmarked(t *testing.T) {
+	db := openMemPebble(t)
+	eng, _, _, cleanup := newEngineOverDB(t, db)
+	defer cleanup()
+	ctx := context.Background()
+
+	resp, err := eng.Write(ctx, &mbp.WriteRequest{
+		Vault: "test", Concept: "pred-corrupt-rel", Content: "Ada built compiler",
+		Entities: []mbp.InlineEntity{
+			{Name: "Ada", Type: "person"},
+			{Name: "compiler", Type: "concept"},
+		},
+	})
+	require.NoError(t, err)
+	ws := eng.store.ResolveVaultPrefix("test")
+	oldULID, err := storage.ParseULID(resp.ID)
+	require.NoError(t, err)
+	succID := simulateStrippedEvolve(t, eng, ws, oldULID, "Ada improved compiler")
+
+	corruptRelKey := keys.RelationshipKey(ws, [16]byte(oldULID), keys.EntityNameHash("Ada"), keys.PredicateHash("built"), keys.EntityNameHash("compiler"))
+	require.NoError(t, db.Set(corruptRelKey, []byte{0xff, 0x00, 0xfe}, pebble.NoSync))
+
+	_, _, err = eng.repairEvolveEntityLinksOnce(ws)
+	require.Error(t, err)
+
+	eng.repairEvolveVault(ctx, "test")
+	mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	require.NoError(t, err)
+	require.Equal(t, uint8(0), mark, "corrupt predecessor relationship must leave vault unmarked")
+	require.Empty(t, engramEntities(t, eng, ws, succID))
+}
+
+func TestEvolveEntityLinkRepair_DeterministicUpdatedAtAcrossReplicas(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 100, time.UTC)
+	predID := storage.NewULID()
+	succID := storage.NewULID()
+
+	seedReplica := func(t *testing.T) (*Engine, *pebble.DB, [8]byte, func()) {
+		t.Helper()
+		db := openMemPebble(t)
+		eng, _, _, cleanup := newEngineOverDB(t, db)
+		ws := eng.store.ResolveVaultPrefix("test")
+		require.NoError(t, eng.store.WriteVaultName(ws, "test"))
+
+		require.NoError(t, eng.store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
+			Name: "Ada", Type: "person", Source: "inline",
+		}, "inline"))
+		require.NoError(t, eng.store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
+			Name: "Engine", Type: "concept", Source: "inline",
+		}, "inline"))
+
+		batch := eng.store.NewBatch()
+		defer batch.Discard()
+		require.NoError(t, batch.WriteEngram(ctx, ws, &storage.Engram{
+			ID: predID, Concept: "replica-pred", Content: "Ada built Engine",
+			Confidence: 1.0, Stability: 30.0, State: storage.StateSoftDeleted,
+			CreatedAt: t0, UpdatedAt: t0, LastAccess: t0,
+		}))
+		require.NoError(t, batch.WriteEngram(ctx, ws, &storage.Engram{
+			ID: succID, Concept: "replica-succ", Content: "Ada refined Engine",
+			Confidence: 1.0, Stability: 30.0, State: storage.StateActive,
+			CreatedAt: t0, UpdatedAt: t0, LastAccess: t0,
+		}))
+		require.NoError(t, batch.WriteAssociation(ctx, ws, succID, predID, &storage.Association{
+			TargetID: predID, RelType: storage.RelSupersedes, Weight: 1.0,
+			Confidence: 1.0, CreatedAt: t0, LastActivated: int32(t0.Unix()),
+		}))
+		require.NoError(t, batch.Commit())
+
+		require.NoError(t, eng.store.WriteEntityEngramLink(ctx, ws, predID, "Ada"))
+		require.NoError(t, eng.store.WriteEntityEngramLink(ctx, ws, predID, "Engine"))
+		require.NoError(t, eng.store.UpsertRelationshipRecord(ctx, ws, predID, storage.RelationshipRecord{
+			FromEntity: "Ada", ToEntity: "Engine", RelType: "built", Weight: 0.9, Source: "inline",
+		}))
+		return eng, db, ws, cleanup
+	}
+
+	engA, dbA, wsA, cleanupA := seedReplica(t)
+	defer cleanupA()
+	engB, dbB, wsB, cleanupB := seedReplica(t)
+	defer cleanupB()
+
+	repairedA, _, err := engA.repairEvolveEntityLinksOnce(wsA)
+	require.NoError(t, err)
+	require.Equal(t, 1, repairedA)
+
+	time.Sleep(10 * time.Millisecond)
+
+	repairedB, _, err := engB.repairEvolveEntityLinksOnce(wsB)
+	require.NoError(t, err)
+	require.Equal(t, 1, repairedB)
+
+	afterA, err := engA.store.GetEngramUncached(ctx, wsA, succID)
+	require.NoError(t, err)
+	afterB, err := engB.store.GetEngramUncached(ctx, wsB, succID)
+	require.NoError(t, err)
+
+	wantUpdatedAt := t0.Add(time.Nanosecond)
+	require.True(t, afterA.UpdatedAt.Equal(wantUpdatedAt), "node A UpdatedAt = %v, want %v", afterA.UpdatedAt, wantUpdatedAt)
+	require.True(t, afterB.UpdatedAt.Equal(wantUpdatedAt), "node B UpdatedAt = %v, want %v", afterB.UpdatedAt, wantUpdatedAt)
+	require.True(t, afterA.UpdatedAt.Equal(afterB.UpdatedAt), "replica UpdatedAt mismatch: A=%v B=%v", afterA.UpdatedAt, afterB.UpdatedAt)
+
+	rawA, closerA, err := dbA.Get(keys.EngramKey(wsA, succID))
+	require.NoError(t, err)
+	bytesA := append([]byte(nil), rawA...)
+	require.NoError(t, closerA.Close())
+	rawB, closerB, err := dbB.Get(keys.EngramKey(wsB, succID))
+	require.NoError(t, err)
+	bytesB := append([]byte(nil), rawB...)
+	require.NoError(t, closerB.Close())
+	require.Equal(t, bytesA, bytesB, "repaired 0x01 records must be byte-identical across replicas")
+
+	candsB, _, _, err := engB.GetEnrichmentCandidates(ctx, "test", []string{"summary"}, storage.ULID{}, 10)
+	require.NoError(t, err)
+	require.Len(t, candsB, 1)
+	require.Equal(t, succID, candsB[0].ID)
+
+	_, err = engA.ApplyEnrichment(ctx, "test", &EnrichmentApplyRequest{
+		ID:                succID.String(),
+		Summary:           "cross-node CAS apply",
+		StagesCompleted:   []string{"summary"},
+		ExpectedUpdatedAt: candsB[0].UpdatedAt,
+	})
+	require.NoError(t, err, "candidate token from replica B must apply cleanly on replica A")
+
+	_, err = engB.ApplyEnrichment(ctx, "test", &EnrichmentApplyRequest{
+		ID:                succID.String(),
+		Summary:           "stale pre-repair token",
+		StagesCompleted:   []string{"summary"},
+		ExpectedUpdatedAt: t0,
+	})
+	require.ErrorIs(t, err, ErrEnrichmentConflict, "pre-repair ExpectedUpdatedAt must still conflict")
 }

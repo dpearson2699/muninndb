@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ var (
 	ErrSessionInvalid     = errors.New("admin session is invalid")
 	ErrSessionExpired     = errors.New("admin session has expired")
 	ErrSessionRevoked     = errors.New("admin session has been revoked")
+	ErrSessionLoggedOut   = fmt.Errorf("%w: logout", ErrSessionRevoked)
 )
 
 type SessionClaims struct {

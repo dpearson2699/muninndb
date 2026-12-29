@@ -249,5 +249,5 @@ func TestScopedDigestState_MasksNonEnrichmentBitsOnReadAndWrite(t *testing.T) {
 	require.NoError(t, err)
 	scopedBits := decodeDigestFlags(rawScoped)
 	_ = closer.Close()
-	require.Zero(t, scopedBits&^digestEnrichmentStageMask, "0x32 write must mask out all non-enrichment bits")
+	require.Zero(t, scopedBits&^digestVaultScopedMask, "0x32 write must mask out all non-enrichment bits")
 }

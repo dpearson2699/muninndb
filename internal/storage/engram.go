@@ -1252,11 +1252,23 @@ func encodeRecordV2(eng *Engram) ([]byte, error) {
 	return erf.EncodeV2(&record)
 }
 
-func encodeRecordPreservingInline(eng *Engram) ([]byte, error) {
-	if len(eng.Embedding) > 0 || len(eng.Associations) > 0 {
-		return encodeRecordV1(eng)
+func encodeRecordPreservingInline(eng *Engram, originalRaw []byte) ([]byte, error) {
+	record := erfRecord(eng)
+	record.Embedding = eng.Embedding
+	if len(eng.Associations) > 0 {
+		record.Associations = make([]erf.Association, len(eng.Associations))
+		for i, a := range eng.Associations {
+			record.Associations[i] = erf.Association{
+				TargetID:      [16]byte(a.TargetID),
+				RelType:       uint16(a.RelType),
+				Weight:        a.Weight,
+				Confidence:    a.Confidence,
+				CreatedAt:     a.CreatedAt,
+				LastActivated: a.LastActivated,
+			}
+		}
 	}
-	return encodeRecordV2(eng)
+	return erf.EncodePreservingInline(&record, originalRaw)
 }
 
 func encodeRecordV1(eng *Engram) ([]byte, error) {

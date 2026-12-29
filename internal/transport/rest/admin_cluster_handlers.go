@@ -372,7 +372,11 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		if auth.AdminSessionFromContext(r.Context()) {
 			reqCtx := r.Context()
 			authCheck = func() error {
-				return s.authStore.StreamStillAuthorized(reqCtx, "")
+				err := s.authStore.StreamStillAuthorized(reqCtx, "")
+				if errors.Is(err, auth.ErrSessionLoggedOut) {
+					return stream.AuthRevokedWithReason("logout", err)
+				}
+				return err
 			}
 		} else if len(s.sessionSecret) > 0 {
 			if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
@@ -381,7 +385,11 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 				}
 				tok := cookie.Value
 				authCheck = func() error {
-					return s.authStore.ValidateAdminSession(tok, s.sessionSecret)
+					err := s.authStore.ValidateAdminSession(tok, s.sessionSecret)
+					if errors.Is(err, auth.ErrSessionLoggedOut) {
+						return stream.AuthRevokedWithReason("logout", err)
+					}
+					return err
 				}
 			}
 		}

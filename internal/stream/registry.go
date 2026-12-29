@@ -36,6 +36,32 @@ var (
 	ErrAuthRevoked    = errors.New("stream authorization revoked")
 )
 
+type AuthRevokedError struct {
+	Reason string
+	Err    error
+}
+
+func AuthRevokedWithReason(reason string, err error) error {
+	if reason == "" {
+		reason = "auth_revoked"
+	}
+	return &AuthRevokedError{Reason: reason, Err: err}
+}
+
+func (e *AuthRevokedError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %s: %v", ErrAuthRevoked.Error(), e.Reason, e.Err)
+	}
+	return fmt.Sprintf("%s: %s", ErrAuthRevoked.Error(), e.Reason)
+}
+
+func (e *AuthRevokedError) Unwrap() []error {
+	if e.Err != nil {
+		return []error{ErrAuthRevoked, e.Err}
+	}
+	return []error{ErrAuthRevoked}
+}
+
 type OverloadError struct {
 	RetryAfter time.Duration
 	Scope      string
@@ -334,8 +360,16 @@ func (h *Handle) CheckAuth() error {
 		return nil
 	}
 	if err := h.meta.AuthCheck(); err != nil {
-		revErr := fmt.Errorf("%w: %w", ErrAuthRevoked, err)
-		h.cancelWithCause("auth_revoked", revErr)
+		reason := "auth_revoked"
+		var revTyped *AuthRevokedError
+		if errors.As(err, &revTyped) && revTyped.Reason != "" {
+			reason = revTyped.Reason
+		}
+		revErr := err
+		if !errors.Is(err, ErrAuthRevoked) {
+			revErr = fmt.Errorf("%w: %w", ErrAuthRevoked, err)
+		}
+		h.cancelWithCause(reason, revErr)
 		return revErr
 	}
 	return nil

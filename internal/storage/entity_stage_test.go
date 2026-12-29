@@ -136,8 +136,8 @@ func TestEntityStageConcurrentReplay(t *testing.T) {
 			t.Fatalf("leader flags=%#x, want %#x, err=%v", leaderFlags, 0x102|DigestEntitiesFlag, err)
 		}
 		flags, err := follower.GetDigestFlags(ctx, ws, id)
-		if err != nil || flags != DigestEntitiesFlag {
-			t.Fatalf("replicated flags=%#x, want %#x, err=%v", flags, DigestEntitiesFlag, err)
+		if err != nil || flags != legacyDigestEnrichFailed|DigestEntitiesFlag {
+			t.Fatalf("replicated flags=%#x, want %#x, err=%v", flags, legacyDigestEnrichFailed|DigestEntitiesFlag, err)
 		}
 		var names []string
 		if err := follower.ScanEngramEntities(ctx, ws, id, func(name string) error { names = append(names, name); return nil }); err != nil || len(names) != 2 {

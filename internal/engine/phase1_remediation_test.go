@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1129,11 +1132,421 @@ func TestEntityOnlyEnrichment_PreservesLegacyERFv1InlineVectorAndAssociations(t 
 		if got.Summary != "summary on legacy v1" {
 			t.Fatalf("Summary = %q", got.Summary)
 		}
-		if len(got.Embedding) != len(wantVec) {
-			t.Fatalf("legacy ERF v1 inline vector lost on summary apply: len=%d want=%d", len(got.Embedding), len(wantVec))
+		if !slices.Equal(got.Embedding, wantVec) {
+			t.Fatalf("legacy ERF v1 inline vector lost or altered on summary apply: len=%d want=%d", len(got.Embedding), len(wantVec))
 		}
 		if !slices.Equal(got.Associations, wantAssocs) {
-			t.Fatalf("legacy ERF v1 inline associations lost on summary apply: got=%+v want=%+v", got.Associations, wantAssocs)
+			t.Fatalf("legacy ERF v1 inline associations lost or altered on summary apply: got=%+v want=%+v", got.Associations, wantAssocs)
+		}
+	})
+}
+
+func buildUnquantizedERFv1(t *testing.T, eng *erf.Engram) []byte {
+	t.Helper()
+	base, err := erf.Encode(&erf.Engram{
+		ID:           eng.ID,
+		CreatedAt:    eng.CreatedAt,
+		UpdatedAt:    eng.UpdatedAt,
+		LastAccess:   eng.LastAccess,
+		Confidence:   eng.Confidence,
+		Relevance:    eng.Relevance,
+		Stability:    eng.Stability,
+		AccessCount:  eng.AccessCount,
+		State:        eng.State,
+		EmbedDim:     eng.EmbedDim,
+		Concept:      eng.Concept,
+		CreatedBy:    eng.CreatedBy,
+		Content:      eng.Content,
+		Tags:         eng.Tags,
+		Associations: eng.Associations,
+		MemoryType:   eng.MemoryType,
+		TypeLabel:    eng.TypeLabel,
+		Summary:      eng.Summary,
+		KeyPoints:    eng.KeyPoints,
+		Trust:        eng.Trust,
+		DedupMode:    eng.DedupMode,
+		ValidFrom:    eng.ValidFrom,
+		ValidUntil:   eng.ValidUntil,
+		Importance:   eng.Importance,
+	})
+	if err != nil {
+		t.Fatalf("erf.Encode base: %v", err)
+	}
+	payload := append([]byte(nil), base[:len(base)-erf.TrailerSize]...)
+	embedOff := uint32(len(payload))
+	embedLen := uint32(len(eng.Embedding) * 4)
+	for _, v := range eng.Embedding {
+		payload = binary.BigEndian.AppendUint32(payload, math.Float32bits(v))
+	}
+	payload[4] = erf.Version
+	payload[5] = (payload[5] | erf.FlagHasEmbedding) &^ erf.FlagEmbedQuantized
+	binary.BigEndian.PutUint32(payload[erf.OffsetEmbedOff:erf.OffsetEmbedOff+4], embedOff)
+	binary.BigEndian.PutUint32(payload[erf.OffsetEmbedLen:erf.OffsetEmbedLen+4], embedLen)
+	binary.BigEndian.PutUint16(payload[6:8], erf.ComputeCRC16(payload[:6]))
+	return binary.BigEndian.AppendUint32(payload, erf.ComputeCRC32(payload))
+}
+
+func TestSummaryAndClassificationEnrichment_PreservesUnquantizedERFv1Float32Vector(t *testing.T) {
+	db := openMemPebble(t)
+	eng, _, _, cleanup := newEngineOverDB(t, db)
+	defer cleanup()
+	ctx := context.Background()
+
+	wantVec := make([]float32, 384)
+	wantVec[0] = -1
+	wantVec[1] = 1
+	for i := 2; i < len(wantVec); i++ {
+		wantVec[i] = 0.001
+	}
+
+	seedUnquantized := func(t *testing.T, vault string) ([8]byte, storage.ULID, []storage.Association) {
+		t.Helper()
+		ws := eng.store.ResolveVaultPrefix(vault)
+		if err := eng.store.WriteVaultName(ws, vault); err != nil {
+			t.Fatalf("WriteVaultName: %v", err)
+		}
+		id := storage.NewULID()
+		targetID := storage.NewULID()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		assoc := erf.Association{
+			TargetID:      [16]byte(targetID),
+			RelType:       uint16(storage.RelSupports),
+			Weight:        0.85,
+			Confidence:    0.9,
+			CreatedAt:     now,
+			LastActivated: int32(now.Unix()),
+		}
+		raw := buildUnquantizedERFv1(t, &erf.Engram{
+			ID:           [16]byte(id),
+			CreatedAt:    now,
+			UpdatedAt:    now,
+			LastAccess:   now,
+			Confidence:   1.0,
+			Stability:    30.0,
+			State:        uint8(storage.StateActive),
+			EmbedDim:     uint8(storage.Embed384),
+			Concept:      "unquantized-v1",
+			Content:      "Legacy ERF v1 record carrying raw unquantized float32 inline vector.",
+			Embedding:    wantVec,
+			Associations: []erf.Association{assoc},
+		})
+		if raw[5]&erf.FlagEmbedQuantized != 0 {
+			t.Fatalf("fixture precondition failed: FlagEmbedQuantized set (flags=%#x)", raw[5])
+		}
+		batch := db.NewBatch()
+		defer batch.Close()
+		if err := batch.Set(keys.EngramKey(ws, id), raw, nil); err != nil {
+			t.Fatalf("set engram: %v", err)
+		}
+		if err := batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(raw), nil); err != nil {
+			t.Fatalf("set meta: %v", err)
+		}
+		if err := batch.Set(keys.StateIndexKey(ws, uint8(storage.StateActive), id), nil, nil); err != nil {
+			t.Fatalf("set state index: %v", err)
+		}
+		if err := batch.Commit(pebble.NoSync); err != nil {
+			t.Fatalf("commit fixture: %v", err)
+		}
+		initial, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("GetEngramUncached initial: %v", err)
+		}
+		assertExactFloat32Slice(t, initial.Embedding, wantVec)
+		return ws, id, append([]storage.Association(nil), initial.Associations...)
+	}
+
+	assertPreserved := func(t *testing.T, ws [8]byte, id storage.ULID, wantAssocs []storage.Association) {
+		t.Helper()
+		rawVal, closer, err := db.Get(keys.EngramKey(ws, id))
+		if err != nil {
+			t.Fatalf("db.Get engram: %v", err)
+		}
+		rawBytes := append([]byte(nil), rawVal...)
+		_ = closer.Close()
+		if rawBytes[4] != erf.Version {
+			t.Fatalf("ERF version = %#x, want v1 (%#x)", rawBytes[4], erf.Version)
+		}
+		if rawBytes[5]&erf.FlagHasEmbedding == 0 {
+			t.Fatalf("FlagHasEmbedding cleared (flags=%#x)", rawBytes[5])
+		}
+		if rawBytes[5]&erf.FlagEmbedQuantized != 0 {
+			t.Fatalf("unquantized float32 inline vector was requantized (flags=%#x)", rawBytes[5])
+		}
+		got, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("GetEngramUncached after edit: %v", err)
+		}
+		assertExactFloat32Slice(t, got.Embedding, wantVec)
+		if !slices.Equal(got.Associations, wantAssocs) {
+			t.Fatalf("inline associations altered: got=%+v want=%+v", got.Associations, wantAssocs)
+		}
+	}
+
+	t.Run("ApplyEnrichment summary preserves exact float32 bits", func(t *testing.T) {
+		ws, id, wantAssocs := seedUnquantized(t, "f6-summary")
+		before, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("GetEngramUncached: %v", err)
+		}
+		if _, err := eng.ApplyEnrichment(ctx, "f6-summary", &EnrichmentApplyRequest{
+			ID:                id.String(),
+			Summary:           "exact float32 summary",
+			StagesCompleted:   []string{"summary"},
+			ExpectedUpdatedAt: before.UpdatedAt,
+		}); err != nil {
+			t.Fatalf("ApplyEnrichment summary: %v", err)
+		}
+		assertPreserved(t, ws, id, wantAssocs)
+	})
+
+	t.Run("ApplyEnrichment classification preserves exact float32 bits", func(t *testing.T) {
+		ws, id, wantAssocs := seedUnquantized(t, "f6-classify")
+		before, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("GetEngramUncached: %v", err)
+		}
+		if _, err := eng.ApplyEnrichment(ctx, "f6-classify", &EnrichmentApplyRequest{
+			ID:                id.String(),
+			MemoryType:        "decision",
+			TypeLabel:         "architecture",
+			StagesCompleted:   []string{"classification"},
+			ExpectedUpdatedAt: before.UpdatedAt,
+		}); err != nil {
+			t.Fatalf("ApplyEnrichment classification: %v", err)
+		}
+		assertPreserved(t, ws, id, wantAssocs)
+	})
+
+	t.Run("UpdateDigest summary and classification preserves exact float32 bits", func(t *testing.T) {
+		ws, id, wantAssocs := seedUnquantized(t, "f6-update-digest")
+		if err := eng.store.UpdateDigest(ctx, ws, id, "digest summary", []string{"kp1"}, "decision", "design"); err != nil {
+			t.Fatalf("UpdateDigest: %v", err)
+		}
+		assertPreserved(t, ws, id, wantAssocs)
+	})
+}
+
+func assertExactFloat32Slice(t *testing.T, got, want []float32) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("embedding len = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+			t.Fatalf("embedding[%d] = %.9g (bits=%#08x), want %.9g (bits=%#08x)",
+				i, got[i], math.Float32bits(got[i]), want[i], math.Float32bits(want[i]))
+		}
+	}
+}
+
+type clonedRetroEnrichPlugin struct {
+	mu       sync.Mutex
+	calls    int
+	failOnce bool
+	doneCh   chan struct{}
+	want     int
+}
+
+func (p *clonedRetroEnrichPlugin) Name() string                                        { return "cloned-retro-enrich" }
+func (p *clonedRetroEnrichPlugin) Tier() plugin.PluginTier                             { return plugin.TierEnrich }
+func (p *clonedRetroEnrichPlugin) Init(_ context.Context, _ plugin.PluginConfig) error { return nil }
+func (p *clonedRetroEnrichPlugin) Close() error                                        { return nil }
+
+func (p *clonedRetroEnrichPlugin) Enrich(_ context.Context, eng *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+	p.mu.Lock()
+	p.calls++
+	callNum := p.calls
+	failThis := p.failOnce && callNum == 1
+	notify := callNum >= p.want
+	p.mu.Unlock()
+
+	defer func() {
+		if notify {
+			select {
+			case p.doneCh <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	if failThis {
+		return nil, errors.New("unparseable llm output")
+	}
+	return &plugin.EnrichmentResult{
+		Summary:    fmt.Sprintf("retro summary #%d for %s", callNum, eng.Concept),
+		KeyPoints:  []string{"key-point"},
+		MemoryType: "decision",
+		TypeLabel:  "decision",
+		Entities: []plugin.ExtractedEntity{
+			{Name: "VaultService", Type: "service", Confidence: 0.9},
+			{Name: "Pebble", Type: "database", Confidence: 0.9},
+		},
+		Relationships: []plugin.ExtractedRelation{
+			{FromEntity: "VaultService", ToEntity: "Pebble", RelType: "uses", Weight: 0.9},
+		},
+	}, nil
+}
+
+func TestRetroactiveEnrichProcessor_ClonedVaultsEnrichIndependently(t *testing.T) {
+	t.Run("completing Vault A does not suppress Vault B automatic enrichment", func(t *testing.T) {
+		db := openMemPebble(t)
+		eng, _, _, cleanup := newEngineOverDB(t, db)
+		defer cleanup()
+		ctx := context.Background()
+
+		w, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "retro-src-a",
+			Concept: "cloned-pending",
+			Content: "Pending record cloned before automatic retroactive enrichment runs.",
+		})
+		if err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		id, err := storage.ParseULID(w.ID)
+		if err != nil {
+			t.Fatalf("ParseULID: %v", err)
+		}
+		wsA := eng.store.ResolveVaultPrefix("retro-src-a")
+		wsB := eng.store.ResolveVaultPrefix("retro-clone-b")
+		if err := eng.store.WriteVaultName(wsB, "retro-clone-b"); err != nil {
+			t.Fatalf("WriteVaultName: %v", err)
+		}
+		if _, err := eng.store.CloneVaultData(ctx, wsA, wsB, nil); err != nil {
+			t.Fatalf("CloneVaultData: %v", err)
+		}
+
+		mock := &clonedRetroEnrichPlugin{doneCh: make(chan struct{}, 1), want: 2}
+		rp := plugin.NewRetroactiveProcessor(plugin.NewStoreAdapter(eng.store, nil), mock, plugin.DigestEnrich)
+		rp.Start(ctx)
+		defer rp.Stop()
+		rp.Notify()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			flagsA, _ := eng.store.GetDigestFlags(ctx, wsA, id)
+			flagsB, _ := eng.store.GetDigestFlags(ctx, wsB, id)
+			if flagsA&plugin.DigestEnrich != 0 && flagsB&plugin.DigestEnrich != 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				mock.mu.Lock()
+				calls := mock.calls
+				mock.mu.Unlock()
+				t.Fatalf("timed out waiting for both cloned vaults to enrich: calls=%d flagsA=%#x flagsB=%#x", calls, flagsA, flagsB)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		rp.Stop()
+
+		mock.mu.Lock()
+		gotCalls := mock.calls
+		mock.mu.Unlock()
+		if gotCalls != 2 {
+			t.Fatalf("enrich calls = %d, want 2 (once per cloned vault)", gotCalls)
+		}
+
+		wantAll := uint16(plugin.DigestEnrich | plugin.DigestEntities | plugin.DigestRelationships | plugin.DigestClassified | plugin.DigestSummarized)
+		for name, ws := range map[string][8]byte{"vaultA": wsA, "vaultB": wsB} {
+			flags, revs, err := eng.store.GetDigestState(ctx, ws, id)
+			if err != nil {
+				t.Fatalf("%s GetDigestState: %v", name, err)
+			}
+			if flags&wantAll != wantAll {
+				t.Fatalf("%s flags = %#x, want all enrichment bits %#x", name, flags, wantAll)
+			}
+			if revs.Summary == 0 || revs.Classification == 0 || revs.Entities == 0 || revs.Relationships == 0 {
+				t.Fatalf("%s stage revs incomplete: %+v", name, revs)
+			}
+			gotEng, err := eng.store.GetEngramUncached(ctx, ws, id)
+			if err != nil {
+				t.Fatalf("%s GetEngramUncached: %v", name, err)
+			}
+			if gotEng.Summary == "" || gotEng.TypeLabel == "" {
+				t.Fatalf("%s missing summary/typeLabel after retroactive enrichment: %+v", name, gotEng)
+			}
+		}
+
+		rawGlobal, closer, err := db.Get(keys.DigestFlagsKey(id))
+		if err == nil {
+			gBytes := append([]byte(nil), rawGlobal...)
+			_ = closer.Close()
+			var gFlags uint16
+			if len(gBytes) >= 2 {
+				gFlags = uint16(gBytes[0]) | uint16(gBytes[1])<<8
+			} else if len(gBytes) == 1 {
+				gFlags = uint16(gBytes[0])
+			}
+			if gFlags&(plugin.DigestEnrich|plugin.DigestEnrichFailed) != 0 {
+				t.Fatalf("global 0x11 key leaked vault-scoped enrich bits: %#x", gFlags)
+			}
+		} else if !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatalf("db.Get global 0x11: %v", err)
+		}
+	})
+
+	t.Run("permanent failure on first vault does not suppress sibling clone", func(t *testing.T) {
+		db := openMemPebble(t)
+		eng, _, _, cleanup := newEngineOverDB(t, db)
+		defer cleanup()
+		ctx := context.Background()
+
+		w, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "retro-fail-a",
+			Concept: "cloned-fail-pending",
+			Content: "Pending record cloned where first vault hits permanent LLM failure.",
+		})
+		if err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		id, err := storage.ParseULID(w.ID)
+		if err != nil {
+			t.Fatalf("ParseULID: %v", err)
+		}
+		wsA := eng.store.ResolveVaultPrefix("retro-fail-a")
+		wsB := eng.store.ResolveVaultPrefix("retro-fail-b")
+		if err := eng.store.WriteVaultName(wsB, "retro-fail-b"); err != nil {
+			t.Fatalf("WriteVaultName: %v", err)
+		}
+		if _, err := eng.store.CloneVaultData(ctx, wsA, wsB, nil); err != nil {
+			t.Fatalf("CloneVaultData: %v", err)
+		}
+
+		mock := &clonedRetroEnrichPlugin{doneCh: make(chan struct{}, 1), want: 2, failOnce: true}
+		rp := plugin.NewRetroactiveProcessor(plugin.NewStoreAdapter(eng.store, nil), mock, plugin.DigestEnrich)
+		rp.Start(ctx)
+		defer rp.Stop()
+		rp.Notify()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			flagsA, _ := eng.store.GetDigestFlags(ctx, wsA, id)
+			flagsB, _ := eng.store.GetDigestFlags(ctx, wsB, id)
+			doneA := flagsA&(plugin.DigestEnrich|plugin.DigestEnrichFailed) != 0
+			doneB := flagsB&(plugin.DigestEnrich|plugin.DigestEnrichFailed) != 0
+			if doneA && doneB {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for cloned vaults after failure: flagsA=%#x flagsB=%#x", flagsA, flagsB)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		rp.Stop()
+
+		flagsA, _ := eng.store.GetDigestFlags(ctx, wsA, id)
+		flagsB, _ := eng.store.GetDigestFlags(ctx, wsB, id)
+		failedCount := 0
+		succeededCount := 0
+		for _, f := range []uint16{flagsA, flagsB} {
+			if f&plugin.DigestEnrichFailed != 0 {
+				failedCount++
+			}
+			if f&plugin.DigestEnrich != 0 {
+				succeededCount++
+			}
+		}
+		if failedCount != 1 || succeededCount != 1 {
+			t.Fatalf("expected exactly one failed vault and one enriched sibling: flagsA=%#x flagsB=%#x", flagsA, flagsB)
 		}
 	})
 }

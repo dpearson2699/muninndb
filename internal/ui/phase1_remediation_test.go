@@ -16,9 +16,11 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/audit"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/logging"
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/rest"
@@ -658,4 +660,323 @@ func TestUILogout_PersistenceFailureReturns500AndDoesNotAuditOKOrClearCookie(t *
 			t.Fatalf("logout persistence failure audited Result=ok: %+v", e)
 		}
 	}
+}
+
+func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) {
+	t.Run("ring frame check between commit and notify emits logout", func(t *testing.T) {
+		opts := storage.DefaultOptions()
+		opts.FS = vfs.NewMem()
+		db, err := storage.OpenPebble("ui-logout-window-ring", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("ui-logout-window-ring-secret-32!")
+		tok, err := auth.NewSessionToken("admin", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ring := logging.NewRingBuffer(16, nil)
+		srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, ring, nil, nil)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv.SetStreamRegistry(reg)
+
+		committed := make(chan struct{})
+		releaseReplicator := make(chan struct{})
+		var hooked sync.Once
+		authStore.SetReplicator(func(_ uint8, _, _ []byte) error {
+			hooked.Do(func() { close(committed) })
+			<-releaseReplicator
+			return nil
+		})
+
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /events: %v", err)
+		}
+		defer resp.Body.Close()
+
+		streamDone := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			streamDone <- out.String()
+		}()
+
+		revokeDone := make(chan error, 1)
+		go func() {
+			_, ok, revErr := authStore.RevokeAdminSession(tok, secret)
+			if revErr != nil {
+				revokeDone <- revErr
+				return
+			}
+			if !ok {
+				revokeDone <- fmt.Errorf("RevokeAdminSession returned ok=false")
+				return
+			}
+			revokeDone <- nil
+		}()
+
+		select {
+		case <-committed:
+		case <-time.After(2 * time.Second):
+			close(releaseReplicator)
+			t.Fatal("RevokeAdminSession did not reach replicator callback after commit")
+		}
+
+		ring.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: "post-commit-secret"})
+
+		select {
+		case body := <-streamDone:
+			if strings.Contains(body, "post-commit-secret") {
+				close(releaseReplicator)
+				t.Fatalf("post-commit log entry was delivered after logout commit: %q", body)
+			}
+			if !strings.Contains(body, `"reason":"logout"`) {
+				close(releaseReplicator)
+				t.Fatalf("expected deterministic logout reason between commit and notify, got %q", body)
+			}
+			if strings.Contains(body, `"auth_revoked"`) {
+				close(releaseReplicator)
+				t.Fatalf("logout emitted auth_revoked instead of logout: %q", body)
+			}
+		case <-time.After(2 * time.Second):
+			close(releaseReplicator)
+			t.Fatal("/events stream did not close on ring check between commit and notify")
+		}
+
+		close(releaseReplicator)
+		select {
+		case err := <-revokeDone:
+			if err != nil {
+				t.Fatalf("RevokeAdminSession: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RevokeAdminSession did not finish after releasing replicator")
+		}
+	})
+
+	t.Run("heartbeat check between commit and notify emits logout", func(t *testing.T) {
+		opts := storage.DefaultOptions()
+		opts.FS = vfs.NewMem()
+		db, err := storage.OpenPebble("ui-logout-window-hb", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("ui-logout-window-hb-secret-32by!")
+		tok, err := auth.NewSessionToken("admin", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, logging.NewRingBuffer(16, nil), nil, nil)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		srv.sseHeartbeat = 10 * time.Millisecond
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv.SetStreamRegistry(reg)
+
+		committed := make(chan struct{})
+		releaseReplicator := make(chan struct{})
+		var hooked sync.Once
+		authStore.SetReplicator(func(_ uint8, _, _ []byte) error {
+			hooked.Do(func() { close(committed) })
+			<-releaseReplicator
+			return nil
+		})
+
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /events: %v", err)
+		}
+		defer resp.Body.Close()
+
+		streamDone := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			streamDone <- out.String()
+		}()
+
+		revokeDone := make(chan error, 1)
+		go func() {
+			_, ok, revErr := authStore.RevokeAdminSession(tok, secret)
+			if revErr != nil {
+				revokeDone <- revErr
+				return
+			}
+			if !ok {
+				revokeDone <- fmt.Errorf("RevokeAdminSession returned ok=false")
+				return
+			}
+			revokeDone <- nil
+		}()
+
+		select {
+		case <-committed:
+		case <-time.After(2 * time.Second):
+			close(releaseReplicator)
+			t.Fatal("RevokeAdminSession did not reach replicator callback")
+		}
+
+		select {
+		case body := <-streamDone:
+			if !strings.Contains(body, `"reason":"logout"`) {
+				close(releaseReplicator)
+				t.Fatalf("expected deterministic logout reason on heartbeat between commit and notify, got %q", body)
+			}
+			if strings.Contains(body, `"auth_revoked"`) {
+				close(releaseReplicator)
+				t.Fatalf("heartbeat emitted auth_revoked instead of logout: %q", body)
+			}
+		case <-time.After(2 * time.Second):
+			close(releaseReplicator)
+			t.Fatal("/events stream did not close on heartbeat between commit and notify")
+		}
+
+		close(releaseReplicator)
+		select {
+		case err := <-revokeDone:
+			if err != nil {
+				t.Fatalf("RevokeAdminSession: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RevokeAdminSession did not finish after releasing replicator")
+		}
+	})
+
+	t.Run("storage read error during revalidation emits auth_revoked not logout", func(t *testing.T) {
+		var failReads atomic.Bool
+		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
+			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+				return errorfs.ErrInjected
+			}
+			return nil
+		}))
+		cache := pebble.NewCache(0)
+		defer cache.Unref()
+		db, err := pebble.Open("", &pebble.Options{
+			FS:     fs,
+			Cache:  cache,
+			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
+		})
+		if err != nil {
+			t.Fatalf("open pebble: %v", err)
+		}
+		defer db.Close()
+
+		loKey := make([]byte, 18)
+		loKey[0] = prefix.AdminUser
+		loKey[1] = 0x00
+		hiKey := make([]byte, 18)
+		hiKey[0] = prefix.AdminUser
+		hiKey[1] = 0x00
+		for i := 2; i < 18; i++ {
+			hiKey[i] = 0xFF
+		}
+		if err := db.Set(loKey, make([]byte, 8), pebble.Sync); err != nil {
+			t.Fatalf("seed loKey: %v", err)
+		}
+		if err := db.Set(hiKey, make([]byte, 8), pebble.Sync); err != nil {
+			t.Fatalf("seed hiKey: %v", err)
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatalf("db.Flush: %v", err)
+		}
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("ui-storage-err-session-secret32!")
+		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ring := logging.NewRingBuffer(16, nil)
+		srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, ring, nil, nil)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		srv.sseHeartbeat = 10 * time.Millisecond
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv.SetStreamRegistry(reg)
+
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /events: %v", err)
+		}
+		defer resp.Body.Close()
+
+		streamDone := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(resp.Body)
+			var out strings.Builder
+			for sc.Scan() {
+				out.WriteString(sc.Text())
+				out.WriteByte('\n')
+			}
+			streamDone <- out.String()
+		}()
+
+		failReads.Store(true)
+		ring.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: "during-io-error"})
+
+		select {
+		case body := <-streamDone:
+			failReads.Store(false)
+			if strings.Contains(body, "during-io-error") {
+				t.Fatalf("frame delivered despite storage error during revalidation: %q", body)
+			}
+			if !strings.Contains(body, `"reason":"auth_revoked"`) {
+				t.Fatalf("expected auth_revoked on storage error, got %q", body)
+			}
+			if strings.Contains(body, `"logout"`) {
+				t.Fatalf("storage error misreported as logout: %q", body)
+			}
+		case <-time.After(2 * time.Second):
+			failReads.Store(false)
+			t.Fatal("/events stream did not close on storage read error")
+		}
+	})
 }

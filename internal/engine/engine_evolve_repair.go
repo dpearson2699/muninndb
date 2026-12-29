@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"log/slog"
 	"math/rand"
 	"time"
@@ -78,28 +79,50 @@ func (e *Engine) runEvolveEntityLinkRepair() {
 		if ctx.Err() != nil {
 			return
 		}
-		ws := e.store.ResolveVaultPrefix(vaultName)
+		e.repairEvolveVault(ctx, vaultName)
+	}
+}
 
-		mark, err := e.store.GetEvolveRepairMark(ctx, ws)
-		if err != nil {
-			slog.Warn("engine: evolve entity-link repair: read watermark", "vault", vaultName, "err", err)
-			continue
+func (e *Engine) repairEvolveVault(ctx context.Context, vaultName string) {
+	ws, release, err := e.vaults.BeginWrite(vaultName)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: acquire vault write admission", "vault", vaultName, "err", err)
 		}
-		if mark >= evolveRepairVersion {
-			continue
-		}
+		return
+	}
+	defer release()
 
-		repairedEngrams, repairedLinks, clean := e.sweepEvolveRepairVault(vaultName, ws)
-		// Log unconditionally — a zero is a signed claim that the vault was
-		// swept and found whole, not silence. "repaired" counts successors
-		// healed from zero links; successors with any pre-existing link are
-		// assumed intact and skipped (see the limitation note above).
-		slog.Info("engine: evolve entity-link repair swept vault",
-			"vault", vaultName, "repaired", repairedEngrams, "links", repairedLinks, "clean", clean)
-		if clean {
-			if err := e.store.SetEvolveRepairMark(ctx, ws, evolveRepairVersion); err != nil {
-				slog.Warn("engine: evolve entity-link repair: write watermark", "vault", vaultName, "err", err)
-			}
+	_, registered, err := e.store.ResolveVault(vaultName)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: resolve vault", "vault", vaultName, "err", err)
+		}
+		return
+	}
+	if !registered {
+		return
+	}
+
+	mark, err := e.store.GetEvolveRepairMark(ctx, ws)
+	if err != nil {
+		slog.Warn("engine: evolve entity-link repair: read watermark", "vault", vaultName, "err", err)
+		return
+	}
+	if mark >= evolveRepairVersion {
+		return
+	}
+
+	repairedEngrams, repairedLinks, clean := e.sweepEvolveRepairVaultLocked(vaultName, ws)
+	// Log unconditionally — a zero is a signed claim that the vault was
+	// swept and found whole, not silence. "repaired" counts successors
+	// healed from zero links; successors with any pre-existing link are
+	// assumed intact and skipped (see the limitation note above).
+	slog.Info("engine: evolve entity-link repair swept vault",
+		"vault", vaultName, "repaired", repairedEngrams, "links", repairedLinks, "clean", clean)
+	if clean {
+		if err := e.store.SetEvolveRepairMark(ctx, ws, evolveRepairVersion); err != nil {
+			slog.Warn("engine: evolve entity-link repair: write watermark", "vault", vaultName, "err", err)
 		}
 	}
 }
@@ -119,9 +142,27 @@ func (e *Engine) runEvolveEntityLinkRepair() {
 // when it does, the vault simply repairs further on later boots until the
 // pass converges and the watermark is finally written.
 func (e *Engine) sweepEvolveRepairVault(vaultName string, ws [8]byte) (int, int, bool) {
+	admittedWS, release, err := e.vaults.BeginWrite(vaultName)
+	if err != nil {
+		if e.stopCtx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: acquire vault write admission", "vault", vaultName, "err", err)
+		}
+		return 0, 0, false
+	}
+	defer release()
+	if ws == ([8]byte{}) {
+		ws = admittedWS
+	}
+	return e.sweepEvolveRepairVaultLocked(vaultName, ws)
+}
+
+func (e *Engine) sweepEvolveRepairVaultLocked(vaultName string, ws [8]byte) (int, int, bool) {
 	repairedEngrams, repairedLinks := 0, 0
 	converged := false
 	for round := 0; round < 32 && !converged; round++ {
+		if e.stopCtx.Err() != nil {
+			return repairedEngrams, repairedLinks, false
+		}
 		n, links, err := e.repairEvolveEntityLinksOnce(ws)
 		if err != nil {
 			if e.stopCtx.Err() == nil {
@@ -174,7 +215,7 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 			// ledger funding all happen under the successor's stripe lock
 			// inside RepairEvolveEntityCarry, atomically per successor.
 			digestFlags := uint16(plugin.DigestEntities)
-			if len(predRels) > 0 {
+			if hasSubstantiveRelationships(predRels) {
 				digestFlags |= plugin.DigestRelationships
 			}
 			did, err := e.store.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, digestFlags)
@@ -189,6 +230,15 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 		return nil
 	})
 	return repaired, copied, err
+}
+
+func hasSubstantiveRelationships(rels []storage.RelationshipRecord) bool {
+	for _, rec := range rels {
+		if rec.RelType != "co_occurs_with" {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultEvolveRepairDelay returns the startup delay for the repair pass:

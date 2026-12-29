@@ -106,15 +106,12 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		}
 		return false, fmt.Errorf("repair evolve carry: re-read successor: %w", err)
 	}
-	curMeta, err := erf.DecodeMeta(rawBytes)
+	curEng, err := erf.Decode(rawBytes)
 	if err != nil {
-		return false, fmt.Errorf("repair evolve carry: decode successor meta: %w", err)
+		return false, fmt.Errorf("repair evolve carry: decode successor: %w", err)
 	}
-	hasLinks := false
-	if err := ps.ScanEngramEntities(ctx, ws, succID, func(string) error {
-		hasLinks = true
-		return errStopRepairScan
-	}); err != nil && !errors.Is(err, errStopRepairScan) {
+	hasLinks, err := ps.hasAnyKeyWithPrefix(ctx, keys.EntityEngramLinkPrefix(ws, [16]byte(succID)))
+	if err != nil {
 		return false, fmt.Errorf("repair evolve carry: re-check links: %w", err)
 	}
 	if hasLinks {
@@ -131,11 +128,8 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 
 	writeRels := len(rels) > 0 && raw&digestRelationshipsFlag == 0 && revs.Relationships == 0
 	if writeRels {
-		hasExistingRels := false
-		if err := ps.ScanEngramRelationships(ctx, ws, succID, func(RelationshipRecord) error {
-			hasExistingRels = true
-			return errStopRepairScan
-		}); err != nil && !errors.Is(err, errStopRepairScan) {
+		hasExistingRels, err := ps.hasAnyKeyWithPrefix(ctx, keys.RelationshipEngramPrefix(ws, [16]byte(succID)))
+		if err != nil {
 			return false, fmt.Errorf("repair evolve carry: re-check relationships: %w", err)
 		}
 		if hasExistingRels {
@@ -143,11 +137,8 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		}
 	}
 
-	now := time.Now()
-	if !now.After(curMeta.UpdatedAt) {
-		now = curMeta.UpdatedAt.Add(time.Nanosecond)
-	}
-	if err := erf.PatchUpdatedAt(rawBytes, now); err != nil {
+	nextUpdatedAt := deterministicRepairUpdatedAt(curEng)
+	if err := erf.PatchUpdatedAt(rawBytes, nextUpdatedAt); err != nil {
 		return false, fmt.Errorf("repair evolve carry: patch updated_at: %w", err)
 	}
 
@@ -165,8 +156,9 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		}
 	}
 	if writeRels {
+		relUpdatedAt := nextUpdatedAt.UnixNano()
 		for _, rec := range rels {
-			if err := ps.writeRelationshipRecord(batch, ws, [16]byte(succID), rec); err != nil {
+			if err := ps.writeRelationshipRecordAt(batch, ws, [16]byte(succID), rec, relUpdatedAt); err != nil {
 				return false, err
 			}
 		}
@@ -174,11 +166,17 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 	nextFlags := raw | (digestFlag & digestEntitiesFlag) | digestEntitiesFlag
 	revs.Entities++
 	if writeRels {
-		nextFlags |= digestRelationshipsFlag
+		if digestFlag&digestRelationshipsFlag != 0 && hasSubstantiveRelationship(rels) {
+			nextFlags |= digestRelationshipsFlag
+		}
 		revs.Relationships++
 	}
 	if err := ps.writeVaultDigestState(batch, ws, [16]byte(succID), nextFlags, revs); err != nil {
 		return false, fmt.Errorf("repair evolve carry: set digest flag: %w", err)
+	}
+	testRMWPoint("RepairEvolveEntityCarry:beforeCommit", ws, succID)
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return false, fmt.Errorf("repair evolve carry: commit: %w", err)
@@ -213,5 +211,39 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 	return true, nil
 }
 
-// errStopRepairScan ends the has-any-link scan early without signalling error.
-var errStopRepairScan = errors.New("stop repair scan")
+func (ps *PebbleStore) hasAnyKeyWithPrefix(ctx context.Context, pfx []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	rawIter, err := PrefixIterator(ps.db, pfx)
+	if err != nil {
+		return false, err
+	}
+	iter := ps.scanIter(pfx, rawIter)
+	found := iter.First()
+	iterErr := iter.Error()
+	closeErr := iter.Close()
+	if err := errors.Join(iterErr, closeErr); err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+func deterministicRepairUpdatedAt(eng *erf.Engram) time.Time {
+	if !eng.UpdatedAt.IsZero() {
+		return eng.UpdatedAt.Add(time.Nanosecond)
+	}
+	if !eng.CreatedAt.IsZero() {
+		return eng.CreatedAt.Add(time.Nanosecond)
+	}
+	return time.Unix(0, 1).UTC()
+}
+
+func hasSubstantiveRelationship(rels []RelationshipRecord) bool {
+	for _, rec := range rels {
+		if rec.RelType != "co_occurs_with" {
+			return true
+		}
+	}
+	return false
+}
