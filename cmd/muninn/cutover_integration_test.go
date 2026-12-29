@@ -330,25 +330,15 @@ func TestStartMigratesLegacy(t *testing.T) {
 	require.NoError(t, config.SaveClusterConfig(dir, cfg))
 	cmd := muninnCmd(dir, "start")
 	cmd.Env = append(cmd.Env, "MUNINN_LOCAL_EMBED=0")
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
-	require.NoError(t, cmd.Start())
 	t.Cleanup(func() { muninnCmd(dir, "stop").Run(); waitForDead(5 * time.Second) })
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	err = waitHTTP(ctx, "http://"+integrationAddrs["mcp"]+"/mcp/health", 200, `"status":"migrating"`)
-	rest := "http://" + integrationAddrs["rest"]
-	if err == nil {
-		err = waitHTTP(ctx, rest+"/api/ready", 503, `"status":"migrating"`)
-	}
-	startErr := cmd.Wait()
-	require.NoError(t, startErr, output.String())
-	require.Contains(t, output.String(), "phase: import")
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+	require.Contains(t, string(output), "muninn started")
 	log, logErr := os.ReadFile(filepath.Join(dir, "muninn.log"))
 	require.NoError(t, logErr)
 	require.Contains(t, string(log), "muninn doctor remove-legacy-db")
-	require.NoError(t, err)
+	rest := "http://" + integrationAddrs["rest"]
+	daemonRequest(t, http.DefaultClient, rest+"/api/ready", "", http.StatusOK)
 	_, data := daemonRequest(t, http.DefaultClient, rest+"/api/engrams/"+key.String()+"?read_only=true", "", 200)
 	require.Contains(t, data, "orchard notes 999")
 	result := mcpTool(t, readTokenFile(), "muninn_read", map[string]any{"vault": "default", "id": key.String()})

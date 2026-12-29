@@ -1054,6 +1054,15 @@ func shouldWarnDefaultPasswordExposure(listenHost string, defaultPasswordInUse b
 	return defaultPasswordInUse && !isLoopbackHost(listenHost)
 }
 
+func ensureStartupDatabase(dir string, target upgrade.Target, setPhase func(string, string)) (*upgrade.Session, error) {
+	return upgrade.EnsureV2(dir, upgrade.Options{
+		Target: target,
+		Progress: func(p upgrade.Progress) {
+			setPhase("migrating", p.Phase)
+		},
+	})
+}
+
 func runServer() {
 	loadEnvFile()
 
@@ -1355,7 +1364,7 @@ func runServer() {
 	if coordinator != nil {
 		target = upgrade.NewClusterTarget(coordinator.dataset, coordinator.history)
 	}
-	session, err := upgrade.EnsureV2(*dataDir, upgrade.Options{Target: target, Progress: func(p upgrade.Progress) { setStartupPhase("migrating", p.Phase) }})
+	session, err := ensureStartupDatabase(*dataDir, target, setStartupPhase)
 	if err != nil {
 		slog.Error("upgrade database", "err", err)
 		os.Exit(1)

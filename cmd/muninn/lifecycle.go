@@ -121,6 +121,16 @@ func probeDaemonHealth(ctx context.Context, u string) healthProbeResult {
 	}
 }
 
+func migrationReporter(out io.Writer) func(string) {
+	return func(phase string) {
+		if phase != "" {
+			fmt.Fprintf(out, "muninn migrating database (phase: %s)...\n", phase)
+		} else {
+			fmt.Fprintln(out, "muninn migrating database...")
+		}
+	}
+}
+
 func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-chan error, isAlive func() bool) error {
 	if opts.startupTimeout <= 0 {
 		opts.startupTimeout = defaultDaemonStartupTimeout
@@ -460,13 +470,7 @@ func launchDaemon(webEnabled bool, candidate string) error {
 		startupTimeout:   defaultDaemonStartupTimeout,
 		migratingTimeout: daemonMigratingTimeout(),
 		pollInterval:     defaultDaemonPollInterval,
-		onMigrating: func(phase string) {
-			if phase != "" {
-				fmt.Printf("muninn migrating database (phase: %s)...\n", phase)
-			} else {
-				fmt.Println("muninn migrating database...")
-			}
-		},
+		onMigrating:      migrationReporter(os.Stdout),
 	}, exitCh, func() bool {
 		return probeProcess(cmd.Process.Pid) != processDead
 	})

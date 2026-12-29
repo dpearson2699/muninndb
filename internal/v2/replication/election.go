@@ -51,7 +51,12 @@ func (n *Node) ShouldCampaign(peers map[string]State) bool {
 		return true
 	}
 	for id, peer := range peers {
-		if n.members[id].candidate() && n.preferPeer(id, peer) {
+		if !n.members[id].candidate() || !peer.eligible() || peer.Pending.ID != "" {
+			continue
+		}
+		if peer.LeaderTerm > n.state.LeaderTerm ||
+			peer.LeaderTerm == n.state.LeaderTerm && peer.Head.Seq > n.state.Head.Seq ||
+			n.preferPeer(id, peer) {
 			return false
 		}
 	}
