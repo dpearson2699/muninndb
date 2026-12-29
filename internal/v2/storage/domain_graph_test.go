@@ -278,3 +278,42 @@ func TestArchivedKeywordHistory(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 }
+
+func TestDecayBelowWriteEpsilon(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
+	for _, id := range [][16]byte{a, b, c} {
+		submit(PrepareRemember(RememberInput{ID: id, Concept: "test", Content: "data"}, e.clock))
+	}
+	archive := AssociationKey{Src: a, Dst: b, RelType: codec.RelCoActivated}
+	clamp := AssociationKey{Src: a, Dst: c, RelType: codec.RelCoActivated}
+	submit(PrepareUpdateAssocWeights([]AssocWeightUpdate{
+		{AssociationKey: archive, Weight: .0008, CountDelta: 100},
+		{AssociationKey: clamp, Weight: .0008, CountDelta: 1},
+	}))
+	e.clock.Advance(1000 * time.Hour)
+	decay := AssocDecay{HalfLife: time.Hour, MinWeight: .05, ArchiveThreshold: .0001}
+	got := submit(PrepareDecayAssocWeights(decay)).Result.(AssocDecayResult)
+	if got.Archived != 1 || got.Updated != 1 {
+		t.Fatal(got)
+	}
+	v := domainPin(t, e.store, e.read)
+	checkArchives(t, v, archive, AssociationKey{Src: b, Dst: a, RelType: codec.RelCoActivated})
+	edge, ok, err := v.Relations().GetEdge(a, codec.RelCoActivated, c)
+	if err != nil || !ok || edge.Weight != float32(.0008)*float32(.05) {
+		t.Fatal(edge, ok, err)
+	}
+}
+
+func TestRememberRejectsNonFiniteInlineWeights(t *testing.T) {
+	for _, weight := range []float64{math.Inf(1), math.Inf(-1), math.NaN()} {
+		_, err := PrepareRemember(RememberInput{
+			ID: [16]byte{1}, Concept: "test", Content: "data",
+			Associations: []InlineAssocInput{{TargetID: [16]byte{2}, RelType: codec.RelSupports, Weight: float32(weight)}},
+		}, nil)
+		if !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("weight %v: %v", weight, err)
+		}
+	}
+}

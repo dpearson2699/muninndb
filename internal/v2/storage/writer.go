@@ -2013,6 +2013,9 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		}
 		if env.prepared.preparedKind() == cmdDomain && len(scratch.ops) == 0 {
 			outcomes[i].commit = Commit{Ticket: env.ticket, Seq: baseRoot.seq, Result: res}
+			if env.cluster != nil {
+				outcomes[i].err = replication.ErrNoOp
+			}
 			continue
 		}
 		if local && !scratch.localOnly() {

@@ -173,10 +173,10 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 				err = msgpack.Unmarshal(f[1], &e)
 			}
 		}
-		if err != nil || e.Name == "" {
+		rec := codec.EntityRecord{Name: strings.ToLower(strings.TrimSpace(e.Name)), Source: e.Source, State: e.State, MergedInto: e.MergedInto, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		if err != nil || rec.Name == "" {
 			return t.seal(r, out)
 		}
-		rec := codec.EntityRecord{Name: strings.ToLower(strings.TrimSpace(e.Name)), Source: e.Source, State: e.State, MergedInto: e.MergedInto, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
 		if rec.Name != e.Name {
 			rec.DisplayName = e.Name
 		}
@@ -209,10 +209,11 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 			return err
 		}
 		e, ok := parseEntity(append([]byte{v1.Entity}, f[1]...), raw)
-		if !ok {
+		name := strings.ToLower(strings.TrimSpace(e.Name))
+		if !ok || name == "" {
 			return t.seal(r, out)
 		}
-		return out(prefix.EntityMentionKey(s, memoryID(f[0]), strings.ToLower(strings.TrimSpace(e.Name))), codec.EncodeMarker())
+		return out(prefix.EntityMentionKey(s, memoryID(f[0]), name), codec.EncodeMarker())
 	case "Relationship":
 		var rel struct {
 			Weight  float32 `msgpack:"weight"`

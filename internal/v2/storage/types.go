@@ -574,11 +574,10 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 	relationships := normalizeRelationships(in.Relationships)
 	associations := cloneAssocs(in.Associations)
 	for i, a := range associations {
-		weight := min(defaultFloat32(a.Weight, 1), 1)
-		if !unitScore(weight) {
+		if math.IsNaN(float64(a.Weight)) || math.IsInf(float64(a.Weight), 0) || a.Weight < 0 {
 			return nil, ErrInvalidRequest
 		}
-		associations[i].Weight = weight
+		associations[i].Weight = min(defaultFloat32(a.Weight, 1), 1)
 	}
 
 	encodedBody, err := codec.EncodeBodyV2([]byte(content), true)

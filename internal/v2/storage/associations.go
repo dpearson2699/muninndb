@@ -405,7 +405,7 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		peak := max(e.PeakWeight, e.Weight)
 		ceiling := float32(float64(peak) * math.Exp2(-elapsed/float64(p.HalfLife)))
 		const decayWriteEpsilon = 0.001
-		if float64(old-ceiling) < decayWriteEpsilon {
+		if ceiling >= p.MinWeight && ceiling > float32(p.ArchiveThreshold) && float64(old-ceiling) < decayWriteEpsilon {
 			continue
 		}
 		days := max(1., elapsed/float64(24*time.Hour))

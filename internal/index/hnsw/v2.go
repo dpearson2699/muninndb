@@ -180,8 +180,13 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 	}
 	if !ptr.HasServing {
 		vault.mu.Lock()
-		vault.replace(nil)
-		vault.mu.Unlock()
+		defer vault.mu.Unlock()
+		if vault.closed {
+			return v2.ErrStoreClosed
+		}
+		if vault.current == nil || v != nil && v.Stamp().Seq >= vault.current.stamp.Seq {
+			vault.replace(nil)
+		}
 		return nil
 	}
 	gen, err := r.generation(ctx, vault, v, ptr.ServingSpaceID, rebuild)
@@ -278,7 +283,9 @@ func (r *Registry) generation(ctx context.Context, vault *vectorVault, v v2.View
 		return nil, v2.ErrStoreClosed
 	}
 	next.pin()
-	if vault.current != nil && vault.current.stamp.Seq > stamp.Seq {
+	cached := vault.current
+	if cached != nil && cached.stamp.Seq > stamp.Seq &&
+		cached.graph.sequence > next.graph.sequence && cached.withinThreshold(nil) {
 		next.graph.Close()
 	} else {
 		vault.replace(next)
@@ -342,16 +349,20 @@ func (r *Registry) overlayGeneration(ctx context.Context, vault *vectorVault, v 
 		next.delta.put(id, values)
 		next.sequence = change.VectorSeq
 	}
+	publish := base.withinThreshold(changes)
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+	if vault.closed {
+		return nil, v2.ErrStoreClosed
+	}
 	if len(changes) > 0 {
 		next.hold = r.budget.reserve(next.delta.bytes)
 		if next.hold == nil {
 			return nil, ErrMemoryBudget
 		}
 	}
-	vault.mu.Lock()
-	defer vault.mu.Unlock()
 	next.pin()
-	if vault.current == base {
+	if publish && vault.current == base {
 		vault.replace(&next)
 	} else if next.hold != nil && next.hold != base.hold {
 		next.hold.retire()

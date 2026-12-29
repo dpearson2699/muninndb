@@ -362,3 +362,17 @@ func TestProjectionEquivalentKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectionSealsBlankEntityAndMention(t *testing.T) {
+	hash := keys.EntityNameHash("   ")
+	key := keys.EntityKey(ws, hash)
+	link := keys.EntityEngramLinkKey(ws, id, hash)
+	raw := packed(t, map[string]string{"name": "   "})
+	convertFixture(t, Version{2, 7}, func(b *pebble.Batch) {
+		must(t, b.Set(key, raw, nil))
+		must(t, b.Set(link, nil, nil))
+	}, func(db *pebble.DB) {
+		checkSealed(t, db, key, raw, true)
+		checkSealed(t, db, link, nil, true)
+	})
+}
