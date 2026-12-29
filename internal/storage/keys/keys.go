@@ -344,6 +344,14 @@ func DigestFlagsKey(id [16]byte) []byte {
 	return key
 }
 
+func EnrichmentStageRevKey(ws [8]byte, id [16]byte) []byte {
+	key := make([]byte, 1+8+16)
+	key[0] = prefix.EnrichmentStageRev
+	copy(key[1:9], ws[:])
+	copy(key[9:25], id[:])
+	return key
+}
+
 // CoherenceKey returns the 9-byte Pebble key for vault coherence counter persistence.
 // Key layout: [0x12][8-byte vault prefix]
 // Value layout: 56 bytes (7 × BigEndian int64)

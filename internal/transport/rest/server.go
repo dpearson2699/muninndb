@@ -1696,6 +1696,28 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		s.sendAppError(r, w, err)
 		return
 	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		resp, err = s.engine.GetSession(r.Context(), &GetSessionRequest{
+			Vault:  vault,
+			Since:  since,
+			Before: before,
+			Limit:  limit,
+			Offset: offset,
+		})
+		if err != nil {
+			s.sendAppError(r, w, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			s.sendError(r, w, http.StatusConflict, ErrInvalidEngram, "vault was cleared during session read; retry")
+			return
+		}
+	}
 	if highKey == "" && len(resp.Entries) > 0 {
 		highKey = resp.Entries[0].ID
 	}
@@ -1843,6 +1865,22 @@ func (s *Server) handleEntityTimeline(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.sendAppError(r, w, err)
 		return
+	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		tl, err = pager.GetEntityTimelinePage(r.Context(), vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+		if err != nil {
+			s.sendAppError(r, w, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			s.sendError(r, w, http.StatusConflict, ErrInvalidEngram, "vault was cleared during entity timeline read; retry")
+			return
+		}
 	}
 	if tl == nil {
 		tl = &engine.EntityTimeline{
@@ -2506,11 +2544,29 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		AuthCheck:    stillAuthorized,
 	})
 	if regErr != nil {
-		fmt.Fprintf(w, "event: error\ndata: {\"error\":\"server shutting down\"}\n\n")
+		if errors.Is(regErr, stream.ErrAuthRevoked) {
+			reason := subscriptionEnded(stillAuthorized(), vault)
+			if reason == "" {
+				reason = auth.ErrKeyNoLongerValid.Error()
+			}
+			fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", reason)
+		} else {
+			fmt.Fprintf(w, "event: error\ndata: {\"error\":\"server shutting down\"}\n\n")
+		}
 		flusher.Flush()
 		return
 	}
 	defer streamHandle.Close()
+
+	if err := streamHandle.CheckAuth(); err != nil {
+		reason := subscriptionEnded(stillAuthorized(), vault)
+		if reason == "" {
+			reason = auth.ErrKeyNoLongerValid.Error()
+		}
+		fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", reason)
+		flusher.Flush()
+		return
+	}
 
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})

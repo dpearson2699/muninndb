@@ -114,6 +114,7 @@ func runShutdownPhase1(p shutdownPlan) bool {
 	defer gracefulCancel()
 
 	finished := make([]atomic.Bool, len(p.transports))
+	var hadErr atomic.Bool
 	var g errgroup.Group
 	for i, tr := range p.transports {
 		i, tr := i, tr
@@ -123,11 +124,12 @@ func runShutdownPhase1(p shutdownPlan) bool {
 				return nil
 			}
 			if err := tr.shutdown(gracefulCtx); err != nil {
+				hadErr.Store(true)
 				if tr.forceClose != nil {
-					slog.Warn("shutdown phase 1: force-closing straggler transport", "transport", tr.name, "err", err)
+					slog.Error("shutdown phase 1: transport drain failed; force-closing straggler transport", "transport", tr.name, "err", err)
 					_ = tr.forceClose()
 				} else {
-					slog.Warn("shutdown phase 1: transport shutdown error", "transport", tr.name, "err", err)
+					slog.Error("shutdown phase 1: transport drain failed", "transport", tr.name, "err", err)
 				}
 			}
 			return nil
@@ -148,7 +150,7 @@ func runShutdownPhase1(p shutdownPlan) bool {
 	for {
 		select {
 		case <-done:
-			return true
+			return !hadErr.Load()
 		case <-graceTimer.C:
 			for i, tr := range p.transports {
 				if !finished[i].Load() && tr.forceClose != nil {

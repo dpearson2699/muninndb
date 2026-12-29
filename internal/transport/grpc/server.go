@@ -735,9 +735,22 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 		AuthCheck:    stillAuthorized,
 	})
 	if regErr != nil {
+		if errors.Is(regErr, streampkg.ErrAuthRevoked) {
+			if err := subscriptionEnded(stillAuthorized(), vault); err != nil {
+				return err
+			}
+			return status.Error(codes.Unauthenticated, auth.ErrKeyNoLongerValid.Error())
+		}
 		return status.Error(codes.Unavailable, "server shutting down")
 	}
 	defer streamHandle.Close()
+
+	if err := streamHandle.CheckAuth(); err != nil {
+		if endErr := subscriptionEnded(stillAuthorized(), vault); endErr != nil {
+			return endErr
+		}
+		return status.Error(codes.Unauthenticated, auth.ErrKeyNoLongerValid.Error())
+	}
 
 	if err := stream.Send(&pb.ActivationPush{
 		SubscriptionId: subID,

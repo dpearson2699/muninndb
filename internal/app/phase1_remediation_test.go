@@ -3,6 +3,9 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
@@ -59,8 +62,68 @@ func TestEncodePage_RejectsImpossibleBudget(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected EncodePage to fail when empty envelope exceeds MaxBytes")
 	}
+	if !errors.Is(err, ErrBudgetTooSmall) {
+		t.Fatalf("expected ErrBudgetTooSmall, got %v", err)
+	}
 	var appErr *Error
-	if !errors.As(err, &appErr) || appErr.Code != CodeTooLarge {
-		t.Fatalf("expected CodeTooLarge error, got %v", err)
+	if !errors.As(err, &appErr) || appErr.Code != CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument error, got %v", err)
+	}
+	mcpCode, mcpMsg := ToMCP(err)
+	if mcpCode != MCPCodeInvalidParams {
+		t.Fatalf("ToMCP(ErrBudgetTooSmall) = %d (%q), want %d (-32602, never -32700)", mcpCode, mcpMsg, MCPCodeInvalidParams)
+	}
+	if !strings.Contains(mcpMsg, "increase max_bytes to at least") {
+		t.Fatalf("expected actionable minimum byte guidance in %q", mcpMsg)
+	}
+	restMap := ToREST(err)
+	if restMap.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("ToREST(ErrBudgetTooSmall) status = %d, want 400", restMap.HTTPStatus)
+	}
+}
+
+func TestRelationAliases_UniformLowercaseCanonicalization(t *testing.T) {
+	a, err := ResolveRelationAlias(map[string]any{"relation": "SUPERSEDES", "rel_type": "supersedes"})
+	if err != nil {
+		t.Fatalf("ResolveRelationAlias(SUPERSEDES, supersedes): %v", err)
+	}
+	b, err := ResolveRelationAlias(map[string]any{"relation": "supersedes", "rel_type": "SUPERSEDES"})
+	if err != nil {
+		t.Fatalf("ResolveRelationAlias(supersedes, SUPERSEDES): %v", err)
+	}
+	if a.Value != "supersedes" || b.Value != "supersedes" {
+		t.Fatalf("expected canonical lowercase supersedes for both orders, got a=%q b=%q", a.Value, b.Value)
+	}
+
+	ia, err := ResolveInlineRelationStrings("SUPERSEDES", "supersedes")
+	if err != nil {
+		t.Fatalf("ResolveInlineRelationStrings(SUPERSEDES, supersedes): %v", err)
+	}
+	ib, err := ResolveInlineRelationStrings("supersedes", "SUPERSEDES")
+	if err != nil {
+		t.Fatalf("ResolveInlineRelationStrings(supersedes, SUPERSEDES): %v", err)
+	}
+	if ia.Value != "supersedes" || ib.Value != "supersedes" {
+		t.Fatalf("inline canonicalization mismatch: ia=%q ib=%q", ia.Value, ib.Value)
+	}
+
+	ra, ka, _, err := ResolveRESTLinkRelation("SUPERSEDES", "supersedes")
+	if err != nil {
+		t.Fatalf("ResolveRESTLinkRelation(SUPERSEDES, supersedes): %v", err)
+	}
+	rb, kb, _, err := ResolveRESTLinkRelation("supersedes", "SUPERSEDES")
+	if err != nil {
+		t.Fatalf("ResolveRESTLinkRelation(supersedes, SUPERSEDES): %v", err)
+	}
+	if !ka || !kb || ra != uint16(storage.RelSupersedes) || rb != uint16(storage.RelSupersedes) {
+		t.Fatalf("REST link canonicalization mismatch: (%d,%v) vs (%d,%v), want (%d,true)", ra, ka, rb, kb, storage.RelSupersedes)
+	}
+
+	rels, err := ResolveRelationsAlias(map[string]any{"relations": []any{"SUPPORTS", "SUPERSEDES"}, "rel_types": []any{"supersedes", "supports"}})
+	if err != nil {
+		t.Fatalf("ResolveRelationsAlias mixed case: %v", err)
+	}
+	if !slices.Equal(rels.Values, []string{"supports", "supersedes"}) {
+		t.Fatalf("ResolveRelationsAlias values = %v, want [supports supersedes]", rels.Values)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,14 @@ import (
 	"github.com/scrypster/muninndb/internal/transport/rest"
 )
 
+type logRing interface {
+	Snapshot() []logging.LogEntry
+	Clear()
+	LatestSeq() uint64
+	WaitCh() <-chan struct{}
+	ReadAfter(afterSeq uint64, max int) ([]logging.LogEntry, uint64, uint64)
+}
+
 type Server struct {
 	engine        rest.EngineAPI
 	webFS         fs.FS
@@ -32,7 +41,7 @@ type Server struct {
 	server        *http.Server
 	authStore     *auth.Store
 	sessionSecret []byte
-	ring          *logging.RingBuffer
+	ring          logRing
 	tlsConfig     *tls.Config
 	corsOrigins   []string
 	ln            net.Listener
@@ -117,10 +126,12 @@ func NewServer(webFS fs.FS, engine rest.EngineAPI, apiHandler http.Handler, auth
 		hub:           newHub(),
 		authStore:     authStore,
 		sessionSecret: sessionSecret,
-		ring:          ring,
 		tlsConfig:     tlsConfig,
 		corsOrigins:   corsOrigins,
 		streams:       stream.NewRegistry(stream.DefaultConfig()),
+	}
+	if ring != nil {
+		s.ring = ring
 	}
 	if s.authStore != nil {
 		reg := s.streams
@@ -318,10 +329,19 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		AuthCheck:    authCheck,
 	})
 	if err != nil {
+		if errors.Is(err, stream.ErrAuthRevoked) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return
 	}
 	defer handle.Close()
+
+	if err := handle.CheckAuth(); err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 
 	ch := s.hub.subscribe()
 	defer s.hub.unsubscribe(ch)
@@ -343,6 +363,17 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	emitStopReason := func(err error) {
+		reason := handle.CloseReason()
+		if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked) {
+			reason = "auth_revoked"
+		} else if reason == "" {
+			reason = "closed"
+		}
+		_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+		flusher.Flush()
+	}
+
 	drainRing := func() bool {
 		if s.ring == nil {
 			return true
@@ -350,12 +381,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		for {
 			select {
 			case <-handle.Context().Done():
-				reason := handle.CloseReason()
-				if reason == "" {
-					reason = "closed"
-				}
-				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
-				flusher.Flush()
+				emitStopReason(context.Cause(handle.Context()))
 				return false
 			default:
 			}
@@ -366,16 +392,19 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 				}
 				return true
 			}
-			if err := handle.CheckAuth(); err != nil {
-				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":\"auth_revoked\"}\n\n")
-				flusher.Flush()
-				return false
-			}
 			if dropped > 0 {
+				if err := handle.CheckAuth(); err != nil {
+					emitStopReason(err)
+					return false
+				}
 				_, _ = fmt.Fprintf(w, "event: gap\ndata: {\"event\":\"gap\",\"dropped\":%d}\n\n", dropped)
 				flusher.Flush()
 			}
 			for _, e := range entries {
+				if err := handle.CheckAuth(); err != nil {
+					emitStopReason(err)
+					return false
+				}
 				payload, mErr := json.Marshal(map[string]any{
 					"type":  "log_entry",
 					"seq":   e.Seq,
@@ -388,9 +417,14 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+				flusher.Flush()
+				if e.Seq > logCursor {
+					logCursor = e.Seq
+				}
 			}
-			flusher.Flush()
-			logCursor = nextSeq
+			if nextSeq > logCursor {
+				logCursor = nextSeq
+			}
 			if len(entries) < 64 {
 				return true
 			}

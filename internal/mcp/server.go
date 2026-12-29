@@ -614,7 +614,16 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		AuthCheck:    authCheck,
 	})
 	if err != nil {
+		if errors.Is(err, stream.ErrAuthRevoked) {
+			unauthorized(w)
+			return
+		}
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if err := handle.CheckAuth(); err != nil {
+		handle.Close()
+		unauthorized(w)
 		return
 	}
 
@@ -880,11 +889,6 @@ func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, se
 		var overload *stream.OverloadError
 		if errors.As(adjErr, &overload) {
 			sess.handle.Cancel("reply_cap_exceeded")
-			w.Header().Set("Retry-After", strconv.Itoa(overload.RetryAfterSeconds()))
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
-			sendError(w, nil, app.MCPCodeOverloaded, overload.Error())
-			return
 		}
 		if response.status != 0 {
 			w.WriteHeader(response.status)

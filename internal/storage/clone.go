@@ -20,6 +20,7 @@ var vaultScopedSwapPrefixes = []byte{
 	prefix.Contradiction, prefix.StateIndex, prefix.TagIndex, prefix.CreatorIndex,
 	prefix.RelevanceBucket, prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance,
 	prefix.BucketMigration, prefix.Episode, prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
+	prefix.EnrichmentStageRev,
 }
 
 const (
@@ -215,6 +216,9 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 			vector = erf.EncodeQuantizedEmbedding(legacy.Embedding)
 		}
 		if err := putCopiedRecord(batch, plan.target, key, raw, last); err != nil {
+			return err
+		}
+		if err := ps.seedCopiedDigestState(ctx, batch, plan.source, plan.target, id); err != nil {
 			return err
 		}
 		if len(vector) > 0 {

@@ -144,21 +144,14 @@ func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, id ULID, flag ui
 	if err != nil {
 		return fmt.Errorf("SetDigestFlag: read current flags: %w", err)
 	}
-	prevFlags, revs := decodeDigestState(previous)
+	prevFlags := decodeDigestFlags(previous)
 	nextFlags := prevFlags | flag
-	if nextFlags&digestEntitiesFlag != 0 && revs.Entities == 0 {
-		revs.Entities = 1
+	var next []byte
+	if isVaultScopedDigestMarker(previous) {
+		next = encodeDigestFlagsWithVaultMarker(nextFlags)
+	} else {
+		next = encodeDigestFlags(nextFlags)
 	}
-	if nextFlags&digestRelationshipsFlag != 0 && revs.Relationships == 0 {
-		revs.Relationships = 1
-	}
-	if nextFlags&digestClassifiedFlag != 0 && revs.Classification == 0 {
-		revs.Classification = 1
-	}
-	if nextFlags&digestSummarizedFlag != 0 && revs.Summary == 0 {
-		revs.Summary = 1
-	}
-	next := encodeDigestState(nextFlags, revs)
 	if bytes.Equal(previous, next) {
 		return nil
 	}
@@ -181,8 +174,8 @@ func (ps *PebbleStore) GetDigestFlags(ctx context.Context, id ULID) (uint16, err
 	return ps.getDigestFlagsRaw([16]byte(id))
 }
 
-func (ps *PebbleStore) GetDigestState(ctx context.Context, id ULID) (uint16, DigestStageRevs, error) {
-	return ps.getDigestStateRaw([16]byte(id))
+func (ps *PebbleStore) GetDigestState(ctx context.Context, ws [8]byte, id ULID) (uint16, DigestStageRevs, error) {
+	return ps.getDigestStateRaw(ws, [16]byte(id))
 }
 
 func (ps *PebbleStore) getDigestFlagsRaw(id [16]byte) (uint16, error) {
@@ -195,40 +188,85 @@ func (ps *PebbleStore) getDigestFlagsRaw(id [16]byte) (uint16, error) {
 	return decodeDigestFlags(val), nil
 }
 
-func (ps *PebbleStore) getDigestStateRaw(id [16]byte) (uint16, DigestStageRevs, error) {
-	key := keys.DigestFlagsKey(id)
-	val, closer, err := ps.db.Get(key)
-	if err != nil {
+func (ps *PebbleStore) getDigestStateRaw(ws [8]byte, id [16]byte) (uint16, DigestStageRevs, error) {
+	vaultKey := keys.EnrichmentStageRevKey(ws, id)
+	val, closer, err := ps.db.Get(vaultKey)
+	if err == nil {
+		flags, revs := decodeVaultDigestState(val)
+		closer.Close()
+		gVal, gCloser, gErr := ps.db.Get(keys.DigestFlagsKey(id))
+		if gErr == nil {
+			flags |= decodeDigestFlags(gVal) &^ digestEnrichmentStageMask
+			gCloser.Close()
+		} else if !errors.Is(gErr, pebble.ErrNotFound) {
+			return 0, DigestStageRevs{}, gErr
+		}
+		return flags, revs, nil
+	}
+	if !errors.Is(err, pebble.ErrNotFound) {
 		return 0, DigestStageRevs{}, err
 	}
-	defer closer.Close()
-	flags, revs := decodeDigestState(val)
+
+	gVal, gCloser, gErr := ps.db.Get(keys.DigestFlagsKey(id))
+	if gErr != nil {
+		return 0, DigestStageRevs{}, gErr
+	}
+	defer gCloser.Close()
+	if isVaultScopedDigestMarker(gVal) {
+		return decodeDigestFlags(gVal) &^ digestEnrichmentStageMask, DigestStageRevs{}, nil
+	}
+	flags, revs := decodeDigestState(gVal)
 	return flags, revs, nil
 }
 
-// decodeDigestFlags decodes a raw DigestFlagsKey value into the 16-bit flags
-// space. Tolerant of the legacy 1-byte encoding (#605): before the bit split,
-// DigestEmbedFailed and DigestEnrichFailed were literally the same bit
-// (0x80), so a legacy record carrying that bit cannot say which stage failed.
-// Rather than rewrite every existing record (a repair-pass migration), reads
-// reinterpret a legacy 0x80 as BOTH failure bits set — the same outcome the
-// old aliasing already produced (skipped by both the embed and enrich
-// retroactive passes), so no previously-flagged engram becomes newly stuck or
-// newly eligible on upgrade. Only NEW failures, recorded after this fix, are
-// distinguished. Any write through SetDigestFlag re-encodes as 2 bytes, so a
-// legacy record widens the first time it is touched.
-// legacyDigestEmbedFailed and legacyDigestEnrichFailed mirror
-// plugin.DigestEmbedFailed / plugin.DigestEnrichFailed. Duplicated here
-// (rather than imported) because internal/storage cannot depend on
-// internal/plugin (plugin already depends on storage) — internal/storage's
-// own embed_migration.go and entity.go carry the same kind of local mirror
-// for the same reason.
+func (ps *PebbleStore) writeVaultDigestState(batch *pebble.Batch, ws [8]byte, id [16]byte, vaultFlags uint16, revs DigestStageRevs) error {
+	if err := batch.Set(keys.EnrichmentStageRevKey(ws, id), encodeVaultDigestState(vaultFlags, revs), nil); err != nil {
+		return err
+	}
+	gKey := keys.DigestFlagsKey(id)
+	prevGlobal, err := ps.pointGet(gKey)
+	if err != nil {
+		return err
+	}
+	prevFlags := decodeDigestFlags(prevGlobal)
+	mergedGlobal := prevFlags | vaultFlags
+	var encodedGlobal []byte
+	if len(prevGlobal) == 0 || isVaultScopedDigestMarker(prevGlobal) || (prevFlags&digestEnrichmentStageMask) == 0 {
+		encodedGlobal = encodeDigestFlagsWithVaultMarker(mergedGlobal)
+	} else {
+		encodedGlobal = encodeDigestFlags(mergedGlobal)
+	}
+	return batch.Set(gKey, encodedGlobal, nil)
+}
+
+func (ps *PebbleStore) seedCopiedDigestState(ctx context.Context, batch *pebble.Batch, srcWS, dstWS [8]byte, id ULID) error {
+	reader := ps.pebbleReader(ctx)
+	existing, err := getFromReader(reader, keys.EnrichmentStageRevKey(srcWS, [16]byte(id)))
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		return nil
+	}
+	legacy, err := getFromReader(reader, keys.DigestFlagsKey([16]byte(id)))
+	if err != nil || len(legacy) == 0 {
+		return err
+	}
+	if isVaultScopedDigestMarker(legacy) {
+		return nil
+	}
+	flags, revs := decodeDigestState(legacy)
+	return batch.Set(keys.EnrichmentStageRevKey(dstWS, [16]byte(id)), encodeVaultDigestState(flags, revs), nil)
+}
+
 const (
-	legacyDigestEmbedFailed  uint16 = 0x80
-	legacyDigestEnrichFailed uint16 = 0x100
-	digestEntitiesFlag       uint16 = 0x08
-	digestRelationshipsFlag  uint16 = 0x10
-	digestStateEncodedLen           = 2 + 4*8
+	legacyDigestEmbedFailed      uint16 = 0x80
+	legacyDigestEnrichFailed     uint16 = 0x100
+	digestEntitiesFlag           uint16 = 0x08
+	digestRelationshipsFlag      uint16 = 0x10
+	digestEnrichmentStageMask    uint16 = digestEntitiesFlag | digestRelationshipsFlag | digestClassifiedFlag | digestSummarizedFlag
+	digestStateEncodedLen               = 2 + 4*8
+	digestFlagsVaultScopedMarker byte   = 0xFE
 )
 
 type DigestStageRevs struct {
@@ -238,23 +276,27 @@ type DigestStageRevs struct {
 	Summary        uint64
 }
 
-func (r DigestStageRevs) needsExtendedEncoding(flags uint16) bool {
-	if r.Entities > 1 || r.Relationships > 1 || r.Classification > 1 || r.Summary > 1 {
-		return true
-	}
-	if (r.Entities == 1) != (flags&digestEntitiesFlag != 0) {
-		return true
-	}
-	if (r.Relationships == 1) != (flags&digestRelationshipsFlag != 0) {
-		return true
-	}
-	if (r.Classification == 1) != (flags&digestClassifiedFlag != 0) {
-		return true
-	}
-	if (r.Summary == 1) != (flags&digestSummarizedFlag != 0) {
-		return true
-	}
-	return false
+func isVaultScopedDigestMarker(val []byte) bool {
+	return len(val) == 3 && val[2] == digestFlagsVaultScopedMarker
+}
+
+func encodeDigestFlagsWithVaultMarker(flags uint16) []byte {
+	return []byte{byte(flags), byte(flags >> 8), digestFlagsVaultScopedMarker}
+}
+
+func encodeVaultDigestState(flags uint16, revs DigestStageRevs) []byte {
+	buf := make([]byte, digestStateEncodedLen)
+	buf[0] = byte(flags)
+	buf[1] = byte(flags >> 8)
+	binary.BigEndian.PutUint64(buf[2:10], revs.Entities)
+	binary.BigEndian.PutUint64(buf[10:18], revs.Relationships)
+	binary.BigEndian.PutUint64(buf[18:26], revs.Classification)
+	binary.BigEndian.PutUint64(buf[26:34], revs.Summary)
+	return buf
+}
+
+func decodeVaultDigestState(val []byte) (uint16, DigestStageRevs) {
+	return decodeDigestState(val)
 }
 
 func decodeDigestState(val []byte) (uint16, DigestStageRevs) {
@@ -279,20 +321,6 @@ func decodeDigestState(val []byte) (uint16, DigestStageRevs) {
 		revs.Summary = 1
 	}
 	return flags, revs
-}
-
-func encodeDigestState(flags uint16, revs DigestStageRevs) []byte {
-	if !revs.needsExtendedEncoding(flags) {
-		return encodeDigestFlags(flags)
-	}
-	buf := make([]byte, digestStateEncodedLen)
-	buf[0] = byte(flags)
-	buf[1] = byte(flags >> 8)
-	binary.BigEndian.PutUint64(buf[2:10], revs.Entities)
-	binary.BigEndian.PutUint64(buf[10:18], revs.Relationships)
-	binary.BigEndian.PutUint64(buf[18:26], revs.Classification)
-	binary.BigEndian.PutUint64(buf[26:34], revs.Summary)
-	return buf
 }
 
 func decodeDigestFlags(val []byte) uint16 {

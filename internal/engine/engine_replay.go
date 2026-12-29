@@ -142,7 +142,6 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		return nil, fmt.Errorf("enrichment pipeline not configured: no enrich plugin available")
 	}
 
-	store := plugin.NewEnrichmentStore(e.store, "replay:enrich")
 	for i, eng := range engrams {
 		if eng == nil {
 			out.Skipped++
@@ -153,11 +152,11 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			break
 		}
 
-		pending, err := plugin.PendingEnrichmentStages(ctx, store, eng)
-		if err != nil {
-			return nil, fmt.Errorf("replay enrichment: %w", err)
+		preFlags, preRevs, flagsErr := e.store.GetDigestState(ctx, ws, eng.ID)
+		if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+			return nil, fmt.Errorf("replay enrichment: read enrichment flags: %w", flagsErr)
 		}
-		pending &= stageMask
+		pending := (plugin.AllEnrichmentStages.MissingFrom(eng) &^ plugin.EnrichmentStages(preFlags)) & stageMask
 		if pending == 0 {
 			out.Skipped++
 			continue
@@ -166,6 +165,7 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			out.Processed++
 			continue
 		}
+		preInputRev := enrichmentInputRev(eng)
 
 		// Skip engrams that have failed too many times this session.
 		e.replayFailMu.Lock()
@@ -188,13 +188,15 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		if enrichCancel != nil {
 			enrichCancel()
 		}
+		appliedAny := false
 		if result != nil || enrichErr == nil {
-			ref := plugin.EngramRef{WS: ws, ID: eng.ID}
-			if err := plugin.PersistEnrichmentResult(ctx, store, ref, pending, result); err != nil {
-				slog.Warn("replay enrichment: persist failed", "id", eng.ID.String(), "err", errors.Join(err, enrichErr))
+			applied, pErr := e.commitReplayEnrichment(ctx, vault, eng.ID, pending, preInputRev, preRevs, result)
+			if pErr != nil {
+				slog.Warn("replay enrichment: persist failed", "id", eng.ID.String(), "err", errors.Join(pErr, enrichErr))
 				out.Failed++
 				continue
 			}
+			appliedAny = applied
 		}
 		if enrichErr != nil {
 			if errors.Is(enrichErr, plugin.ErrNothingToEnrich) {
@@ -213,9 +215,114 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			continue
 		}
 		e.ResetReplayFailCount(eng.ID)
+		if !appliedAny {
+			out.Skipped++
+			continue
+		}
 		out.Processed++
 	}
 	return out, nil
+}
+
+func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id storage.ULID, pending plugin.EnrichmentStages, preInputRev uint64, preRevs storage.DigestStageRevs, result *plugin.EnrichmentResult) (bool, error) {
+	if result == nil {
+		return false, fmt.Errorf("enrich returned nil result")
+	}
+	candidateStages := pending & result.CompletedStages()
+	if candidateStages == 0 {
+		return false, nil
+	}
+
+	ws, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+
+	unlock := e.store.LockEngram(id)
+	defer unlock()
+
+	persistCtx := context.WithoutCancel(ctx)
+	liveEng, err := e.store.GetEngramUncached(persistCtx, ws, id)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) || errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("replay enrichment: get engram: %w", err)
+	}
+	if enrichmentInputRev(liveEng) != preInputRev {
+		return false, nil
+	}
+
+	liveFlags, liveRevs, flagsErr := e.store.GetDigestState(persistCtx, ws, id)
+	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+		return false, fmt.Errorf("replay enrichment: get digest state: %w", flagsErr)
+	}
+
+	var applicable plugin.EnrichmentStages
+	for _, stage := range []struct {
+		bit  plugin.EnrichmentStages
+		pre  uint64
+		live uint64
+	}{
+		{plugin.DigestEntities, preRevs.Entities, liveRevs.Entities},
+		{plugin.DigestRelationships, preRevs.Relationships, liveRevs.Relationships},
+		{plugin.DigestClassified, preRevs.Classification, liveRevs.Classification},
+		{plugin.DigestSummarized, preRevs.Summary, liveRevs.Summary},
+	} {
+		if candidateStages&stage.bit == 0 {
+			continue
+		}
+		if stage.live != stage.pre || liveFlags&uint16(stage.bit) != 0 {
+			continue
+		}
+		applicable |= stage.bit
+	}
+	if applicable == 0 {
+		return false, nil
+	}
+
+	write := storage.ManualEnrichmentWrite{
+		Source:           "replay:enrich",
+		StageFlags:       uint16(applicable),
+		BumpStages:       uint16(applicable),
+		ExplicitEntities: false,
+	}
+	if applicable&plugin.DigestSummarized != 0 {
+		write.Summary = result.Summary
+		write.KeyPoints = result.KeyPoints
+	}
+	if applicable&plugin.DigestClassified != 0 {
+		write.MemoryType = result.MemoryType
+		write.TypeLabel = result.TypeLabel
+	}
+	if applicable&plugin.DigestEntities != 0 && len(result.Entities) > 0 {
+		write.Entities = make([]storage.EntityRecord, len(result.Entities))
+		for i, entity := range result.Entities {
+			write.Entities[i] = storage.EntityRecord{
+				Name:       entity.Name,
+				Type:       entity.Type,
+				Confidence: entity.Confidence,
+			}
+		}
+	}
+	if applicable&plugin.DigestRelationships != 0 && len(result.Relationships) > 0 {
+		write.Relationships = make([]storage.RelationshipRecord, len(result.Relationships))
+		for i, rel := range result.Relationships {
+			write.Relationships[i] = storage.RelationshipRecord{
+				FromEntity: rel.FromEntity,
+				ToEntity:   rel.ToEntity,
+				RelType:    rel.RelType,
+				Weight:     rel.Weight,
+				Source:     "replay:enrich",
+			}
+		}
+	}
+
+	if _, _, _, err := e.store.ApplyManualEnrichmentLocked(persistCtx, ws, id, write); err != nil {
+		return false, fmt.Errorf("persist replay enrichment: %w", err)
+	}
+	return true, nil
 }
 
 // GetEnrichmentCandidates returns active engrams missing at least one requested
@@ -282,7 +389,7 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				lastCheckedID = id
 				continue
 			}
-			flags, revs, _ := e.store.GetDigestState(ctx, eng.ID)
+			flags, revs, _ := e.store.GetDigestState(ctx, ws, eng.ID)
 			missing := stageMask &^ plugin.EnrichmentStages(flags)
 			if missing == 0 {
 				lastCheckedID = id
@@ -380,7 +487,12 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		return nil, fmt.Errorf("apply enrichment: at least one enrichment field or completed stage is required")
 	}
 
-	ws := e.store.ResolveVaultPrefix(vault)
+	ws, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	unlock := e.store.LockEngram(id)
 	defer unlock()
 
@@ -388,7 +500,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: get engram: %w", err)
 	}
-	_, currentRevs, flagsErr := e.store.GetDigestState(ctx, id)
+	_, currentRevs, flagsErr := e.store.GetDigestState(ctx, ws, id)
 	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
 		return nil, fmt.Errorf("apply enrichment: get digest flags: %w", flagsErr)
 	}
@@ -417,13 +529,14 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	}
 
 	write := storage.ManualEnrichmentWrite{
-		Summary:    result.Summary,
-		KeyPoints:  result.KeyPoints,
-		MemoryType: result.MemoryType,
-		TypeLabel:  result.TypeLabel,
-		Source:     req.Source,
-		StageFlags: uint16(applied),
-		BumpStages: uint16(applied),
+		Summary:          result.Summary,
+		KeyPoints:        result.KeyPoints,
+		MemoryType:       result.MemoryType,
+		TypeLabel:        result.TypeLabel,
+		Source:           req.Source,
+		StageFlags:       uint16(applied),
+		BumpStages:       uint16(applied),
+		ExplicitEntities: true,
 	}
 	if len(result.Entities) > 0 {
 		write.Entities = make([]storage.EntityRecord, len(result.Entities))

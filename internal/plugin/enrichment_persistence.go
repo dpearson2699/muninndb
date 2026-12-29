@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+type atomicEnrichmentStore interface {
+	ApplyEnrichmentAtomic(ctx context.Context, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error
+}
+
 // PersistEnrichmentResult writes an enrichment result and marks per-stage flags
 // only after the corresponding stage data has been stored successfully.
 func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error {
@@ -19,6 +23,12 @@ func persistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref Eng
 		return fmt.Errorf("enrich returned nil result")
 	}
 	stages &= result.CompletedStages()
+	if stages == 0 {
+		return nil
+	}
+	if atomicStore, ok := store.(atomicEnrichmentStore); ok {
+		return atomicStore.ApplyEnrichmentAtomic(ctx, ref, stages, result)
+	}
 	var digest EnrichmentResult
 	if stages&DigestSummarized != 0 {
 		digest.Summary, digest.KeyPoints = result.Summary, result.KeyPoints

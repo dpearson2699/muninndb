@@ -6,13 +6,44 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/backup"
+	"github.com/scrypster/muninndb/internal/transport/rest"
 )
+
+type slowRESTEngine struct {
+	rest.EngineAPI
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *slowRESTEngine) Stat(_ context.Context, _ *rest.StatRequest) (*rest.StatResponse, error) {
+	close(e.started)
+	<-e.release
+	return &rest.StatResponse{}, nil
+}
+
+type blockingCheckpointer struct {
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+	done    atomic.Bool
+}
+
+func (c *blockingCheckpointer) Checkpoint(_ string) error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	c.done.Store(true)
+	return nil
+}
 
 func TestRunGracefulShutdown_RefusesCloseStoreWhenWorkerOrTransportHangs(t *testing.T) {
 	t.Run("hanging phase 3 worker skips closeStore and returns error", func(t *testing.T) {
@@ -48,20 +79,178 @@ func TestRunGracefulShutdown_RefusesCloseStoreWhenWorkerOrTransportHangs(t *test
 		}
 	})
 
-	t.Run("hanging transport drain skips closeStore and returns error", func(t *testing.T) {
-		releaseTransport := make(chan struct{})
-		defer close(releaseTransport)
-		var storeClosed atomic.Bool
+	t.Run("real REST server slow handler timing out at phase1Graceful skips closeStore", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		released := false
+		defer func() {
+			if !released {
+				close(release)
+			}
+		}()
 
-		err := runGracefulShutdown(shutdownPlan{
+		slowEng := &slowRESTEngine{started: started, release: release}
+		restSrv := rest.NewServer("127.0.0.1:0", slowEng, nil, nil, nil, rest.EmbedInfo{}, rest.EnrichInfo{}, nil, t.TempDir(), nil)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		serveCtx, serveCancel := context.WithCancel(context.Background())
+		defer serveCancel()
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- restSrv.ServeListener(serveCtx, ln) }()
+
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			resp, reqErr := http.Get("http://" + ln.Addr().String() + "/api/stats")
+			if reqErr == nil {
+				resp.Body.Close()
+			}
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow REST handler never started")
+		}
+
+		var storeClosed atomic.Bool
+		err = runGracefulShutdown(shutdownPlan{
 			transports: []transportShutdown{
 				{
-					name: "stuck-rest",
-					shutdown: func(ctx context.Context) error {
-						<-releaseTransport
+					name:       "rest",
+					shutdown:   restSrv.Shutdown,
+					forceClose: restSrv.Close,
+				},
+			},
+			closeStore: func() error {
+				storeClosed.Store(true)
+				return nil
+			},
+			phase1Graceful: 50 * time.Millisecond,
+			phase1Total:    250 * time.Millisecond,
+			phase2Timeout:  20 * time.Millisecond,
+			phase3Timeout:  20 * time.Millisecond,
+			phase4Timeout:  100 * time.Millisecond,
+		})
+		if !errors.Is(err, errShutdownIncomplete) {
+			t.Fatalf("runGracefulShutdown with timed-out real REST handler err = %v, want errShutdownIncomplete", err)
+		}
+		if storeClosed.Load() {
+			t.Fatal("closeStore ran even though real REST handler timed out and remained active")
+		}
+
+		released = true
+		close(release)
+		select {
+		case <-reqDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("REST request did not finish after release")
+		}
+		select {
+		case <-serveDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("REST ServeListener did not exit after release")
+		}
+	})
+
+	t.Run("phase 2 joins backup scheduler before closing store", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cp := &blockingCheckpointer{started: started, release: release}
+		sched := backup.New(backup.Config{
+			Interval:  5 * time.Millisecond,
+			BackupDir: t.TempDir(),
+			Retain:    1,
+		}, cp)
+		schedCtx, schedCancel := context.WithCancel(context.Background())
+		backupDone := sched.Start(schedCtx)
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			schedCancel()
+			close(release)
+			<-backupDone
+			t.Fatal("backup scheduler never started checkpoint")
+		}
+
+		var storeClosedWhileCheckpointRunning atomic.Bool
+		var storeClosed atomic.Bool
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			close(release)
+		}()
+
+		err := runGracefulShutdown(shutdownPlan{
+			cancelServer: schedCancel,
+			backgroundWorkers: []namedStop{
+				{
+					name: "backup_scheduler",
+					stop: func() error {
+						<-backupDone
 						return nil
 					},
-					forceClose: func() error { return nil },
+				},
+			},
+			closeStore: func() error {
+				if !cp.done.Load() {
+					storeClosedWhileCheckpointRunning.Store(true)
+				}
+				storeClosed.Store(true)
+				return nil
+			},
+			phase1Graceful: 20 * time.Millisecond,
+			phase1Total:    40 * time.Millisecond,
+			phase2Timeout:  500 * time.Millisecond,
+			phase3Timeout:  20 * time.Millisecond,
+			phase4Timeout:  100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("runGracefulShutdown with completing backup checkpoint err = %v, want nil", err)
+		}
+		if storeClosedWhileCheckpointRunning.Load() {
+			t.Fatal("closeStore ran before backup scheduler finished its active checkpoint")
+		}
+		if !storeClosed.Load() {
+			t.Fatal("closeStore did not run after backup scheduler exited cleanly")
+		}
+	})
+
+	t.Run("hanging backup scheduler skips closeStore", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cp := &blockingCheckpointer{started: started, release: release}
+		sched := backup.New(backup.Config{
+			Interval:  5 * time.Millisecond,
+			BackupDir: t.TempDir(),
+			Retain:    1,
+		}, cp)
+		schedCtx, schedCancel := context.WithCancel(context.Background())
+		backupDone := sched.Start(schedCtx)
+		defer func() {
+			schedCancel()
+			close(release)
+			<-backupDone
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("backup scheduler never started checkpoint")
+		}
+
+		var storeClosed atomic.Bool
+		err := runGracefulShutdown(shutdownPlan{
+			cancelServer: schedCancel,
+			backgroundWorkers: []namedStop{
+				{
+					name: "backup_scheduler",
+					stop: func() error {
+						<-backupDone
+						return nil
+					},
 				},
 			},
 			closeStore: func() error {
@@ -69,16 +258,16 @@ func TestRunGracefulShutdown_RefusesCloseStoreWhenWorkerOrTransportHangs(t *test
 				return nil
 			},
 			phase1Graceful: 20 * time.Millisecond,
-			phase1Total:    50 * time.Millisecond,
-			phase2Timeout:  20 * time.Millisecond,
+			phase1Total:    40 * time.Millisecond,
+			phase2Timeout:  40 * time.Millisecond,
 			phase3Timeout:  20 * time.Millisecond,
 			phase4Timeout:  100 * time.Millisecond,
 		})
 		if !errors.Is(err, errShutdownIncomplete) {
-			t.Fatalf("runGracefulShutdown err = %v, want errShutdownIncomplete", err)
+			t.Fatalf("runGracefulShutdown with stuck backup checkpoint err = %v, want errShutdownIncomplete", err)
 		}
 		if storeClosed.Load() {
-			t.Fatal("closeStore ran even though a transport handler never stopped")
+			t.Fatal("closeStore ran while backup checkpoint was still active")
 		}
 	})
 }

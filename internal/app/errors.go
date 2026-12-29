@@ -272,7 +272,7 @@ func ToMCP(err error) (int, string) {
 	case CodeOverloaded:
 		return MCPCodeOverloaded, ae.Error()
 	case CodeTooLarge:
-		return MCPCodeParseError, ae.Error()
+		return MCPCodeInvalidParams, ae.Error()
 	default:
 		return MCPCodeInternal, ae.Error()
 	}

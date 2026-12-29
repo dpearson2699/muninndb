@@ -1949,6 +1949,7 @@ func runServer() {
 	slog.Info("MuninnDB started")
 
 	// Start automated backup scheduler if both interval and directory are configured.
+	var backupDone <-chan struct{}
 	if backupIntervalDur > 0 && *backupDir != "" {
 		sched := backup.New(backup.Config{
 			Interval:  backupIntervalDur,
@@ -1956,7 +1957,7 @@ func runServer() {
 			Retain:    *backupRetain,
 			DataDir:   *dataDir,
 		}, eng)
-		sched.Start(ctx)
+		backupDone = sched.Start(ctx)
 		slog.Info("backup scheduler started",
 			"interval", backupIntervalDur,
 			"dir", *backupDir,
@@ -2000,6 +2001,15 @@ func runServer() {
 	}
 	if coordinator != nil {
 		bgWorkers = append(bgWorkers, namedStop{name: "cluster_coordinator", stop: coordinator.Stop})
+	}
+	if backupDone != nil {
+		bgWorkers = append(bgWorkers, namedStop{
+			name: "backup_scheduler",
+			stop: func() error {
+				<-backupDone
+				return nil
+			},
+		})
 	}
 	plan := shutdownPlan{
 		markNotReady:      func() { restServer.SetReady(false) },

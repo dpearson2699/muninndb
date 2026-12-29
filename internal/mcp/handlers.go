@@ -1236,6 +1236,22 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 		sendMappedError(w, id, err)
 		return
 	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			sendError(w, id, -32602, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		result, err = s.engine.Session(ctx, vault, SessionRequest{Since: since, Before: before, Offset: offset, Limit: limit})
+		if err != nil {
+			sendMappedError(w, id, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			sendError(w, id, app.MCPCodeConflict, "vault was cleared during session read; retry")
+			return
+		}
+	}
 	if highKey == "" && len(result.Writes) > 0 {
 		highKey = result.Writes[0].ID
 	}
@@ -3355,37 +3371,54 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 		}
 	}
 
-	var timeline *engine.EntityTimeline
-	var err error
-	if pager, ok := s.engine.(entityTimelinePager); ok {
-		timeline, err = pager.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
-	} else {
-		timeline, err = s.engine.GetEntityTimeline(ctx, vault, entityName, limit)
-		if err == nil && timeline != nil {
+	readTimeline := func() (*engine.EntityTimeline, error) {
+		if pager, ok := s.engine.(entityTimelinePager); ok {
+			return pager.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+		}
+		tl, tlErr := s.engine.GetEntityTimeline(ctx, vault, entityName, limit)
+		if tlErr == nil && tl != nil {
 			if !maxCreatedAt.IsZero() || maxID != "" {
-				bounded := make([]engine.TimelineEntry, 0, len(timeline.Entries))
-				for _, e := range timeline.Entries {
+				bounded := make([]engine.TimelineEntry, 0, len(tl.Entries))
+				for _, e := range tl.Entries {
 					if e.CreatedAt.Before(maxCreatedAt) || (e.CreatedAt.Equal(maxCreatedAt) && e.EngramID <= maxID) {
 						bounded = append(bounded, e)
 					}
 				}
-				timeline.Entries = bounded
+				tl.Entries = bounded
 			}
 			if !afterCreatedAt.IsZero() || afterID != "" {
-				filtered := make([]engine.TimelineEntry, 0, len(timeline.Entries))
-				for _, e := range timeline.Entries {
+				filtered := make([]engine.TimelineEntry, 0, len(tl.Entries))
+				for _, e := range tl.Entries {
 					if e.CreatedAt.After(afterCreatedAt) || (e.CreatedAt.Equal(afterCreatedAt) && e.EngramID > afterID) {
 						filtered = append(filtered, e)
 					}
 				}
-				timeline.Entries = filtered
-				timeline.Count = len(filtered)
+				tl.Entries = filtered
+				tl.Count = len(filtered)
 			}
 		}
+		return tl, tlErr
 	}
+	timeline, err := readTimeline()
 	if err != nil {
 		sendMappedError(w, id, err)
 		return
+	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			sendError(w, id, -32602, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		timeline, err = readTimeline()
+		if err != nil {
+			sendMappedError(w, id, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			sendError(w, id, app.MCPCodeConflict, "vault was cleared during entity timeline read; retry")
+			return
+		}
 	}
 	if timeline == nil {
 		timeline = &engine.EntityTimeline{

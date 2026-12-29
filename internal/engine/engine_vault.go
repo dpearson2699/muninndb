@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -176,13 +177,25 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	}
 	defer finish()
 
+	var retiredPrincipals []string
 	if remove {
-		_, err = e.store.DeleteVault(ctx, ws, vaultName, e.authStore.QueueVaultRetirement)
+		var retire storage.VaultRetirement
+		if e.authStore != nil {
+			retire = func(batch *pebble.Batch, name, newName string) error {
+				var rErr error
+				retiredPrincipals, rErr = e.authStore.QueueVaultRetirementCollect(batch, name, newName)
+				return rErr
+			}
+		}
+		_, err = e.store.DeleteVault(ctx, ws, vaultName, retire)
 	} else {
 		_, err = e.store.ClearVault(ctx, ws)
 	}
 	if err != nil {
 		return fmt.Errorf("clear vault %q: %w", vaultName, err)
+	}
+	if remove && e.authStore != nil {
+		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
 	e.evictVault(vaultName, ws)
@@ -397,8 +410,20 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	if inUse {
 		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
 	}
-	if err := e.store.RenameVaultWithConfig(ws, oldName, newName, e.authStore.QueueVaultRetirement); err != nil {
+	var retiredPrincipals []string
+	var retire storage.VaultRetirement
+	if e.authStore != nil {
+		retire = func(batch *pebble.Batch, name, newName string) error {
+			var rErr error
+			retiredPrincipals, rErr = e.authStore.QueueVaultRetirementCollect(batch, name, newName)
+			return rErr
+		}
+	}
+	if err := e.store.RenameVaultWithConfig(ws, oldName, newName, retire); err != nil {
 		return fmt.Errorf("rename vault storage: %w", err)
+	}
+	if e.authStore != nil {
+		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
 	// Coherence: move counters.

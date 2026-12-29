@@ -162,3 +162,23 @@ func TestHandleReserve_PostWaitAuthRecheckRejectsRevokedPrincipal(t *testing.T) 
 		t.Fatalf("GlobalReservedBytes after rejected post-wait reserve = %d, want 0", got)
 	}
 }
+
+func TestRegistryRegister_PostRegistrationAuthRecheckClosesOnRevokedCredential(t *testing.T) {
+	reg := NewRegistry(DefaultConfig())
+	h, err := reg.Register(context.Background(), StreamMeta{
+		Kind:         KindMCPSSE,
+		PrincipalKey: "key:already-revoked",
+		AuthCheck: func() error {
+			return errors.New("revoked before registration")
+		},
+	})
+	if !errors.Is(err, ErrAuthRevoked) {
+		t.Fatalf("Register with failing AuthCheck = (%v, %v), want ErrAuthRevoked", h, err)
+	}
+	if h != nil {
+		t.Fatalf("Register returned non-nil handle on auth failure")
+	}
+	if got := reg.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount after rejected Register = %d, want 0", got)
+	}
+}

@@ -17,15 +17,16 @@ import (
 const DigestEntitiesFlag = 0x08
 
 type ManualEnrichmentWrite struct {
-	Summary       string
-	KeyPoints     []string
-	MemoryType    string
-	TypeLabel     string
-	Entities      []EntityRecord
-	Relationships []RelationshipRecord
-	Source        string
-	StageFlags    uint16
-	BumpStages    uint16
+	Summary          string
+	KeyPoints        []string
+	MemoryType       string
+	TypeLabel        string
+	Entities         []EntityRecord
+	Relationships    []RelationshipRecord
+	Source           string
+	StageFlags       uint16
+	BumpStages       uint16
+	ExplicitEntities bool
 }
 
 type EntityStage struct {
@@ -41,10 +42,11 @@ func (ps *PebbleStore) ApplyEntityStage(ctx context.Context, ws [8]byte, id ULID
 }
 
 func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, id ULID, stage EntityStage) error {
-	if err := ps.RequireEngram(ws, id); err != nil {
+	eng, err := ps.GetEngramUncached(context.WithoutCancel(ctx), ws, id)
+	if err != nil {
 		return err
 	}
-	flags, revs, err := ps.getDigestStateRaw(id)
+	flags, revs, err := ps.getDigestStateRaw(ws, id)
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return fmt.Errorf("read entity stage flags: %w", err)
 	}
@@ -76,8 +78,29 @@ func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, i
 	unlockPairs := pairs.lock(&ps.coOccurrenceLocks)
 	defer unlockPairs()
 
+	now := time.Now()
+	if !now.After(eng.UpdatedAt) {
+		now = eng.UpdatedAt.Add(time.Nanosecond)
+	}
+	eng.UpdatedAt = now
+	erfBytes, err := encodeRecordV2(eng)
+	if err != nil {
+		return fmt.Errorf("encode engram: %w", err)
+	}
+
 	batch := ps.db.NewBatch()
 	defer batch.Close()
+	if err := batch.Set(keys.EngramKey(ws, [16]byte(id)), erfBytes, nil); err != nil {
+		return fmt.Errorf("set engram: %w", err)
+	}
+	metaSlice := erfBytes
+	if len(metaSlice) > erf.MetaKeySize {
+		metaSlice = metaSlice[:erf.MetaKeySize]
+	}
+	if err := batch.Set(keys.MetaKey(ws, [16]byte(id)), metaSlice, nil); err != nil {
+		return fmt.Errorf("set engram meta: %w", err)
+	}
+
 	linked := make([]bool, len(hashes))
 	for i, h := range hashes {
 		record := records[h]
@@ -102,10 +125,8 @@ func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, i
 			}
 		}
 	}
-	if revs.Entities == 0 {
-		revs.Entities = 1
-	}
-	if err := batch.Set(keys.DigestFlagsKey(id), encodeDigestState(flags|DigestEntitiesFlag, revs), nil); err != nil {
+	revs.Entities++
+	if err := ps.writeVaultDigestState(batch, ws, id, flags|DigestEntitiesFlag, revs); err != nil {
 		return fmt.Errorf("set entity stage flags: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -118,6 +139,12 @@ func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, i
 	return nil
 }
 
+func (ps *PebbleStore) ApplyManualEnrichment(ctx context.Context, ws [8]byte, id ULID, w ManualEnrichmentWrite) (*Engram, uint16, DigestStageRevs, error) {
+	unlock := ps.LockEngram(id)
+	defer unlock()
+	return ps.ApplyManualEnrichmentLocked(ctx, ws, id, w)
+}
+
 func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]byte, id ULID, w ManualEnrichmentWrite) (*Engram, uint16, DigestStageRevs, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, DigestStageRevs{}, err
@@ -126,7 +153,7 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 	if err != nil {
 		return nil, 0, DigestStageRevs{}, fmt.Errorf("get engram: %w", err)
 	}
-	flags, revs, flagsErr := ps.getDigestStateRaw([16]byte(id))
+	flags, revs, flagsErr := ps.getDigestStateRaw(ws, [16]byte(id))
 	if flagsErr != nil {
 		if !errors.Is(flagsErr, pebble.ErrNotFound) {
 			return nil, 0, DigestStageRevs{}, fmt.Errorf("read digest flags: %w", flagsErr)
@@ -134,6 +161,7 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 		flags = 0
 		revs = DigestStageRevs{}
 	}
+	testRMWPoint("ApplyManualEnrichment:afterRead", ws, id)
 
 	source := w.Source
 	if source == "" {
@@ -211,11 +239,11 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 			return nil, 0, DigestStageRevs{}, fmt.Errorf("read entity link: %w", err)
 		}
 		linked[i] = link != nil
-		update := entityUpdate{source: source, linked: linked[i], explicit: true}
+		update := entityUpdate{source: source, linked: linked[i], explicit: w.ExplicitEntities}
 		if err := ps.writeEntityRecord(ctx, batch, ws, record, update); err != nil {
 			return nil, 0, DigestStageRevs{}, fmt.Errorf("upsert entity %q: %w", record.Name, err)
 		}
-		if !linked[i] || string(link) != record.Name {
+		if !linked[i] || (w.ExplicitEntities && string(link) != record.Name) {
 			if err := writeEntityEngramLink(batch, ws, id, record.Name); err != nil {
 				return nil, 0, DigestStageRevs{}, err
 			}
@@ -250,10 +278,11 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 	if w.BumpStages&digestSummarizedFlag != 0 {
 		revs.Summary++
 	}
-	if err := batch.Set(keys.DigestFlagsKey([16]byte(id)), encodeDigestState(flags, revs), nil); err != nil {
+	if err := ps.writeVaultDigestState(batch, ws, [16]byte(id), flags, revs); err != nil {
 		return nil, 0, DigestStageRevs{}, fmt.Errorf("set digest state: %w", err)
 	}
 
+	testRMWPoint("ApplyManualEnrichment:beforeCommit", ws, id)
 	if err := ctx.Err(); err != nil {
 		return nil, 0, DigestStageRevs{}, err
 	}

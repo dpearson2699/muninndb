@@ -2,8 +2,10 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/cockroachdb/pebble"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/types"
@@ -43,13 +45,14 @@ func PersistManualEnrichmentLocked(ctx context.Context, store *storage.PebbleSto
 	}
 	stages := result.CompletedStages()
 	w := storage.ManualEnrichmentWrite{
-		Summary:    result.Summary,
-		KeyPoints:  result.KeyPoints,
-		MemoryType: result.MemoryType,
-		TypeLabel:  result.TypeLabel,
-		Source:     source,
-		StageFlags: uint16(stages),
-		BumpStages: uint16(stages),
+		Summary:          result.Summary,
+		KeyPoints:        result.KeyPoints,
+		MemoryType:       result.MemoryType,
+		TypeLabel:        result.TypeLabel,
+		Source:           source,
+		StageFlags:       uint16(stages),
+		BumpStages:       uint16(stages),
+		ExplicitEntities: true,
 	}
 	if len(result.Entities) > 0 {
 		w.Entities = make([]storage.EntityRecord, len(result.Entities))
@@ -71,6 +74,68 @@ func PersistManualEnrichmentLocked(ctx context.Context, store *storage.PebbleSto
 	}
 	_, _, _, err := store.ApplyManualEnrichmentLocked(ctx, ref.WS, storage.ULID(ref.ID), w)
 	return err
+}
+
+func (a *pluginStoreAdapter) ApplyEnrichmentAtomic(ctx context.Context, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error {
+	if result == nil {
+		return fmt.Errorf("enrich returned nil result")
+	}
+	stages &= result.CompletedStages()
+	if stages == 0 {
+		return nil
+	}
+	apply := func() error {
+		curFlags, _, flagsErr := a.store.GetDigestState(ctx, ref.WS, storage.ULID(ref.ID))
+		if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+			return fmt.Errorf("read digest state: %w", flagsErr)
+		}
+		if !a.explicit {
+			stages &^= EnrichmentStages(curFlags)
+			if stages == 0 {
+				return nil
+			}
+		}
+		w := storage.ManualEnrichmentWrite{
+			Source:           a.source,
+			StageFlags:       uint16(stages),
+			BumpStages:       uint16(stages),
+			ExplicitEntities: a.explicit,
+		}
+		if stages&DigestSummarized != 0 {
+			w.Summary = result.Summary
+			w.KeyPoints = result.KeyPoints
+		}
+		if stages&DigestClassified != 0 {
+			w.MemoryType = result.MemoryType
+			w.TypeLabel = result.TypeLabel
+		}
+		if stages&DigestEntities != 0 && len(result.Entities) > 0 {
+			w.Entities = make([]storage.EntityRecord, len(result.Entities))
+			for i, entity := range result.Entities {
+				w.Entities[i] = storage.EntityRecord{Name: entity.Name, Type: entity.Type, Confidence: entity.Confidence}
+			}
+		}
+		if stages&DigestRelationships != 0 && len(result.Relationships) > 0 {
+			w.Relationships = make([]storage.RelationshipRecord, len(result.Relationships))
+			for i, rel := range result.Relationships {
+				w.Relationships[i] = storage.RelationshipRecord{
+					FromEntity: rel.FromEntity,
+					ToEntity:   rel.ToEntity,
+					RelType:    rel.RelType,
+					Weight:     rel.Weight,
+					Source:     a.source,
+				}
+			}
+		}
+		_, _, _, err := a.store.ApplyManualEnrichmentLocked(ctx, ref.WS, storage.ULID(ref.ID), w)
+		return err
+	}
+	if a.locked {
+		return apply()
+	}
+	unlock := a.store.LockEngram(storage.ULID(ref.ID))
+	defer unlock()
+	return apply()
 }
 
 func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {

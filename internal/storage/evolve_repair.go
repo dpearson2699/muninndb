@@ -115,7 +115,7 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		return false, nil
 	}
 
-	raw, revs, err := ps.getDigestStateRaw([16]byte(succID))
+	raw, revs, err := ps.getDigestStateRaw(ws, [16]byte(succID))
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, fmt.Errorf("repair evolve carry: read digest flags: %w", err)
 	}
@@ -140,13 +140,13 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		}
 	}
 	nextFlags := raw | digestFlag
-	if nextFlags&digestEntitiesFlag != 0 && revs.Entities == 0 {
-		revs.Entities = 1
+	if digestFlag&digestEntitiesFlag != 0 {
+		revs.Entities++
 	}
-	if nextFlags&digestRelationshipsFlag != 0 && revs.Relationships == 0 {
-		revs.Relationships = 1
+	if digestFlag&digestRelationshipsFlag != 0 {
+		revs.Relationships++
 	}
-	if err := pb.batch.Set(keys.DigestFlagsKey([16]byte(succID)), encodeDigestState(nextFlags, revs), nil); err != nil {
+	if err := ps.writeVaultDigestState(pb.batch, ws, [16]byte(succID), nextFlags, revs); err != nil {
 		return false, fmt.Errorf("repair evolve carry: set digest flag: %w", err)
 	}
 	if err := batch.Commit(); err != nil {

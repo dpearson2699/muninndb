@@ -404,6 +404,44 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	if s.streams != nil {
+		var principalKey string
+		if scope.key != nil {
+			principalKey = auth.APIKeyPrincipal(scope.key.StorageHash)
+		}
+		streamHandle, regErr := s.streams.Register(connCtx, stream.StreamMeta{
+			Kind:         stream.KindMBPSubscription,
+			Vault:        resolvedVault,
+			PrincipalKey: principalKey,
+			AuthCheck: func() error {
+				if ended := s.sessionEnded(connCtx); ended != "" {
+					return errors.New(ended)
+				}
+				return nil
+			},
+		})
+		if regErr != nil {
+			if errors.Is(regErr, stream.ErrAuthRevoked) {
+				s.writeErrorFrame(conn, helloFrame.CorrelationID, ErrAuthFailed, regErr.Error())
+			} else {
+				s.writeErrorFrame(conn, helloFrame.CorrelationID, ErrInternal, "server shutting down")
+			}
+			scope.end()
+			return
+		}
+		defer streamHandle.Close()
+		defer context.AfterFunc(streamHandle.Context(), scope.end)()
+		if err := streamHandle.CheckAuth(); err != nil {
+			s.writeErrorFrame(conn, helloFrame.CorrelationID, ErrAuthFailed, err.Error())
+			scope.end()
+			return
+		}
+	} else if ended := s.sessionEnded(connCtx); ended != "" {
+		s.writeErrorFrame(conn, helloFrame.CorrelationID, ErrAuthFailed, ended)
+		scope.end()
+		return
+	}
+
 	// Write HELLO_OK
 	helloOKFrame := &Frame{
 		Version:       0x01,
@@ -427,30 +465,6 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	// The session exists. From here the connection is not on the handshake's
 	// clock: a client may hold it open and idle between requests.
 	_ = conn.SetDeadline(time.Time{})
-
-	if s.streams != nil {
-		var principalKey string
-		if scope.key != nil {
-			principalKey = auth.APIKeyPrincipal(scope.key.StorageHash)
-		}
-		streamHandle, regErr := s.streams.Register(connCtx, stream.StreamMeta{
-			Kind:         stream.KindMBPSubscription,
-			Vault:        resolvedVault,
-			PrincipalKey: principalKey,
-			AuthCheck: func() error {
-				if ended := s.sessionEnded(connCtx); ended != "" {
-					return errors.New(ended)
-				}
-				return nil
-			},
-		})
-		if regErr != nil {
-			scope.end()
-			return
-		}
-		defer streamHandle.Close()
-		defer context.AfterFunc(streamHandle.Context(), scope.end)()
-	}
 
 	// Start writer goroutine
 	writeCh := make(chan *Frame, replyQueueLen)

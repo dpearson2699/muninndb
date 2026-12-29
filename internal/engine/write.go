@@ -130,7 +130,7 @@ func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRe
 		if err != nil {
 			return nil, fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, link.TargetID, err)
 		}
-		relType, _ := storage.LookupRelType(link.Relation)
+		relType, _ := storage.LookupRelType(strings.ToLower(strings.TrimSpace(link.Relation)))
 		edges = append(edges, storage.Association{
 			TargetID: target, RelType: relType,
 			Weight: link.Weight, Confidence: 1, CreatedAt: now,

@@ -393,6 +393,10 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		AuthCheck:    authCheck,
 	})
 	if regErr != nil {
+		if errors.Is(regErr, stream.ErrAuthRevoked) {
+			s.sendError(r, w, http.StatusUnauthorized, ErrAuthFailed, regErr.Error())
+			return
+		}
 		s.sendError(r, w, http.StatusServiceUnavailable, ErrShardUnavailable, "server shutting down")
 		return
 	}
@@ -462,13 +466,18 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 				continue
 			}
 			for _, e := range entries {
+				if err := handle.CheckAuth(); err != nil {
+					_, _ = fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", err.Error())
+					flusher.Flush()
+					return
+				}
 				data, _ := json.Marshal(map[string]any{
 					"seq": e.Seq, "op": e.Op.String(), "key": string(e.Key),
 				})
-				fmt.Fprintf(w, "event: entry\ndata: %s\n\n", data)
+				_, _ = fmt.Fprintf(w, "event: entry\ndata: %s\n\n", data)
+				flusher.Flush()
 				lastSeq = e.Seq
 			}
-			flusher.Flush()
 		}
 	}
 }

@@ -107,12 +107,19 @@ func validateSessionToken(token string, secret []byte) bool {
 	return err == nil
 }
 
+func adminSessionTokenHash(token string) [16]byte {
+	sum := sha256.Sum256([]byte(token))
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
 func AdminSessionPrincipal(token string) string {
 	if token == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(token))
-	return "admin:" + hex.EncodeToString(sum[:16])
+	h := adminSessionTokenHash(token)
+	return "admin:" + hex.EncodeToString(h[:])
 }
 
 func APIKeyPrincipal(storageHash []byte) string {

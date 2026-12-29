@@ -47,8 +47,45 @@ func ResolveStringAlias(args map[string]any, canonical, legacy string) (StringAl
 	}
 }
 
+func canonicalizeRelation(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func ResolveRelationAlias(args map[string]any) (StringAliasResult, error) {
-	return ResolveStringAlias(args, "relation", "rel_type")
+	canonRaw, hasCanon, err := optionalStringArg(args, "relation")
+	if err != nil {
+		return StringAliasResult{}, err
+	}
+	legacyRaw, hasLegacy, err := optionalStringArg(args, "rel_type")
+	if err != nil {
+		return StringAliasResult{}, err
+	}
+	canonVal := canonicalizeRelation(canonRaw)
+	legacyVal := canonicalizeRelation(legacyRaw)
+	hasCanon = hasCanon && canonVal != ""
+	hasLegacy = hasLegacy && legacyVal != ""
+
+	switch {
+	case hasCanon && hasLegacy:
+		if canonVal != legacyVal {
+			return StringAliasResult{}, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
+		}
+		return StringAliasResult{
+			Value: canonVal,
+			Found: true,
+			Notes: []string{"accepted deprecated alias `rel_type` alongside `relation`; use `relation` only"},
+		}, nil
+	case hasCanon:
+		return StringAliasResult{Value: canonVal, Found: true}, nil
+	case hasLegacy:
+		return StringAliasResult{
+			Value: legacyVal,
+			Found: true,
+			Notes: []string{"accepted `rel_type` as `relation` (deprecated alias; use `relation`)"},
+		}, nil
+	default:
+		return StringAliasResult{}, nil
+	}
 }
 
 func ResolveNewContentAlias(args map[string]any) (StringAliasResult, error) {
@@ -132,19 +169,25 @@ func ResolveRelationsAlias(args map[string]any) (RelationsAliasResult, error) {
 			notes = append(notes, fmt.Sprintf("accepted `%s` as `relations` (deprecated alias; use `relations`)", c.field))
 		}
 	}
+	canonValues := make([]string, 0, len(base.values))
+	for _, v := range base.values {
+		if norm := canonicalizeRelation(v); norm != "" {
+			canonValues = append(canonValues, norm)
+		}
+	}
 	return RelationsAliasResult{
-		Values: base.values,
+		Values: canonValues,
 		Found:  true,
 		Notes:  notes,
 	}, nil
 }
 
 func ResolveInlineRelationStrings(relation, relType string) (StringAliasResult, error) {
-	canonVal := strings.TrimSpace(relation)
-	legacyVal := strings.TrimSpace(relType)
+	canonVal := canonicalizeRelation(relation)
+	legacyVal := canonicalizeRelation(relType)
 	switch {
 	case canonVal != "" && legacyVal != "":
-		if !strings.EqualFold(canonVal, legacyVal) {
+		if canonVal != legacyVal {
 			return StringAliasResult{}, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
 		}
 		return StringAliasResult{
@@ -166,7 +209,7 @@ func ResolveInlineRelationStrings(relation, relType string) (StringAliasResult, 
 }
 
 func ResolveRESTLinkRelation(relationStr string, relTypeRaw any) (uint16, bool, []string, error) {
-	trimmedRelation := strings.TrimSpace(relationStr)
+	trimmedRelation := canonicalizeRelation(relationStr)
 	hasRelation := trimmedRelation != ""
 	hasRelType := relTypeRaw != nil
 
@@ -200,7 +243,7 @@ func ResolveRESTLinkRelation(relationStr string, relTypeRaw any) (uint16, bool, 
 			relFromRelType = v
 			knownRelType = true
 		case string:
-			trimmed := strings.TrimSpace(v)
+			trimmed := canonicalizeRelation(v)
 			if trimmed == "" {
 				hasRelType = false
 			} else {
@@ -218,7 +261,7 @@ func ResolveRESTLinkRelation(relationStr string, relTypeRaw any) (uint16, bool, 
 	switch {
 	case hasRelation && hasRelType:
 		if relTypeIsString {
-			if !strings.EqualFold(trimmedRelation, relTypeStr) {
+			if trimmedRelation != relTypeStr {
 				return 0, false, nil, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
 			}
 		} else if !knownRelation || relFromRelation != relFromRelType {

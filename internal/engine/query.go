@@ -516,7 +516,7 @@ func (e *Engine) Traverse(ctx context.Context, vault, startID string, maxHops, m
 	if len(relations) > 0 {
 		allowedRels = make(map[storage.RelType]struct{}, len(relations))
 		for _, raw := range relations {
-			trimmed := strings.TrimSpace(raw)
+			trimmed := strings.ToLower(strings.TrimSpace(raw))
 			if trimmed == "" {
 				continue
 			}
@@ -535,9 +535,17 @@ func (e *Engine) Traverse(ctx context.Context, vault, startID string, maxHops, m
 	var edges []TraversalEdge
 
 	for hop := 0; hop <= maxHops && len(queue) > 0 && len(nodes) < maxNodes; hop++ {
-		assocMap, err := e.store.GetAssociations(ctx, ws, queue, 20)
-		if err != nil {
-			return nil, nil, err
+		var assocMap map[storage.ULID][]storage.Association
+		if !filterRels {
+			assocMap, err = e.store.GetAssociations(ctx, ws, queue, 20)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else if len(allowedRels) > 0 {
+			assocMap, err = e.store.GetAssociationsFiltered(ctx, ws, queue, 20, allowedRels)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		engrams, err := e.store.GetEngrams(ctx, ws, queue)
 		if err != nil {

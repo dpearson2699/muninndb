@@ -2,9 +2,21 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"unicode/utf8"
 )
+
+var ErrBudgetTooSmall = errors.New("max_bytes budget too small")
+
+func budgetTooSmallError(requested, minRequired int) error {
+	return &Error{
+		Code:    CodeInvalidArgument,
+		Message: fmt.Sprintf("invalid params: max_bytes (%d) is smaller than minimum response envelope (%d bytes); increase max_bytes to at least %d", requested, minRequired, minRequired),
+		Cause:   ErrBudgetTooSmall,
+		Fields:  []string{"max_bytes"},
+	}
+}
 
 const (
 	MCPMaxPageBytes           = 16384
@@ -90,7 +102,7 @@ func EncodePage[T any, E any](spec PageSpec[T, E]) (EncodedPage[T, E], error) {
 		}
 		if spec.ShrinkEnvelope == nil {
 			var zero E
-			return zero, n, NewError(CodeTooLarge, fmt.Sprintf("response envelope (%d bytes) exceeds byte budget (%d)", n, spec.MaxBytes))
+			return zero, n, budgetTooSmallError(spec.MaxBytes, n)
 		}
 		eLo, eHi := 0, spec.MaxBytes
 		var fitEnv E
@@ -115,7 +127,7 @@ func EncodePage[T any, E any](spec PageSpec[T, E]) (EncodedPage[T, E], error) {
 		}
 		if !found {
 			var zero E
-			return zero, fitBytes, NewError(CodeTooLarge, fmt.Sprintf("response envelope (%d bytes) exceeds byte budget (%d)", fitBytes, spec.MaxBytes))
+			return zero, fitBytes, budgetTooSmallError(spec.MaxBytes, fitBytes)
 		}
 		return fitEnv, fitBytes, nil
 	}

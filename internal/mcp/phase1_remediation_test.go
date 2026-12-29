@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,7 +81,8 @@ func (e *panicLinkEngine) Link(_ context.Context, _ *mbp.LinkRequest) (*mbp.Link
 
 type hugeReplyEngine struct {
 	fakeEngine
-	body string
+	body       string
+	writeCalls atomic.Int32
 }
 
 func (e *hugeReplyEngine) Read(_ context.Context, req *mbp.ReadRequest) (*mbp.ReadResponse, error) {
@@ -89,6 +91,25 @@ func (e *hugeReplyEngine) Read(_ context.Context, req *mbp.ReadRequest) (*mbp.Re
 		Concept: "oversized-reply",
 		Content: e.body,
 	}, nil
+}
+
+func (e *hugeReplyEngine) Write(_ context.Context, _ *mbp.WriteRequest) (*mbp.WriteResponse, error) {
+	n := e.writeCalls.Add(1)
+	return &mbp.WriteResponse{
+		ID: fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G%04d", n),
+	}, nil
+}
+
+func (e *hugeReplyEngine) WriteBatch(_ context.Context, reqs []*mbp.WriteRequest) ([]*mbp.WriteResponse, []error) {
+	resps := make([]*mbp.WriteResponse, len(reqs))
+	errs := make([]error, len(reqs))
+	for i := range reqs {
+		n := e.writeCalls.Add(1)
+		resps[i] = &mbp.WriteResponse{
+			ID: fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G%04d", n),
+		}
+	}
+	return resps, errs
 }
 
 func bindStreamableSSESession(t *testing.T, srv *MCPServer, authHeader string) (string, *gatedFlusherWriter, context.CancelFunc, <-chan struct{}) {
@@ -163,39 +184,128 @@ func TestBoundMCPSSE_DisconnectAndPanicNeverLeakPermits(t *testing.T) {
 	}
 }
 
-func TestBoundMCPSSE_OversizedReplyBreachingSessionCapRejectedAndClosesStream(t *testing.T) {
-	reg := stream.NewRegistry(stream.Config{
-		SessionMaxItems: 8,
-		SessionMaxBytes: 4096,
-		GlobalMaxBytes:  6144,
-		ReserveWait:     30 * time.Millisecond,
-		RetryAfter:      2 * time.Second,
+func TestBoundMCPSSE_PreDispatch429AndPostCommitDelivery(t *testing.T) {
+	t.Run("pre-dispatch queue full returns 429 with Retry-After before executing tool", func(t *testing.T) {
+		reg := stream.NewRegistry(stream.Config{
+			SessionMaxItems: 1,
+			SessionMaxBytes: 4096,
+			GlobalMaxBytes:  4096,
+			ReserveWait:     20 * time.Millisecond,
+			RetryAfter:      2 * time.Second,
+		})
+		eng := &hugeReplyEngine{}
+		srv := New(":0", eng, "shared", nil, nil, nil)
+		srv.SetStreamRegistry(reg)
+
+		sessionID, gw, sseCancel, sseDone := bindStreamableSSESession(t, srv, "Bearer shared")
+		defer gw.Release()
+		defer sseCancel()
+
+		srv.sseSessionsMu.RLock()
+		sess := srv.streamableSessions[sessionID]
+		srv.sseSessionsMu.RUnlock()
+		heldPermit, err := sess.handle.Reserve(context.Background(), 2048)
+		if err != nil {
+			t.Fatalf("Reserve holding permit: %v", err)
+		}
+		defer heldPermit.Release()
+
+		body := `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"muninn_remember","arguments":{"concept":"blocked","content":"must not execute"}}}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer shared")
+		req.Header.Set(mcpSessionHeader, sessionID)
+		w := httptest.NewRecorder()
+		srv.srv.Handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("pre-dispatch overload HTTP status = %d (%q), want 429", w.Code, w.Body.String())
+		}
+		if w.Header().Get("Retry-After") == "" {
+			t.Fatalf("pre-dispatch 429 missing Retry-After header")
+		}
+		if got := eng.writeCalls.Load(); got != 0 {
+			t.Fatalf("pre-dispatch 429 executed write %d times, want 0", got)
+		}
+		heldPermit.Release()
+		sseCancel()
+		<-sseDone
+		if got := reg.GlobalReservedBytes(); got != 0 {
+			t.Fatalf("GlobalReservedBytes = %d, want 0", got)
+		}
 	})
-	srv := New(":0", &hugeReplyEngine{body: strings.Repeat("X", 10000)}, "shared", nil, nil, nil)
-	srv.SetStreamRegistry(reg)
 
-	sessionID, gw, sseCancel, sseDone := bindStreamableSSESession(t, srv, "Bearer shared")
-	defer gw.Release()
-	defer sseCancel()
+	t.Run("post-commit cap breach delivers committed POST result and closes SSE with reconnect hint", func(t *testing.T) {
+		reg := stream.NewRegistry(stream.Config{
+			SessionMaxItems: 8,
+			SessionMaxBytes: 20 << 10,
+			GlobalMaxBytes:  24 << 10,
+			ReserveWait:     30 * time.Millisecond,
+			RetryAfter:      2 * time.Second,
+		})
+		eng := &hugeReplyEngine{body: strings.Repeat("X", 10000)}
+		srv := New(":0", eng, "shared", nil, nil, nil)
+		srv.SetStreamRegistry(reg)
 
-	body := `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"muninn_read","arguments":{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}}`
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer shared")
-	req.Header.Set(mcpSessionHeader, sessionID)
-	w := httptest.NewRecorder()
-	srv.srv.Handler.ServeHTTP(w, req)
+		sessionID, gw, sseCancel, sseDone := bindStreamableSSESession(t, srv, "Bearer shared")
+		defer gw.Release()
+		defer sseCancel()
 
-	if w.Code != http.StatusTooManyRequests {
-		t.Fatalf("oversized bound SSE reply HTTP status = %d (%q), want 429", w.Code, w.Body.String())
-	}
-	select {
-	case <-sseDone:
-	case <-time.After(time.Second):
-		t.Fatal("bound SSE stream was not closed after reply cap breach")
-	}
-	if got := reg.GlobalReservedBytes(); got != 0 {
-		t.Fatalf("GlobalReservedBytes after cap rejection = %d, want 0", got)
-	}
+		type memItem struct {
+			Concept string `json:"concept"`
+			Content string `json:"content"`
+		}
+		items := make([]memItem, 50)
+		for i := range items {
+			items[i] = memItem{
+				Concept: fmt.Sprintf("batch-item-%02d-%s", i, strings.Repeat("C", 490)),
+				Content: "committed payload",
+			}
+		}
+		argsJSON, _ := json.Marshal(map[string]any{"memories": items})
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"muninn_remember_batch","arguments":%s}}`, argsJSON)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.ContentLength = -1
+		req.Header.Set("Authorization", "Bearer shared")
+		req.Header.Set(mcpSessionHeader, sessionID)
+		w := httptest.NewRecorder()
+		srv.srv.Handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("post-commit cap breach HTTP status = %d (%q), want 200 (never 429 after commit)", w.Code, w.Body.String())
+		}
+		var rpcResp struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  any             `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &rpcResp); err != nil {
+			t.Fatalf("unmarshal POST response: %v (body=%q)", err, w.Body.String())
+		}
+		if rpcResp.ID != 20 || rpcResp.Error != nil || len(rpcResp.Result) == 0 {
+			t.Fatalf("committed POST response lost ID or result: id=%d err=%v result=%s", rpcResp.ID, rpcResp.Error, rpcResp.Result)
+		}
+		if !strings.Contains(string(rpcResp.Result), "01ARZ3NDEKTSV4RRFFQ69G0001") {
+			t.Fatalf("committed IDs missing from POST response: %s", rpcResp.Result)
+		}
+		if got := eng.writeCalls.Load(); got != 50 {
+			t.Fatalf("expected 50 committed writes, got %d", got)
+		}
+
+		select {
+		case <-sseDone:
+		case <-time.After(time.Second):
+			t.Fatal("bound SSE stream was not closed after reply cap breach")
+		}
+		gw.mu.Lock()
+		sseBody := gw.buf.String()
+		gw.mu.Unlock()
+		if !strings.Contains(sseBody, `"reply_cap_exceeded"`) || !strings.Contains(sseBody, `"reconnect":true`) {
+			t.Fatalf("expected reconnect hint on closed SSE stream, got %q", sseBody)
+		}
+		if got := reg.GlobalReservedBytes(); got != 0 {
+			t.Fatalf("GlobalReservedBytes after post-commit cap breach = %d, want 0", got)
+		}
+	})
 }
 
 func TestMCPSSE_ImmediateRevocationOnAPIKeyAndCapability(t *testing.T) {
@@ -675,4 +785,280 @@ func postRPCWithToken(t *testing.T, srv *MCPServer, token, body string) *httptes
 	w := httptest.NewRecorder()
 	srv.srv.Handler.ServeHTTP(w, req)
 	return w
+}
+
+type mcpClearRaceEngine struct {
+	*mcpEngineAdapter
+	onSession  func()
+	onTimeline func()
+}
+
+func (e *mcpClearRaceEngine) Session(ctx context.Context, vault string, req SessionRequest) (*SessionSummary, error) {
+	if e.onSession != nil {
+		fn := e.onSession
+		e.onSession = nil
+		fn()
+	}
+	return e.mcpEngineAdapter.Session(ctx, vault, req)
+}
+
+func (e *mcpClearRaceEngine) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error) {
+	if e.onTimeline != nil {
+		fn := e.onTimeline
+		e.onTimeline = nil
+		fn()
+	}
+	return e.mcpEngineAdapter.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+}
+
+func TestMCP_IncarnationRecheckRejectsConcurrentClearDuringPageRead(t *testing.T) {
+	t.Run("muninn_session rejects clear+repopulate between verify and read", func(t *testing.T) {
+		env := newRealMCPEnv(t)
+		ctx := context.Background()
+		for i := range 3 {
+			if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+				Vault:   "default",
+				Concept: fmt.Sprintf("mcp-orig-sess-%d", i),
+				Content: fmt.Sprintf("original mcp session row %d", i),
+			}); err != nil {
+				t.Fatalf("Write %d: %v", i, err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		p1Req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"muninn_session","arguments":{"vault":"default","since":"2020-01-01T00:00:00Z","limit":1}}}`
+		p1Resp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", p1Req).Body.String())
+		if p1Resp.Error != nil {
+			t.Fatalf("page 1 error: %+v", p1Resp.Error)
+		}
+		p1Inner := extractInnerJSON(t, p1Resp)
+		nextCursor, _ := p1Inner["next_cursor"].(string)
+		if nextCursor == "" {
+			t.Fatalf("expected non-empty next_cursor, got %+v", p1Inner)
+		}
+
+		env.srv.engine = &mcpClearRaceEngine{
+			mcpEngineAdapter: env.srv.engine.(*mcpEngineAdapter),
+			onSession: func() {
+				if err := env.eng.ClearVault(ctx, "default"); err != nil {
+					t.Errorf("ClearVault: %v", err)
+				}
+				if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+					Vault:   "default",
+					Concept: "mcp-replacement-must-not-leak",
+					Content: "replacement body",
+				}); err != nil {
+					t.Errorf("Write replacement: %v", err)
+				}
+			},
+		}
+
+		p2Payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "muninn_session",
+				"arguments": map[string]any{"vault": "default", "since": "2020-01-01T00:00:00Z", "limit": 1, "cursor": nextCursor},
+			},
+		})
+		w2 := postRPCWithToken(t, env.srv, "shared-secret", string(p2Payload))
+		p2Resp := decodeResp(t, w2.Body.String())
+		if p2Resp.Error == nil || p2Resp.Error.Code != -32602 {
+			t.Fatalf("page 2 after concurrent clear+repopulate = %+v, want -32602", p2Resp)
+		}
+		if strings.Contains(w2.Body.String(), "mcp-replacement-must-not-leak") {
+			t.Fatalf("replacement row leaked across vault clear: %q", w2.Body.String())
+		}
+	})
+
+	t.Run("muninn_entity_timeline rejects clear+repopulate between verify and read", func(t *testing.T) {
+		env := newRealMCPEnv(t)
+		ctx := context.Background()
+		for i := range 3 {
+			if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+				Vault:    "default",
+				Concept:  fmt.Sprintf("mcp-orig-tl-%d", i),
+				Content:  fmt.Sprintf("original mcp timeline row %d", i),
+				Entities: []mbp.InlineEntity{{Name: "MCPRaceEntity", Type: "service"}},
+			}); err != nil {
+				t.Fatalf("Write %d: %v", i, err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		p1Req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"muninn_entity_timeline","arguments":{"vault":"default","entity_name":"MCPRaceEntity","limit":1}}}`
+		p1Resp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", p1Req).Body.String())
+		if p1Resp.Error != nil {
+			t.Fatalf("timeline page 1 error: %+v", p1Resp.Error)
+		}
+		p1Inner := extractInnerJSON(t, p1Resp)
+		nextCursor, _ := p1Inner["next_cursor"].(string)
+		if nextCursor == "" {
+			t.Fatalf("expected non-empty next_cursor on timeline page 1, got %+v", p1Inner)
+		}
+
+		env.srv.engine = &mcpClearRaceEngine{
+			mcpEngineAdapter: env.srv.engine.(*mcpEngineAdapter),
+			onTimeline: func() {
+				if err := env.eng.ClearVault(ctx, "default"); err != nil {
+					t.Errorf("ClearVault: %v", err)
+				}
+				if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+					Vault:    "default",
+					Concept:  "mcp-replacement-tl-must-not-leak",
+					Content:  "replacement body",
+					Entities: []mbp.InlineEntity{{Name: "MCPRaceEntity", Type: "service"}},
+				}); err != nil {
+					t.Errorf("Write replacement: %v", err)
+				}
+			},
+		}
+
+		p2Payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "muninn_entity_timeline",
+				"arguments": map[string]any{"vault": "default", "entity_name": "MCPRaceEntity", "limit": 1, "cursor": nextCursor},
+			},
+		})
+		w2 := postRPCWithToken(t, env.srv, "shared-secret", string(p2Payload))
+		p2Resp := decodeResp(t, w2.Body.String())
+		if p2Resp.Error == nil || p2Resp.Error.Code != -32602 {
+			t.Fatalf("timeline page 2 after concurrent clear+repopulate = %+v, want -32602", p2Resp)
+		}
+		if strings.Contains(w2.Body.String(), "mcp-replacement-tl-must-not-leak") {
+			t.Fatalf("replacement timeline row leaked across vault clear: %q", w2.Body.String())
+		}
+	})
+}
+
+func TestMCP_MaxBytesSmallerThanMinimumEnvelopeReturnsInvalidParamsNotParseError(t *testing.T) {
+	env := newRealMCPEnv(t)
+	ctx := context.Background()
+	for i := range 2 {
+		if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+			Vault:    "default",
+			Concept:  fmt.Sprintf("m%d", i),
+			Content:  fmt.Sprintf("small body %d", i),
+			Entities: []mbp.InlineEntity{{Name: "TinyBudgetEntity", Type: "service"}},
+		}); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	sessionReq := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"muninn_session","arguments":{"vault":"default","since":"2020-01-01T00:00:00Z","limit":1,"max_bytes":512}}}`
+	sessionResp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", sessionReq).Body.String())
+	if sessionResp.Error == nil {
+		t.Fatalf("expected budget-too-small error for session max_bytes=512, got success: %+v", sessionResp)
+	}
+	if sessionResp.Error.Code != -32602 {
+		t.Fatalf("muninn_session max_bytes=512 error code = %d (%q), want -32602 (never -32700)", sessionResp.Error.Code, sessionResp.Error.Message)
+	}
+	if !strings.Contains(sessionResp.Error.Message, "increase max_bytes to at least") {
+		t.Fatalf("muninn_session max_bytes=512 error lacks minimum byte guidance: %q", sessionResp.Error.Message)
+	}
+
+	tlReq := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"muninn_entity_timeline","arguments":{"vault":"default","entity_name":"TinyBudgetEntity","limit":1,"max_bytes":512}}}`
+	tlResp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", tlReq).Body.String())
+	if tlResp.Error == nil {
+		t.Fatalf("expected budget-too-small error for entity_timeline max_bytes=512, got success: %+v", tlResp)
+	}
+	if tlResp.Error.Code != -32602 {
+		t.Fatalf("muninn_entity_timeline max_bytes=512 error code = %d (%q), want -32602 (never -32700)", tlResp.Error.Code, tlResp.Error.Message)
+	}
+	if !strings.Contains(tlResp.Error.Message, "increase max_bytes to at least") {
+		t.Fatalf("muninn_entity_timeline max_bytes=512 error lacks minimum byte guidance: %q", tlResp.Error.Message)
+	}
+}
+
+func TestMCP_MixedCaseRelationAliasesCanonicalized(t *testing.T) {
+	env := newRealMCPEnv(t)
+	ctx := context.Background()
+	ws := env.pstore.ResolveVaultPrefix("default")
+
+	for _, tc := range []struct {
+		name     string
+		relation string
+		relType  string
+	}{
+		{"upper relation lower rel_type", "SUPERSEDES", "supersedes"},
+		{"lower relation upper rel_type", "supersedes", "SUPERSEDES"},
+	} {
+		t.Run("remember "+tc.name, func(t *testing.T) {
+			base, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "mcp-r-base-" + tc.name, Content: "mcp remember base " + tc.name})
+			if err != nil {
+				t.Fatalf("Write base: %v", err)
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "muninn_remember",
+					"arguments": map[string]any{
+						"vault":   "default",
+						"concept": "mcp-r-new-" + tc.name,
+						"content": "mcp remember replacement " + tc.name,
+						"relationships": []map[string]any{
+							{"target_id": base.ID, "relation": tc.relation, "rel_type": tc.relType, "weight": 0.9},
+						},
+					},
+				},
+			})
+			resp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", string(payload)).Body.String())
+			if resp.Error != nil {
+				t.Fatalf("muninn_remember error: %+v", resp.Error)
+			}
+			baseID, _ := storage.ParseULID(base.ID)
+			baseEng, err := env.pstore.GetEngram(ctx, ws, baseID)
+			if err != nil {
+				t.Fatalf("GetEngram: %v", err)
+			}
+			if baseEng.ValidUntil.IsZero() {
+				t.Fatalf("muninn_remember %s did not stamp ValidUntil on %s", tc.name, base.ID)
+			}
+		})
+
+		t.Run("link "+tc.name, func(t *testing.T) {
+			base, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "mcp-l-base-" + tc.name, Content: "mcp link base " + tc.name})
+			if err != nil {
+				t.Fatalf("Write base: %v", err)
+			}
+			succ, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "mcp-l-succ-" + tc.name, Content: "mcp link succ " + tc.name})
+			if err != nil {
+				t.Fatalf("Write succ: %v", err)
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "muninn_link",
+					"arguments": map[string]any{
+						"vault":     "default",
+						"source_id": succ.ID,
+						"target_id": base.ID,
+						"relation":  tc.relation,
+						"rel_type":  tc.relType,
+					},
+				},
+			})
+			resp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", string(payload)).Body.String())
+			if resp.Error != nil {
+				t.Fatalf("muninn_link error: %+v", resp.Error)
+			}
+			baseID, _ := storage.ParseULID(base.ID)
+			baseEng, err := env.pstore.GetEngram(ctx, ws, baseID)
+			if err != nil {
+				t.Fatalf("GetEngram: %v", err)
+			}
+			if baseEng.ValidUntil.IsZero() {
+				t.Fatalf("muninn_link %s did not stamp ValidUntil on %s", tc.name, base.ID)
+			}
+		})
+	}
 }

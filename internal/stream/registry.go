@@ -153,6 +153,13 @@ func (r *Registry) Register(parent context.Context, meta StreamMeta) (*Handle, e
 	r.handles[id] = h
 	r.mu.Unlock()
 
+	if meta.AuthCheck != nil {
+		if err := h.CheckAuth(); err != nil {
+			h.Close()
+			return nil, err
+		}
+	}
+
 	return h, nil
 }
 
@@ -317,12 +324,19 @@ func (h *Handle) ReservedBytes() int64 {
 }
 
 func (h *Handle) CheckAuth() error {
+	if h.Closed() {
+		if cause := context.Cause(h.ctx); cause != nil {
+			return cause
+		}
+		return ErrStreamClosed
+	}
 	if h.meta.AuthCheck == nil {
 		return nil
 	}
 	if err := h.meta.AuthCheck(); err != nil {
-		h.Cancel("auth_revoked")
-		return fmt.Errorf("%w: %w", ErrAuthRevoked, err)
+		revErr := fmt.Errorf("%w: %w", ErrAuthRevoked, err)
+		h.cancelWithCause("auth_revoked", revErr)
+		return revErr
 	}
 	return nil
 }
@@ -331,6 +345,10 @@ func (h *Handle) Cancel(reason string) {
 	if reason == "" {
 		reason = "closed"
 	}
+	h.cancelWithCause(reason, fmt.Errorf("%w: %s", ErrStreamClosed, reason))
+}
+
+func (h *Handle) cancelWithCause(reason string, cause error) {
 	r := h.registry
 	r.mu.Lock()
 	already := h.closed
@@ -342,7 +360,7 @@ func (h *Handle) Cancel(reason string) {
 	r.mu.Unlock()
 
 	if !already {
-		h.cancel(fmt.Errorf("%w: %s", ErrStreamClosed, reason))
+		h.cancel(cause)
 	}
 }
 

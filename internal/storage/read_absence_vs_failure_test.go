@@ -89,6 +89,24 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 	},
 	{
+		method:         "writeVaultDigestState",
+		routesPointGet: true,
+		faultPrefix:    prefix.DigestFlags,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src, dst)
+			if err := s.UpdateDigest(t.Context(), ws, src, "initial summary", nil, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			return keys.DigestFlagsKey(src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.UpdateDigest(context.Background(), ws, dst, "absent digest summary", nil, "", "")
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.UpdateDigest(context.Background(), ws, src, "updated summary", nil, "", "")
+		},
+	},
+	{
 		method:         "prepareCopiedRecord",
 		routesPointGet: true,
 		faultPrefix:    prefix.Engram,

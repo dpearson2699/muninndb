@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -736,7 +738,12 @@ func TestRESTTypedErrors_BadBefore400AndCortex421Header(t *testing.T) {
 			LeaderID:   "cortex-1",
 			LeaderAddr: "10.0.0.10:8475",
 		}
-		store.SetWriteGate(func() error { return notCortexErr })
+		var outerGateCalls atomic.Int32
+		var storeGateCalls atomic.Int32
+		store.SetWriteGate(func() error {
+			storeGateCalls.Add(1)
+			return notCortexErr
+		})
 
 		srv := newTestServer(t, store)
 		srv.SetWriteGate(func() error { return notCortexErr })
@@ -755,6 +762,10 @@ func TestRESTTypedErrors_BadBefore400AndCortex421Header(t *testing.T) {
 			t.Fatalf("withCortexWrite X-Muninn-Cortex = %q, want 10.0.0.10:8475", got)
 		}
 
+		srv.SetWriteGate(func() error {
+			outerGateCalls.Add(1)
+			return nil
+		})
 		pwBody, _ := json.Marshal(map[string]string{
 			"username":     "admin",
 			"new_password": "new-strong-password-456",
@@ -763,11 +774,380 @@ func TestRESTTypedErrors_BadBefore400AndCortex421Header(t *testing.T) {
 		reqPW.Header.Set("Content-Type", "application/json")
 		wPW := httptest.NewRecorder()
 		srv.mux.ServeHTTP(wPW, reqPW)
+		if outerGateCalls.Load() != 1 || storeGateCalls.Load() != 1 {
+			t.Fatalf("expected outer gate to pass (1) and store demotion gate to fire (1); got outer=%d store=%d",
+				outerGateCalls.Load(), storeGateCalls.Load())
+		}
 		if wPW.Code != http.StatusMisdirectedRequest {
-			t.Fatalf("PUT /api/admin/password on demoted leader = %d (%q), want 421", wPW.Code, wPW.Body.String())
+			t.Fatalf("PUT /api/admin/password on store-level demotion = %d (%q), want 421", wPW.Code, wPW.Body.String())
 		}
 		if got := wPW.Header().Get("X-Muninn-Cortex"); got != "10.0.0.10:8475" {
 			t.Fatalf("PUT /api/admin/password X-Muninn-Cortex = %q, want 10.0.0.10:8475", got)
 		}
 	})
+}
+
+type blockingFlushWriter struct {
+	mu         sync.Mutex
+	header     http.Header
+	status     int
+	buf        bytes.Buffer
+	triggerSub string
+	triggered  bool
+	onTrigger  chan struct{}
+	release    chan struct{}
+}
+
+func newBlockingFlushWriter(triggerSub string) *blockingFlushWriter {
+	return &blockingFlushWriter{
+		header:     make(http.Header),
+		triggerSub: triggerSub,
+		onTrigger:  make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+}
+
+func (w *blockingFlushWriter) Header() http.Header { return w.header }
+
+func (w *blockingFlushWriter) WriteHeader(statusCode int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = statusCode
+	}
+	w.mu.Unlock()
+}
+
+func (w *blockingFlushWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *blockingFlushWriter) Flush() {
+	w.mu.Lock()
+	shouldBlock := !w.triggered && w.triggerSub != "" && strings.Contains(w.buf.String(), w.triggerSub)
+	if shouldBlock {
+		w.triggered = true
+	}
+	w.mu.Unlock()
+	if shouldBlock {
+		close(w.onTrigger)
+		<-w.release
+	}
+}
+
+func (w *blockingFlushWriter) BodyString() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestRESTAdminClusterEvents_MidBatchRevocationStopsBeforeFrame2(t *testing.T) {
+	env := newRealRESTEnv(t, false)
+	coord := newTestCoordinator(t)
+	env.srv.SetCoordinator(coord)
+
+	tok, err := auth.NewSessionToken("admin", env.secret)
+	if err != nil {
+		t.Fatalf("NewSessionToken: %v", err)
+	}
+
+	bw := newBlockingFlushWriter("event: entry")
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/cluster/events", nil).WithContext(reqCtx)
+	req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.srv.Handler().ServeHTTP(bw, req)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for env.reg.ActiveCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if env.reg.ActiveCount() == 0 {
+		t.Fatal("cluster events stream never registered")
+	}
+
+	for i := 1; i <= 5; i++ {
+		if _, err := coord.RepLog().Append(replication.OpSet, []byte(fmt.Sprintf("rep-key-%d", i)), []byte("v")); err != nil {
+			t.Fatalf("RepLog.Append(%d): %v", i, err)
+		}
+	}
+
+	select {
+	case <-bw.onTrigger:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first cluster event frame")
+	}
+
+	if _, ok := env.authStore.RevokeAdminSession(tok, env.secret); !ok {
+		t.Fatal("RevokeAdminSession returned false")
+	}
+	close(bw.release)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cluster events handler did not exit after mid-batch revocation")
+	}
+
+	body := bw.BodyString()
+	if got := strings.Count(body, "event: entry"); got != 1 {
+		t.Fatalf("expected exactly 1 entry delivered before mid-batch revocation stopped loop, got %d in %q", got, body)
+	}
+	if strings.Contains(body, "rep-key-2") {
+		t.Fatalf("frame 2 was delivered after admin session revocation: %q", body)
+	}
+	if !strings.Contains(body, "event: error") {
+		t.Fatalf("expected error event on mid-batch revocation, got %q", body)
+	}
+}
+
+type restClearRaceEngine struct {
+	*RESTEngineWrapper
+	onSession  func()
+	onTimeline func()
+}
+
+func (e *restClearRaceEngine) GetSession(ctx context.Context, req *GetSessionRequest) (*GetSessionResponse, error) {
+	if e.onSession != nil {
+		fn := e.onSession
+		e.onSession = nil
+		fn()
+	}
+	return e.RESTEngineWrapper.GetSession(ctx, req)
+}
+
+func (e *restClearRaceEngine) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error) {
+	if e.onTimeline != nil {
+		fn := e.onTimeline
+		e.onTimeline = nil
+		fn()
+	}
+	return e.RESTEngineWrapper.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+}
+
+func TestREST_IncarnationRecheckRejectsConcurrentClearDuringPageRead(t *testing.T) {
+	t.Run("session cursor rejects clear+repopulate between verify and read", func(t *testing.T) {
+		env := newRealRESTEnv(t, true)
+		ctx := context.Background()
+		for i := range 3 {
+			if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+				Vault:   "default",
+				Concept: fmt.Sprintf("orig-session-%d", i),
+				Content: fmt.Sprintf("original session row body %d", i),
+			}); err != nil {
+				t.Fatalf("Write %d: %v", i, err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		w1 := httptest.NewRecorder()
+		env.srv.mux.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/api/session?limit=1", nil))
+		if w1.Code != http.StatusOK {
+			t.Fatalf("page 1 = %d (%q)", w1.Code, w1.Body.String())
+		}
+		var page1 GetSessionResponse
+		if err := json.Unmarshal(w1.Body.Bytes(), &page1); err != nil {
+			t.Fatalf("decode page1: %v", err)
+		}
+		if page1.NextCursor == "" {
+			t.Fatal("expected non-empty next_cursor on page 1")
+		}
+
+		wrapped := &restClearRaceEngine{
+			RESTEngineWrapper: env.srv.engine.(*RESTEngineWrapper),
+			onSession: func() {
+				if err := env.eng.ClearVault(ctx, "default"); err != nil {
+					t.Errorf("ClearVault: %v", err)
+				}
+				if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+					Vault:   "default",
+					Concept: "replacement-row-must-not-leak",
+					Content: "replacement body",
+				}); err != nil {
+					t.Errorf("Write replacement: %v", err)
+				}
+			},
+		}
+		env.srv.engine = wrapped
+
+		w2 := httptest.NewRecorder()
+		env.srv.mux.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/api/session?limit=1&cursor="+url.QueryEscape(page1.NextCursor), nil))
+		if w2.Code != http.StatusBadRequest {
+			t.Fatalf("page 2 after concurrent clear+repopulate = %d (%q), want 400", w2.Code, w2.Body.String())
+		}
+		if strings.Contains(w2.Body.String(), "replacement-row-must-not-leak") {
+			t.Fatalf("replacement row leaked across vault clear: %q", w2.Body.String())
+		}
+	})
+
+	t.Run("entity timeline cursor rejects clear+repopulate between verify and read", func(t *testing.T) {
+		env := newRealRESTEnv(t, true)
+		ctx := context.Background()
+		for i := range 3 {
+			if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+				Vault:   "default",
+				Concept: fmt.Sprintf("orig-tl-%d", i),
+				Content: fmt.Sprintf("entity timeline row body %d", i),
+				Entities: []mbp.InlineEntity{
+					{Name: "RaceEntity", Type: "service"},
+				},
+			}); err != nil {
+				t.Fatalf("Write %d: %v", i, err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		w1 := httptest.NewRecorder()
+		env.srv.mux.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/api/entities/RaceEntity/timeline?limit=1", nil))
+		if w1.Code != http.StatusOK {
+			t.Fatalf("timeline page 1 = %d (%q)", w1.Code, w1.Body.String())
+		}
+		var page1 engine.EntityTimeline
+		if err := json.Unmarshal(w1.Body.Bytes(), &page1); err != nil {
+			t.Fatalf("decode timeline page1: %v", err)
+		}
+		if page1.NextCursor == "" {
+			t.Fatal("expected non-empty next_cursor on timeline page 1")
+		}
+
+		wrapped := &restClearRaceEngine{
+			RESTEngineWrapper: env.srv.engine.(*RESTEngineWrapper),
+			onTimeline: func() {
+				if err := env.eng.ClearVault(ctx, "default"); err != nil {
+					t.Errorf("ClearVault: %v", err)
+				}
+				if _, err := env.eng.Write(ctx, &mbp.WriteRequest{
+					Vault:   "default",
+					Concept: "replacement-tl-must-not-leak",
+					Content: "replacement body",
+					Entities: []mbp.InlineEntity{
+						{Name: "RaceEntity", Type: "service"},
+					},
+				}); err != nil {
+					t.Errorf("Write replacement: %v", err)
+				}
+			},
+		}
+		env.srv.engine = wrapped
+
+		w2 := httptest.NewRecorder()
+		env.srv.mux.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/api/entities/RaceEntity/timeline?limit=1&cursor="+url.QueryEscape(page1.NextCursor), nil))
+		if w2.Code != http.StatusBadRequest {
+			t.Fatalf("timeline page 2 after concurrent clear+repopulate = %d (%q), want 400", w2.Code, w2.Body.String())
+		}
+		if strings.Contains(w2.Body.String(), "replacement-tl-must-not-leak") {
+			t.Fatalf("replacement timeline row leaked across vault clear: %q", w2.Body.String())
+		}
+	})
+}
+
+func TestREST_MixedCaseRelationAliasesCanonicalized(t *testing.T) {
+	env := newRealRESTEnv(t, true)
+	ctx := context.Background()
+	ws := env.pstore.ResolveVaultPrefix("default")
+
+	assertStamped := func(t *testing.T, idStr string, label string) {
+		t.Helper()
+		id, err := storage.ParseULID(idStr)
+		if err != nil {
+			t.Fatalf("%s: ParseULID: %v", label, err)
+		}
+		eng, err := env.pstore.GetEngram(ctx, ws, id)
+		if err != nil {
+			t.Fatalf("%s: GetEngram: %v", label, err)
+		}
+		if eng.ValidUntil.IsZero() {
+			t.Fatalf("%s: mixed-case supersedes did not stamp ValidUntil on %s", label, idStr)
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		relation string
+		relType  string
+	}{
+		{"upper relation lower rel_type", "SUPERSEDES", "supersedes"},
+		{"lower relation upper rel_type", "supersedes", "SUPERSEDES"},
+	} {
+		t.Run("write "+tc.name, func(t *testing.T) {
+			base, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "rest-w-base-" + tc.name, Content: "write base " + tc.name})
+			if err != nil {
+				t.Fatalf("Write base: %v", err)
+			}
+			body, _ := json.Marshal(map[string]any{
+				"concept": "rest-w-new-" + tc.name,
+				"content": "write replacement " + tc.name,
+				"relationships": []map[string]any{
+					{"target_id": base.ID, "relation": tc.relation, "rel_type": tc.relType, "weight": 0.9},
+				},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/engrams", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			env.srv.mux.ServeHTTP(w, req)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("POST /api/engrams = %d (%q)", w.Code, w.Body.String())
+			}
+			assertStamped(t, base.ID, "write "+tc.name)
+		})
+
+		t.Run("batch "+tc.name, func(t *testing.T) {
+			base, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "rest-b-base-" + tc.name, Content: "batch base " + tc.name})
+			if err != nil {
+				t.Fatalf("Write base: %v", err)
+			}
+			body, _ := json.Marshal(map[string]any{
+				"engrams": []map[string]any{
+					{
+						"concept": "rest-b-new-" + tc.name,
+						"content": "batch replacement " + tc.name,
+						"relationships": []map[string]any{
+							{"target_id": base.ID, "relation": tc.relation, "rel_type": tc.relType, "weight": 0.9},
+						},
+					},
+				},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/engrams/batch", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			env.srv.mux.ServeHTTP(w, req)
+			if w.Code != http.StatusCreated {
+				t.Fatalf("POST /api/engrams/batch = %d (%q)", w.Code, w.Body.String())
+			}
+			assertStamped(t, base.ID, "batch "+tc.name)
+		})
+
+		t.Run("link "+tc.name, func(t *testing.T) {
+			base, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "rest-l-base-" + tc.name, Content: "link base " + tc.name})
+			if err != nil {
+				t.Fatalf("Write base: %v", err)
+			}
+			succ, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "rest-l-succ-" + tc.name, Content: "link succ " + tc.name})
+			if err != nil {
+				t.Fatalf("Write succ: %v", err)
+			}
+			body, _ := json.Marshal(map[string]any{
+				"source_id": succ.ID,
+				"target_id": base.ID,
+				"relation":  tc.relation,
+				"rel_type":  tc.relType,
+				"weight":    0.9,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/link", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			env.srv.mux.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST /api/link = %d (%q)", w.Code, w.Body.String())
+			}
+			assertStamped(t, base.ID, "link "+tc.name)
+		})
+	}
 }

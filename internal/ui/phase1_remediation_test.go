@@ -2,12 +2,14 @@ package ui
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -177,23 +179,49 @@ func TestUILogout_BoundedAgainstForgedCookiesAndRevokesCheckEndpoint(t *testing.
 	}
 }
 
+type countingLogRing struct {
+	*logging.RingBuffer
+	readAfterCalls atomic.Int64
+	waitChCalls    atomic.Int64
+	firstWait      sync.Once
+	waited         chan struct{}
+}
+
+func (c *countingLogRing) WaitCh() <-chan struct{} {
+	c.waitChCalls.Add(1)
+	c.firstWait.Do(func() { close(c.waited) })
+	return c.RingBuffer.WaitCh()
+}
+
+func (c *countingLogRing) ReadAfter(afterSeq uint64, max int) ([]logging.LogEntry, uint64, uint64) {
+	c.readAfterCalls.Add(1)
+	return c.RingBuffer.ReadAfter(afterSeq, max)
+}
+
 func TestUIEvents_RingClearDoesNotSpinOrIgnoreShutdown(t *testing.T) {
-	ring := logging.NewRingBuffer(16, nil)
-	for i := range 5 {
-		ring.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: fmt.Sprintf("msg-%d", i)})
+	rawRing := logging.NewRingBuffer(16, nil)
+	for i := range 10 {
+		rawRing.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: fmt.Sprintf("pre-clear-%d", i+1)})
+	}
+	rawRing.Clear()
+
+	cr := &countingLogRing{
+		RingBuffer: rawRing,
+		waited:     make(chan struct{}),
 	}
 
-	srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), nil, nil, ring, nil, nil)
+	srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
+	srv.ring = cr
 	reg := stream.NewRegistry(stream.DefaultConfig())
 	srv.SetStreamRegistry(reg)
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events?after_seq=0", nil)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/events?after_seq=9", nil)
 	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("GET /events: %v", err)
@@ -211,9 +239,25 @@ func TestUIEvents_RingClearDoesNotSpinOrIgnoreShutdown(t *testing.T) {
 		done <- out.String()
 	}()
 
-	time.Sleep(30 * time.Millisecond)
-	ring.Clear()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-cr.waited:
+	case <-time.After(time.Second):
+		t.Fatal("/events reader never blocked on ring WaitCh when starting with seq 10 cleared and after_seq=9")
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	if reads := cr.readAfterCalls.Load(); reads != 1 {
+		t.Fatalf("ReadAfter called %d times while idle after cleared seq 10 (after_seq=9), want 1 (handler spun instead of waiting)", reads)
+	}
+	if waits := cr.waitChCalls.Load(); waits != 1 {
+		t.Fatalf("WaitCh called %d times while idle, want 1", waits)
+	}
+
+	rawRing.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: "post-clear-seq-11"})
+	deadline := time.Now().Add(time.Second)
+	for cr.readAfterCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	start := time.Now()
 	reg.SealAndCancel("shutdown")
@@ -222,10 +266,208 @@ func TestUIEvents_RingClearDoesNotSpinOrIgnoreShutdown(t *testing.T) {
 		if time.Since(start) > 500*time.Millisecond {
 			t.Fatalf("handler took %v to exit after Ring.Clear + shutdown", time.Since(start))
 		}
+		if !strings.Contains(body, "post-clear-seq-11") {
+			t.Fatalf("expected post-clear log entry seq 11, got %q", body)
+		}
 		if !strings.Contains(body, `"shutdown"`) {
 			t.Fatalf("expected shutdown frame after Ring.Clear, got %q", body)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("/events handler spun or hung after Ring.Clear")
 	}
+}
+
+type blockingUIWriter struct {
+	mu         sync.Mutex
+	header     http.Header
+	status     int
+	buf        bytes.Buffer
+	triggerSub string
+	triggered  bool
+	onTrigger  chan struct{}
+	release    chan struct{}
+}
+
+func newBlockingUIWriter(triggerSub string) *blockingUIWriter {
+	return &blockingUIWriter{
+		header:     make(http.Header),
+		triggerSub: triggerSub,
+		onTrigger:  make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+}
+
+func (w *blockingUIWriter) Header() http.Header { return w.header }
+
+func (w *blockingUIWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	if w.status == 0 {
+		w.status = code
+	}
+	w.mu.Unlock()
+}
+
+func (w *blockingUIWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *blockingUIWriter) Flush() {
+	w.mu.Lock()
+	shouldBlock := !w.triggered && w.triggerSub != "" && strings.Contains(w.buf.String(), w.triggerSub)
+	if shouldBlock {
+		w.triggered = true
+	}
+	w.mu.Unlock()
+	if shouldBlock {
+		close(w.onTrigger)
+		<-w.release
+	}
+}
+
+func (w *blockingUIWriter) BodyString() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
+	t.Run("revoke after first log entry stops before entry 2", func(t *testing.T) {
+		opts := storage.DefaultOptions()
+		opts.FS = vfs.NewMem()
+		db, err := storage.OpenPebble("ui-midbatch-log", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("ui-midbatch-session-secret-32by!")
+		tok, err := auth.NewSessionToken("admin", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ring := logging.NewRingBuffer(16, nil)
+		for i := 1; i <= 5; i++ {
+			ring.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: fmt.Sprintf("secret-log-%d", i)})
+		}
+
+		srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, ring, nil, nil)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv.SetStreamRegistry(reg)
+
+		bw := newBlockingUIWriter("secret-log-1")
+		req := httptest.NewRequest(http.MethodGet, "/events?after_seq=0", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.ServeHTTP(bw, req)
+		}()
+
+		select {
+		case <-bw.onTrigger:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first log entry")
+		}
+
+		if _, ok := authStore.RevokeAdminSession(tok, secret); !ok {
+			t.Fatal("RevokeAdminSession returned false")
+		}
+		close(bw.release)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("UI /events handler did not stop after mid-batch revocation")
+		}
+
+		body := bw.BodyString()
+		if !strings.Contains(body, "secret-log-1") {
+			t.Fatalf("expected frame 1 to be delivered, got %q", body)
+		}
+		if strings.Contains(body, "secret-log-2") {
+			t.Fatalf("frame 2 was delivered after mid-batch session revocation: %q", body)
+		}
+		if !strings.Contains(body, `"auth_revoked"`) {
+			t.Fatalf("expected auth_revoked shutdown event, got %q", body)
+		}
+	})
+
+	t.Run("revoke after gap frame stops before first log entry", func(t *testing.T) {
+		opts := storage.DefaultOptions()
+		opts.FS = vfs.NewMem()
+		db, err := storage.OpenPebble("ui-midbatch-gap", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("ui-midbatch-gap-secret-32-bytes!")
+		tok, err := auth.NewSessionToken("admin", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ring := logging.NewRingBuffer(3, nil)
+		for i := 1; i <= 6; i++ {
+			ring.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: fmt.Sprintf("gap-log-%d", i)})
+		}
+
+		srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, ring, nil, nil)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv.SetStreamRegistry(reg)
+
+		bw := newBlockingUIWriter("event: gap")
+		req := httptest.NewRequest(http.MethodGet, "/events?after_seq=0", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.ServeHTTP(bw, req)
+		}()
+
+		select {
+		case <-bw.onTrigger:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for gap frame")
+		}
+
+		if _, ok := authStore.RevokeAdminSession(tok, secret); !ok {
+			t.Fatal("RevokeAdminSession returned false")
+		}
+		close(bw.release)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("UI /events handler did not stop after gap-frame revocation")
+		}
+
+		body := bw.BodyString()
+		if !strings.Contains(body, "event: gap") {
+			t.Fatalf("expected gap frame, got %q", body)
+		}
+		if strings.Contains(body, "gap-log-") {
+			t.Fatalf("log entry delivered after revocation during gap frame: %q", body)
+		}
+	})
 }

@@ -31,7 +31,7 @@ func TestVaultScopedSwapPrefixes_Scope(t *testing.T) {
 		prefix.AssocFwd, prefix.AssocRev, prefix.FTSPosting, prefix.Trigram, prefix.FTSStats, prefix.TermStats,
 		prefix.Contradiction, prefix.StateIndex, prefix.TagIndex, prefix.CreatorIndex, prefix.RelevanceBucket,
 		prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance, prefix.BucketMigration, prefix.Episode,
-		prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
+		prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey, prefix.EnrichmentStageRev,
 	}
 	assertPrefixListEqual(t, "vaultScopedSwapPrefixes", vaultScopedSwapPrefixes, want)
 }
@@ -78,7 +78,7 @@ func TestClearVaultDataPrefixes_Scope(t *testing.T) {
 		prefix.ArchiveAssoc, prefix.RelEntityIndex, prefix.DreamState, prefix.ContentHash,
 		prefix.RecallEvent, prefix.Lease, prefix.EvolveRepairMark, prefix.RawTagRange,
 		prefix.ProspectiveIntent, prefix.AssocWeightRepairMark, prefix.UpsertKey,
-		prefix.SupersedesRestoreMark,
+		prefix.SupersedesRestoreMark, prefix.EnrichmentStageRev,
 	}
 	assertPrefixListEqual(t, "clearVaultDataPrefixes", clearVaultDataPrefixes, want)
 }
