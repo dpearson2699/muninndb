@@ -15,6 +15,7 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
@@ -119,39 +120,65 @@ func (e *Engine) beginSpaceWrite(name string) ([8]byte, func(), error) {
 }
 
 func (s *semanticEngine) initializeSpace(ctx context.Context, name string, ws [8]byte) error {
-	spec, id, err := s.configured()
-	if err != nil {
-		return nil
-	}
 	v := s.vault(ws)
 	v.initMu.Lock()
 	defer v.initMu.Unlock()
-	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
-	if err != nil || raw != nil {
-		return err
-	}
-	dim, err := s.engine.store.VaultEmbedDimOnDisk(ws)
-	if err != nil || dim != 0 {
-		return err
-	}
-	if err := s.writable(ctx); err != nil {
-		return err
-	}
-	m := storage.ActiveManifest(spaces.Space{ID: id, Dim: spec.Dim}, spec, id)
-	m.SampleRev = v.sampleRev.Load()
-	data, err := msgpack.Marshal(m)
-	if err != nil {
+	initial, err := s.initialSpace(ctx, ws, 0)
+	if err != nil || initial == nil {
 		return err
 	}
 	batch := s.persistence.newBatch()
 	defer batch.Close()
-	if err := batch.Set(keys.SpaceManifestKey(ws), data, nil); err != nil {
-		return err
-	}
-	if err := batch.Set(keys.EmbedModelKey(ws), []byte(spec.Model), nil); err != nil {
-		return err
-	}
+	initial.Queue(batch, ws)
 	return s.engine.store.CommitVaultRegistration(ws, name, batch)
+}
+
+func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int) (*storage.InitialSpace, error) {
+	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
+	if err != nil || raw != nil && size == 0 {
+		return nil, err
+	}
+	if raw != nil {
+		m, err := decodeManifest(raw)
+		if err != nil {
+			return nil, err
+		}
+		if m.State.Active.Dim != 0 {
+			return nil, clientEmbeddingError(types.CheckDim(m.State.Active.Dim, size))
+		}
+	}
+	dim, err := s.engine.store.VaultEmbedDimOnDisk(ws)
+	if err != nil {
+		return nil, err
+	}
+	if dim != 0 {
+		if size == 0 {
+			return nil, nil
+		}
+		return nil, clientEmbeddingError(types.CheckDim(dim, size))
+	}
+	spec, id, err := s.configured()
+	if err != nil {
+		return nil, nil
+	}
+	if size != 0 {
+		if err := types.CheckDim(spec.Dim, size); err != nil {
+			return nil, clientEmbeddingError(err)
+		}
+	}
+	if raw != nil {
+		return nil, nil
+	}
+	if err := s.writable(ctx); err != nil {
+		return nil, err
+	}
+	m := storage.ActiveManifest(spaces.Space{ID: id, Dim: spec.Dim}, spec, id)
+	m.SampleRev = s.vault(ws).sampleRev.Load()
+	data, err := msgpack.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	return &storage.InitialSpace{Model: spec.Model, Manifest: data}, nil
 }
 
 func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte, job *vaultjob.Job) error {

@@ -578,6 +578,7 @@ var evolveFieldBuckets = map[string]map[string]string{
 	},
 	// Owned by the verb itself: identity, lifecycle, and the valid-time axis.
 	"structural": {
+		"InitialSpace": "only a first write to an empty space initializes its manifest",
 		"DedupMode":    "the write chooses the lookup to update, either ordinary content or an explicit upsert key",
 		"ID":           "a new ULID; the successor is a new record linked by a supersedes association",
 		"CreatedAt":    "when this revision was created",

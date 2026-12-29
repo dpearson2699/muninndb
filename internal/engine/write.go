@@ -105,12 +105,8 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	if err != nil {
 		return preparedWrite{}, err
 	}
-	if e.semantic != nil {
-		if err := e.semantic.initializeSpace(ctx, vault, ws); err != nil {
-			return preparedWrite{}, err
-		}
-	}
-	if err := e.validateClientEmbeddingDim(ws, req.Embedding); err != nil {
+	eng.InitialSpace, err = e.validateClientEmbeddingDim(ctx, ws, req.Embedding)
+	if err != nil {
 		return preparedWrite{}, err
 	}
 	eng.Embedding = slices.Clone(req.Embedding)

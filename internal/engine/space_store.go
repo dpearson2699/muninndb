@@ -53,11 +53,15 @@ func (m spaceManifest) matches(spec spaces.SpaceSpec) bool {
 }
 
 func (s *semanticEngine) manifest(ws [8]byte) (spaceManifest, error) {
-	var m spaceManifest
 	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
 	if err != nil {
-		return m, err
+		return spaceManifest{}, err
 	}
+	return decodeManifest(raw)
+}
+
+func decodeManifest(raw []byte) (spaceManifest, error) {
+	var m spaceManifest
 	if raw == nil {
 		m.Specs = make(map[spaces.SpaceID]spaces.SpaceSpec)
 		m.Frozen = make(map[spaces.SpaceID]time.Time)
@@ -375,13 +379,13 @@ func (e *Engine) BeginReplicatedSpaces(repr []byte) func() {
 		if len(key) < 9 || kind == pebble.InternalKeyKindLogData {
 			continue
 		}
-		switch key[0] {
-		case prefix.HNSWNode, prefix.Embedding, prefix.EmbedModel:
+		modelChanged := key[0] == prefix.EmbedModel && len(key) == 9
+		if key[0] == prefix.HNSWNode || key[0] == prefix.Embedding || modelChanged {
 			if affected == nil {
 				affected = make(map[[8]byte]bool)
 			}
 			ws := [8]byte(key[1:9])
-			affected[ws] = affected[ws] || key[0] == prefix.EmbedModel && len(key) == 9
+			affected[ws] = affected[ws] || modelChanged
 		}
 	}
 	if len(affected) == 0 {

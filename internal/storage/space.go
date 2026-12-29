@@ -135,6 +135,16 @@ type SpaceManifest struct {
 	RepairMissing    bool
 }
 
+type InitialSpace struct {
+	Model    string
+	Manifest []byte
+}
+
+func (s *InitialSpace) Queue(batch *pebble.Batch, ws [8]byte) {
+	batch.Set(keys.SpaceManifestKey(ws), s.Manifest, nil)
+	batch.Set(keys.EmbedModelKey(ws), []byte(s.Model), nil)
+}
+
 func ActiveManifest(active spaces.Space, spec spaces.SpaceSpec, configured spaces.SpaceID) SpaceManifest {
 	return SpaceManifest{
 		State:      spaces.State{Active: active, Desired: active, Epoch: 1},
@@ -168,12 +178,18 @@ func portableManifest(raw []byte, model string, width int) (*SpaceManifest, erro
 
 func (ps *PebbleStore) prepareSpaceCopy(plan *vaultCopy, raw []byte) error {
 	source, err := portableManifest(raw, string(plan.model), plan.width)
-	if err != nil || source == nil {
+	if err != nil || source == nil && plan.width == 0 {
 		return err
 	}
 	dst, err := ps.pointGet(keys.SpaceManifestKey(plan.target))
 	if err != nil {
 		return err
+	}
+	if source == nil {
+		if dst != nil {
+			return errors.New("cannot assign unattributed source embeddings to a target space")
+		}
+		return nil
 	}
 	if dst != nil {
 		target, err := portableManifest(dst, string(plan.model), plan.width)

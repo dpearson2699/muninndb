@@ -40,6 +40,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/scrypster/muninndb/internal/writetwin"
 )
 
@@ -1133,27 +1134,20 @@ func (e *Engine) GetVaultEmbedDim(_ context.Context, vault string) int {
 	return e.hnswRegistry.VaultEmbedDim(ws)
 }
 
-// validateClientEmbeddingDim refuses a caller-supplied embedding whose
-// dimension differs from the vault's established dimension (issue #582),
-// BEFORE anything is persisted — the MCP layer already enforces this with
-// -32602; checking here extends the same contract to every other transport
-// (MBP, gRPC, SDKs, embedded library). The dimension peek never loads a
-// graph: cached index first, one Pebble seek otherwise.
-func (e *Engine) validateClientEmbeddingDim(wsPrefix [8]byte, vec []float32) error {
-	if len(vec) == 0 || e.hnswRegistry == nil {
-		return nil
+func (e *Engine) validateClientEmbeddingDim(ctx context.Context, ws [8]byte, vec []float32) (*storage.InitialSpace, error) {
+	if len(vec) > 0 {
+		if err := spaces.ValidateVector(len(vec), vec); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
 	}
 	if e.semantic != nil {
-		m, err := e.semantic.manifest(wsPrefix)
-		if err != nil {
-			return err
-		}
-		if m.State.Active.Dim != 0 {
-			return clientEmbeddingError(types.CheckDim(m.State.Active.Dim, len(vec)))
-		}
+		return e.semantic.initialSpace(ctx, ws, len(vec))
 	}
-	err := e.store.CheckEmbeddingDim(wsPrefix, e.hnswRegistry.CachedVaultDim(wsPrefix), len(vec))
-	return clientEmbeddingError(err)
+	if len(vec) == 0 || e.hnswRegistry == nil {
+		return nil, nil
+	}
+	err := e.store.CheckEmbeddingDim(ws, e.hnswRegistry.CachedVaultDim(ws), len(vec))
+	return nil, clientEmbeddingError(err)
 }
 
 func clientEmbeddingError(err error) error {
@@ -1504,7 +1498,7 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	if req.IdempotentID == "" {
 		return nil, fmt.Errorf("%w: upsert_mode requires a non-empty idempotent_id", ErrInvalidRequest)
 	}
-	if err := e.validateClientEmbeddingDim(wsPrefix, req.Embedding); err != nil {
+	if _, err := e.validateClientEmbeddingDim(ctx, wsPrefix, req.Embedding); err != nil {
 		return nil, err
 	}
 	// COG-38 / SEC-15: the append gate, here as well as in Write, because
@@ -3517,7 +3511,8 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 
 	// Refuse a mismatched caller-supplied embedding before anything is
 	// persisted (issue #582).
-	if err := e.validateClientEmbeddingDim(wsPrefix, embedding); err != nil {
+	initial, err := e.validateClientEmbeddingDim(ctx, wsPrefix, embedding)
+	if err != nil {
 		return nil, err
 	}
 
@@ -3644,6 +3639,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		UpdatedAt:    now,
 		LastAccess:   now,
 		Embedding:    embedding,
+		InitialSpace: initial,
 		CallerVector: e.semantic != nil && len(embedding) > 0,
 		Trust:        newTrust,
 		ValidFrom:    effectiveAt,

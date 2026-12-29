@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -298,6 +299,84 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 	require.InDeltaSlice(t, []float32{1, 0}, vec, 0.01)
 }
 
+func TestLiveSpaceInvalidCaller(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	ctx := t.Context()
+	ws := e.store.ResolveVaultPrefix("library")
+	for i, vec := range [][]float32{{0, 0}, {float32(math.NaN()), 1}, {float32(math.Inf(1)), 1}, {float32(math.Inf(-1)), 1}} {
+		_, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: fmt.Sprintf("fruit %d", i), Embedding: vec})
+		assert.ErrorIs(t, err, ErrInvalidRequest)
+	}
+	e.WaitWriteTimeIdle()
+	for _, prefix := range [][]byte{keys.HNSWNodeKey(ws, storage.ULID{}, 0xff)[:9], keys.CallerEmbeddingKey(ws, storage.ULID{})[:10]} {
+		it, err := e.semantic.persistence.prefix(prefix)
+		require.NoError(t, err)
+		assert.False(t, it.First(), "unexpected row under %x", prefix)
+		require.NoError(t, it.Close())
+	}
+	assert.Zero(t, e.store.GetVaultCount(ctx, ws))
+	_, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}})
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	spaceWait(t, e, func(s SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	job, err := e.StartReembedVault(ctx, "library", "custom")
+	require.NoError(t, err)
+	require.Empty(t, waitForJob(t, e, job.ID, 5*time.Second).Snapshot().Error)
+	status, err := e.RollbackVaultSpace(ctx, "library")
+	require.NoError(t, err)
+	require.NotNil(t, status.Active)
+}
+
+func TestLiveSpaceRejectedWrite(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	ctx := t.Context()
+	_, err := e.Write(ctx, &mbp.WriteRequest{Vault: "ghost-dim", Concept: "orchard", Content: "pear", Embedding: []float32{1, 0, 0}})
+	require.ErrorIs(t, err, ErrInvalidRequest)
+	req := supersedingReq(viaRelationships, "orchard", "peach", storage.NewULID().String())
+	req.Vault = "ghost-sup"
+	_, err = e.Write(ctx, req)
+	require.Error(t, err)
+	for _, name := range []string{"ghost-dim", "ghost-sup"} {
+		assert.False(t, e.VaultNameExists(name))
+		raw, err := e.semantic.persistence.get(keys.SpaceManifestKey(e.store.ResolveVaultPrefix(name)))
+		require.NoError(t, err)
+		assert.Nil(t, raw)
+	}
+	require.NoError(t, e.RegisterVaultName("src"))
+	job, err := e.StartClone(ctx, "src", "ghost-dim")
+	require.NoError(t, err)
+	require.Empty(t, waitForJob(t, e, job.ID, 5*time.Second).Snapshot().Error)
+}
+
+func TestLiveSpaceTree(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	ctx := t.Context()
+	root, err := e.RememberTree(ctx, &RememberTreeRequest{Vault: "library", Root: TreeNodeInput{Concept: "orchard", Content: "pear"}})
+	require.NoError(t, err)
+	status, err := e.VaultSpaceStatus(ctx, "library")
+	require.NoError(t, err)
+	assert.NotNil(t, status.Active)
+	_, err = e.AddChild(ctx, "library", root.RootID, &AddChildInput{Concept: "tree", Content: "blossom", Embedding: []float32{0, 1}})
+	require.NoError(t, err)
+	ws := e.store.ResolveVaultPrefix("library")
+	status = spaceWait(t, e, func(s SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	require.NotNil(t, status.Active)
+	require.False(t, status.Legacy)
+}
+
+func TestLiveSpaceLegacyMerge(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	ctx := t.Context()
+	require.NoError(t, e.RegisterVaultName("library"))
+	src, dst := e.store.ResolveVaultPrefix("legacy"), e.store.ResolveVaultPrefix("library")
+	_, err := e.store.WriteEngram(ctx, src, &storage.Engram{Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}})
+	require.NoError(t, err)
+	n, err := e.store.MergeVaultData(ctx, src, dst, nil)
+	require.ErrorContains(t, err, "unattributed source embeddings")
+	require.Zero(t, n)
+	require.Zero(t, e.store.GetVaultCount(ctx, dst))
+}
+
 func TestLiveSpaceFirstWrite(t *testing.T) {
 	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
 	_, err := e.Write(t.Context(), &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "apricot", Embedding: []float32{1, 0}})
@@ -535,6 +614,8 @@ func TestReplicatedSpaceRevisions(t *testing.T) {
 	batch := e.semantic.persistence.newBatch()
 	defer batch.Close()
 	id := storage.NewULID()
+	require.NoError(t, batch.Set(calibrationKey(ws, spaces.SpaceID{}), []byte{1}, nil))
+	require.Nil(t, e.BeginReplicatedSpaces(batch.Repr()))
 	require.NoError(t, batch.Set(keys.EmbeddingKey(ws, id), []byte{1}, nil))
 	require.NoError(t, batch.Set(keys.CallerEmbeddingKey(ws, id), []byte{1}, nil))
 	for range 1000 {

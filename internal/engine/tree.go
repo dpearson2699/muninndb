@@ -159,6 +159,11 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 		engrams[i] = eng
 	}
 
+	engrams[0].InitialSpace, err = e.validateClientEmbeddingDim(ctx, ws, nil)
+	if err != nil {
+		return nil, err
+	}
+
 	// Phase 1: write all engram records in a single atomic Pebble batch.
 	batch := e.store.NewBatch()
 	defer batch.Discard()
@@ -261,7 +266,8 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 
 	// Refuse a mismatched caller-supplied embedding before anything is
 	// persisted (issue #582).
-	if err := e.validateClientEmbeddingDim(ws, input.Embedding); err != nil {
+	initial, err := e.validateClientEmbeddingDim(ctx, ws, input.Embedding)
+	if err != nil {
 		return nil, err
 	}
 
@@ -285,6 +291,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		Content:      input.Content,
 		Tags:         slices.Clone(input.Tags),
 		Embedding:    slices.Clone(input.Embedding),
+		InitialSpace: initial,
 		CallerVector: e.semantic != nil && len(input.Embedding) > 0,
 		Trust:        storage.TrustInferred, // all new MCP writes default to inferred
 	}

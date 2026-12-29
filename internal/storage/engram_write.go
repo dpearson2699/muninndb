@@ -49,6 +49,9 @@ func encodeNewEngram(eng *Engram) ([]byte, error) {
 }
 
 func queueEngram(batch *pebble.Batch, ws [8]byte, eng *Engram, data []byte, contentKeys *[]string) (hasContradiction bool) {
+	if eng.InitialSpace != nil {
+		eng.InitialSpace.Queue(batch, ws)
+	}
 	id := eng.ID
 	batch.Set(keys.EngramKey(ws, id), data, nil)
 	if eng.DedupMode == DedupByContent {

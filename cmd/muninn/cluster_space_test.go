@@ -38,7 +38,7 @@ func (c *clusterSpaceClient) Embed(_ context.Context, texts []string) ([]float32
 }
 
 func TestReplicatedSpaceSwitch(t *testing.T) {
-	for _, tc := range []struct{ n, dim, next int }{{1, 2, 3}, {651, 2560, 2560}} {
+	for _, tc := range []struct{ n, dim, next int }{{1, 2, 3}, {100, 2, 3}, {651, 2560, 2560}} {
 		t.Run(fmt.Sprint(tc.n), func(t *testing.T) {
 			ctx := t.Context()
 			client := new(clusterSpaceClient)
@@ -95,7 +95,8 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 				}
 				require.NoError(t, batch.Commit())
 			}
-			syncReplica := func(want int) {
+			syncReplica := func(want int) int {
+				evictions := 0
 				maxSize := 0
 				for {
 					entries, err := log.ReadSince(applier.LastApplied(), 128)
@@ -109,7 +110,12 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 						maxSize = max(maxSize, len(payload))
 						require.NoError(t, mbp.WriteFrame(io.Discard, &mbp.Frame{Type: mbp.TypeReplEntry, Payload: payload}), "payload bytes %d", len(payload))
 						require.Less(t, len(payload), mbp.MaxPayloadSize)
+						cached := index.CachedVaultDim(ws)
 						require.NoError(t, applier.Apply(entry))
+						if cached != 0 && index.CachedVaultDim(ws) == 0 {
+							evictions++
+							index.VaultEmbedDim(ws)
+						}
 						dim, err := replica.VaultEmbedDimOnDisk(ws)
 						require.NoError(t, err)
 						if dim > 0 {
@@ -127,6 +133,7 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 				require.NotEmpty(t, res.Activations)
 				require.Equal(t, want, index.VaultEmbedDim(ws))
 				require.Equal(t, tc.n, index.VaultVectors(ws))
+				return evictions
 			}
 			syncReplica(tc.dim)
 			client.dim.Store(int32(tc.next))
@@ -134,7 +141,7 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { return job.GetStatus() != vaultjob.StatusRunning }, 60*time.Second, 10*time.Millisecond)
 			require.Empty(t, job.GetErr())
-			syncReplica(tc.next)
+			require.Equal(t, 1, syncReplica(tc.next))
 			client.dim.Store(int32(tc.dim))
 			_, err = leader.RollbackVaultSpace(ctx, name)
 			require.NoError(t, err)
