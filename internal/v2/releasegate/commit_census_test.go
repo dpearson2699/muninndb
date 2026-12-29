@@ -1,6 +1,7 @@
 package releasegate
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/importer"
@@ -30,6 +31,10 @@ type CommitSite struct {
 func (s CommitSite) owner() string { return s.File + ":" + s.Function }
 
 func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
+	methods := map[string]string{
+		"Commit": "(*github.com/cockroachdb/pebble.Batch).Commit",
+		"Apply":  "(*github.com/cockroachdb/pebble.DB).Apply",
+	}
 	files := token.NewFileSet()
 	tree := os.DirFS(repoRoot)
 	packages := map[string][]*ast.File{}
@@ -43,8 +48,16 @@ func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
 			return err
 		}
 		if d.IsDir() {
-			if name != "." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor" || d.Name() == "node_modules" || d.Name() == "testdata") {
+			if name == "." {
+				return nil
+			}
+			if strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor" || d.Name() == "node_modules" || d.Name() == "testdata" {
 				return fs.SkipDir
+			}
+			if _, err := fs.Stat(tree, path.Join(name, "go.mod")); err == nil {
+				return fs.SkipDir
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
 			}
 			return nil
 		}
@@ -64,7 +77,7 @@ func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
 		for _, decl := range file.Decls {
 			before := len(candidates[dir])
 			for node := range ast.Preorder(decl) {
-				if sel, ok := node.(*ast.SelectorExpr); ok && sel.Sel.Name == "Commit" {
+				if sel, ok := node.(*ast.SelectorExpr); ok && methods[sel.Sel.Name] != "" {
 					candidates[dir] = append(candidates[dir], reference{sel.Sel, declName(decl)})
 				}
 			}
@@ -93,9 +106,9 @@ func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
 			pos := files.PositionFor(ref.name.Pos(), false)
 			obj := info.Uses[ref.name]
 			if obj == nil {
-				return nil, fmt.Errorf("%s: unresolved Commit receiver: %v", pos, typeErr)
+				return nil, fmt.Errorf("%s: unresolved %s receiver: %v", pos, ref.name.Name, typeErr)
 			}
-			if method, ok := obj.(*types.Func); ok && method.FullName() == "(*github.com/cockroachdb/pebble.Batch).Commit" {
+			if method, ok := obj.(*types.Func); ok && method.FullName() == methods[ref.name.Name] {
 				sites = append(sites, CommitSite{pos.Filename, ref.owner, pos.Line})
 			}
 		}
@@ -151,7 +164,9 @@ func TestNoRawPebbleCommitsInV2(t *testing.T) {
 		"internal/v2/storage/snapshot.go:sweepOrphanDatasets":                          1,
 		"internal/v2/storage/snapshot.go:sweepOrphanProofGens":                         1,
 		"internal/v2/storage/snapshot.go:(*Store).stageSnapshotIntoPebble":             1,
-		"internal/v2/upgrade/ensure.go:writeImport":                                    2,
+		"internal/v2/upgrade/ensure.go:writeImport":                                    3,
+		"internal/v2/upgrade/indexes.go:(*productionTarget).BuildIndexes":              1,
+		"internal/v2/upgrade/indexes.go:indexRows":                                     1,
 		"internal/v2/upgrade/manifest.go:migrateForward":                               1,
 		"internal/v2/replication/entry.go:(*Node).commit":                              1,
 	}
@@ -185,6 +200,21 @@ func TestAuditModuleRawPebbleCommits(t *testing.T) {
 		"batch.go": `package pebble
 type Batch struct{}
 func (*Batch) Commit(opt any) {}
+type DB struct{}
+var Sync any
+func (*DB) Apply(b *Batch, opt any) {}
+func (*Batch) Apply(b *Batch, opt any) {}
+`,
+		"sdk/go.mod": "module example.org/sdk\n",
+		"sdk/save.go": `package sdk
+func save(b interface{ Commit() }) { b.Commit() }
+`,
+		"internal/v2/storage/apply.go": `package storage
+import "github.com/cockroachdb/pebble"
+func apply(db *pebble.DB, b *pebble.Batch) {
+ b.Apply(b, pebble.Sync)
+ db.Apply(b, pebble.Sync)
+}
 `,
 		"old/legacy.go": `package old
 import p "github.com/cockroachdb/pebble"
@@ -215,6 +245,7 @@ func (*Store) extra(b *p.Batch) {
 	sites, err := AuditModuleRawPebbleCommits(root)
 	require.NoError(t, err)
 	require.Equal(t, []CommitSite{
+		{"internal/v2/storage/apply.go", "apply", 5},
 		{"internal/v2/storage/extra.go", "(*Store).extra", 5},
 		{"old/legacy.go", "save", 7},
 	}, sites)

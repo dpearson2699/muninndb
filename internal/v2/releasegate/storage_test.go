@@ -2,6 +2,7 @@ package releasegate
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -76,7 +77,9 @@ func (v *vault) pin(t testing.TB) storage.View {
 
 func TestGate_Issue06_V2SingleWriterAtomicityAndNoMOL(t *testing.T) {
 	t.Run("no legacy memory operation log", func(t *testing.T) {
-		out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", "../storage").Output()
+		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "../storage")
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		out, err := cmd.Output()
 		require.NoError(t, err)
 		require.NotContains(t, strings.Fields(string(out)), "github.com/scrypster/muninndb/internal/wal")
 	})
