@@ -178,7 +178,7 @@ func (t *Transport) rpc(w http.ResponseWriter, r *http.Request, data, signature 
 		return
 	}
 	writeFrame := func(data []byte) error {
-		if err := controller.SetWriteDeadline(time.Now().Add(t.timeout)); err != nil {
+		if err := controller.SetWriteDeadline(writeDeadline(r.Context(), t.timeout)); err != nil {
 			return err
 		}
 		if err := frames.write(w, data); err != nil {

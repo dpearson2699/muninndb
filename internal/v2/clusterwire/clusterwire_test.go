@@ -59,6 +59,11 @@ func newCluster(t *testing.T, extra ...replication.Member) *cluster {
 
 func newClusterWithClock(t *testing.T, clk replication.Clock, duration, timeout time.Duration, extra ...replication.Member) *cluster {
 	t.Helper()
+	return newClusterWithListeners(t, clk, duration, timeout, make(map[string]net.Listener), extra...)
+}
+
+func newClusterWithListeners(t *testing.T, clk replication.Clock, duration, timeout time.Duration, listeners map[string]net.Listener, extra ...replication.Member) *cluster {
+	t.Helper()
 	members := append([]replication.Member{{ID: "c", Role: replication.Cortex}, {ID: "a", Role: replication.Lobe}, {ID: "s", Role: replication.Sentinel}}, extra...)
 	policy := replication.Policy{ClusterID: "test", MembershipGen: 7, HistoryID: replication.Digest{1}, ManifestDigest: replication.Digest{2}, Members: members, GrantDuration: duration}
 	cert := httptest.NewTLSServer(nil)
@@ -72,13 +77,16 @@ func newClusterWithClock(t *testing.T, clk replication.Clock, duration, timeout 
 		Peers:            make(map[string]string),
 	}
 	cert.Close()
-	listeners := make(map[string]net.Listener)
 	c := &cluster{peers: make(map[string]*Transport), disks: make(map[string]*disk)}
 	for _, m := range members {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		must(t, err)
+		l := listeners[m.ID]
+		if l == nil {
+			var err error
+			l, err = net.Listen("tcp", "127.0.0.1:0")
+			must(t, err)
+			listeners[m.ID] = l
+		}
 		t.Cleanup(func() { l.Close() })
-		listeners[m.ID] = l
 		cfg.Peers[m.ID] = "https://" + l.Addr().String()
 		c.disks[m.ID] = newDisk(t, policy.HistoryID)
 	}

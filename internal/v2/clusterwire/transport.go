@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -51,6 +52,8 @@ type Transport struct {
 	voteTimeout    time.Duration
 	handoffTimeout time.Duration
 	mu             sync.Mutex
+	conns          map[*trackedConn]struct{}
+	handlers       sync.WaitGroup
 	pending        map[challengeID]pending
 	sessions       map[string]*session
 	connecting     map[string]bool
@@ -72,7 +75,11 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 		return nil, errors.New("clusterwire requires a positive timeout, snapshot limit and verified TLS")
 	}
 	peers := make(map[string]string)
+	voters := 0
 	for _, member := range local.Members {
+		if member.Role != replication.Observer {
+			voters++
+		}
 		if member.ID == local.ID {
 			continue
 		}
@@ -109,6 +116,7 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 			Transport:     pool,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
+		conns:      make(map[*trackedConn]struct{}),
 		pending:    make(map[challengeID]pending),
 		sessions:   make(map[string]*session),
 		connecting: make(map[string]bool),
@@ -125,7 +133,7 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 	electionBudget := max(local.GrantDuration, cfg.Timeout)
 	conservativeGrant := local.GrantDuration * slow / fast
 	t.handoffTimeout = handoffWait + min(math.MaxInt64-handoffWait, electionBudget)
-	t.voteTimeout = min(cfg.Timeout, max(time.Nanosecond, conservativeGrant/2))
+	t.voteTimeout = min(cfg.Timeout, max(time.Nanosecond, conservativeGrant/time.Duration(voters+1)))
 	t.policy = policyDigest(local.Policy)
 	t.lifetime, t.stop = context.WithCancel(context.Background())
 	t.server = &http.Server{
@@ -142,7 +150,38 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 	return t, nil
 }
 
+type trackingListener struct {
+	net.Listener
+	transport *Transport
+}
+
+type trackedConn struct {
+	net.Conn
+	transport *Transport
+}
+
+func (l trackingListener) Accept() (net.Conn, error) {
+	raw, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	c := &trackedConn{Conn: raw, transport: l.transport}
+	l.transport.mu.Lock()
+	l.transport.conns[c] = struct{}{}
+	l.transport.mu.Unlock()
+	return c, nil
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.transport.mu.Lock()
+	delete(c.transport.conns, c)
+	c.transport.mu.Unlock()
+	return err
+}
+
 func (t *Transport) Serve(l net.Listener) error {
+	l = trackingListener{Listener: l, transport: t}
 	if t.server.TLSConfig != nil {
 		return t.server.ServeTLS(l, "", "")
 	}
@@ -155,15 +194,41 @@ func (t *Transport) Serve(l net.Listener) error {
 }
 
 func (t *Transport) Shutdown(ctx context.Context) error {
+	t.mu.Lock()
 	t.stop()
+	t.mu.Unlock()
 	defer t.client.CloseIdleConnections()
-	if err := t.server.Shutdown(ctx); err != nil {
-		return errors.Join(err, t.server.Close())
+	err := t.server.Shutdown(ctx)
+	if err != nil {
+		t.mu.Lock()
+		conns := maps.Clone(t.conns)
+		t.mu.Unlock()
+		for c := range conns {
+			c.Close()
+		}
+		err = errors.Join(err, t.server.Close())
 	}
-	return nil
+	t.handlers.Wait()
+	return err
+}
+
+func writeDeadline(parent context.Context, timeout time.Duration) time.Time {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	return deadline
 }
 
 func (t *Transport) serve(w http.ResponseWriter, r *http.Request) {
+	t.mu.Lock()
+	if t.lifetime.Err() != nil {
+		t.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	t.handlers.Add(1)
+	t.mu.Unlock()
+	defer t.handlers.Done()
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -174,7 +239,7 @@ func (t *Transport) serve(w http.ResponseWriter, r *http.Request) {
 		limit = messageLimit
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(t.timeout))
+	http.NewResponseController(w).SetWriteDeadline(writeDeadline(r.Context(), t.timeout))
 	if err != nil {
 		var netErr net.Error
 		switch {
@@ -296,13 +361,16 @@ func (t *Transport) post(ctx context.Context, peer, path string, data []byte, ta
 			body.cancel(nil)
 		}
 	} else {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, timeout, errors.Join(replication.ErrUnavailable, context.DeadlineExceeded))
 	}
 	stop := context.AfterFunc(t.lifetime, cancel)
 	body.release = func() { stop(); cancel() }
 	res, err := t.client.Do(req.WithContext(ctx))
 	if err != nil {
 		body.release()
+		if callerErr := req.Context().Err(); callerErr != nil {
+			return nil, callerErr
+		}
 		return nil, errors.Join(replication.ErrUnavailable, err)
 	}
 	body.ReadCloser = res.Body

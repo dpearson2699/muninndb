@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"iter"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ var haltKey = []byte{0x49, 4}
 
 type disk struct {
 	db        *pebble.DB
+	close     func()
 	retention replication.Retention
 	published replication.Position
 	installed []replication.State
@@ -29,8 +31,13 @@ type disk struct {
 func newDisk(t *testing.T, history replication.Digest) *disk {
 	db, err := pebble.Open("store", &pebble.Options{FS: vfs.NewMem()})
 	must(t, err)
-	t.Cleanup(func() { must(t, db.Close()) })
-	d := &disk{db: db, retention: replication.Retention{Acks: make(map[string]replication.Position)}}
+	closeDB := sync.OnceFunc(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(closeDB)
+	d := &disk{db: db, close: closeDB, retention: replication.Retention{Acks: make(map[string]replication.Position)}}
 	must(t, d.SyncState(replication.State{HistoryID: history}))
 	return d
 }
