@@ -433,6 +433,7 @@ type RememberInput struct {
 }
 
 type PreparedRemember struct {
+	initial        *RecordMetadata
 	frozen         bool
 	id             [16]byte
 	hasOpID        bool
@@ -479,6 +480,9 @@ type PreparedRemember struct {
 func (p *PreparedRemember) isPrepared() bool          { return p != nil && p.frozen }
 func (p *PreparedRemember) preparedKind() commandKind { return cmdRemember }
 func (p *PreparedRemember) requiredOpClass() policy.OpClass {
+	if p.initial != nil {
+		return policy.OpMutate
+	}
 	if p.trust == codec.TrustVerified {
 		return policy.OpMutate
 	}

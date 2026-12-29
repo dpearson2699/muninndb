@@ -17,6 +17,12 @@ func checkCommandGrant(grant policy.Grant, req Prepared, nowNs int64) error {
 		return err
 	}
 	switch cmd := req.(type) {
+	case *PreparedBatch:
+		for _, child := range cmd.commands {
+			if err := checkCommandGrant(grant, child, nowNs); err != nil {
+				return err
+			}
+		}
 	case *PreparedRemember:
 		if grant.Mode() == policy.ModeAppend && cmd.trust == codec.TrustVerified {
 			return policy.ErrPermissionDenied
@@ -40,6 +46,20 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 	}
 	if grant.DatasetID() != logicalDatasetID {
 		return nil, policy.ErrPermissionDenied
+	}
+	return s.dispatchCommand(scratch, grant, req, nowNs, logicalDatasetID, physicalDatasetID, incarnations)
+}
+func (s *Store) dispatchCommand(scratch *cmdScratch, grant policy.Grant, req Prepared, nowNs int64, logicalDatasetID, physicalDatasetID [16]byte, incarnations map[[16]byte][16]byte) (any, error) {
+	if batch, ok := req.(*PreparedBatch); ok {
+		results := make([]any, 0, len(batch.commands))
+		for _, child := range batch.commands {
+			result, err := s.dispatchCommand(scratch, grant, child, nowNs, logicalDatasetID, physicalDatasetID, incarnations)
+			if err != nil {
+				return nil, err
+			}
+			results = append(results, result)
+		}
+		return results, nil
 	}
 	if req.preparedKind() == cmdCreateVault {
 		return s.execCreateVault(scratch, physicalDatasetID, req.(*PreparedCreateVault))
@@ -326,6 +346,12 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	}
 	hdr.SetCreatedAt(createdNs)
 	hdr.SetUpdatedAt(nowNs)
+	if meta := cmd.initial; meta != nil {
+		hdr.SetUpdatedAt(meta.UpdatedAtNs)
+		hdr.SetLastAccess(meta.LastAccessNs)
+		hdr.AccessCount = meta.AccessCount
+		hdr.Relevance = meta.Relevance
+	}
 	if cmd.hasValidFrom {
 		hdr.SetValidFrom(cmd.validFromNs)
 	}
@@ -458,6 +484,20 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		}
 	}
 
+	if meta := cmd.initial; meta != nil {
+		row := meta.Provenance
+		row.RecordedAtNs = nowNs
+		row.LineageID = hdr.LineageID
+		if err := appendProvenance(scratch, scope, hdr.ID, row); err != nil {
+			return RememberResult{}, err
+		}
+		if meta.State != hdr.State {
+			if _, err := updateMeta(scratch, scope, meta.UpdatedAtNs, MetaUpdate{ID: hdr.ID, State: &meta.State}); err != nil {
+				return RememberResult{}, err
+			}
+			hdr.RecordRev++
+		}
+	}
 	return RememberResult{
 		ID:        hdr.ID,
 		RecordRev: hdr.RecordRev,
@@ -2473,6 +2513,35 @@ func addRelationshipsScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byt
 	return nil
 }
 
+func removeMentionScratch(scratch *cmdScratch, scope prefix.Scope, hdr *codec.HeaderV2, name string) error {
+	scratch.Delete(prefix.EntityMentionKey(scope, hdr.ID, name))
+	if hdr.HasCreatedAt() {
+		scratch.Delete(prefix.EntityTimelineRevKey(scope, name, hdr.CreatedAtNs, hdr.ID))
+	}
+	entKey := prefix.EntityKey(scope, name)
+	raw, found, err := scratch.Get(entKey)
+	if err != nil {
+		return err
+	}
+	if found {
+		rec, err := codec.DecodeEntityRecord(raw)
+		if err != nil {
+			return err
+		}
+		if rec.MentionCount <= 1 {
+			scratch.Delete(entKey)
+		} else {
+			rec.MentionCount--
+			enc, err := codec.EncodeEntityRecord(rec)
+			if err != nil {
+				return err
+			}
+			scratch.Set(entKey, enc)
+		}
+	}
+	return nil
+}
+
 func removeEntitiesForHardDeleteScratch(scratch *cmdScratch, scope prefix.Scope, hdr *codec.HeaderV2) error {
 	mentions, err := listMentionsScratch(scratch, scope, hdr.ID)
 	if err != nil {
@@ -2480,30 +2549,8 @@ func removeEntitiesForHardDeleteScratch(scratch *cmdScratch, scope prefix.Scope,
 	}
 	sort.Strings(mentions)
 	for _, name := range mentions {
-		scratch.Delete(prefix.EntityMentionKey(scope, hdr.ID, name))
-		if hdr.HasCreatedAt() {
-			scratch.Delete(prefix.EntityTimelineRevKey(scope, name, hdr.CreatedAtNs, hdr.ID))
-		}
-		entKey := prefix.EntityKey(scope, name)
-		raw, found, err := scratch.Get(entKey)
-		if err != nil {
+		if err := removeMentionScratch(scratch, scope, hdr, name); err != nil {
 			return err
-		}
-		if found {
-			rec, err := codec.DecodeEntityRecord(raw)
-			if err != nil {
-				return err
-			}
-			if rec.MentionCount <= 1 {
-				scratch.Delete(entKey)
-			} else {
-				rec.MentionCount--
-				enc, err := codec.EncodeEntityRecord(rec)
-				if err != nil {
-					return err
-				}
-				scratch.Set(entKey, enc)
-			}
 		}
 	}
 	for i := 0; i < len(mentions); i++ {

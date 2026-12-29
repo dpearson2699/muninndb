@@ -331,3 +331,34 @@ func (s archiveRecords) advanceEmbedding(id ULID) ([]byte, error) {
 	}
 	return nil, nil
 }
+
+func ReadVaultArchive(ctx context.Context, ws [8]byte, opts ImportOpts, r io.Reader, visit func([]byte, []byte) error) (MuninnManifest, *SpaceManifest, error) {
+	var a vaultArchive
+	defer a.close()
+	if err := a.read(ctx, r, opts); err != nil {
+		return a.manifest, nil, err
+	}
+	if err := a.validate(ctx, ws, opts); err != nil {
+		return a.manifest, nil, err
+	}
+	space, err := portableManifest(a.active, a.manifest.EmbedderModel, a.width)
+	if err != nil {
+		return a.manifest, nil, err
+	}
+	if a.size > 0 {
+		err = archiveSection{data: a.data, size: a.size}.reader(ws).scan(ctx, visit)
+	}
+	return a.manifest, space, err
+}
+func DecodeArchiveEngram(key ULID, raw []byte) (*Engram, error) {
+	e, err := erf.DecodeAt(key, raw)
+	if err != nil {
+		return nil, err
+	}
+	return fromERFEngram(e), nil
+}
+func DecodeArchiveAssociation(raw []byte) Association {
+	var a Association
+	a.RelType, a.Confidence, a.CreatedAt, a.LastActivated, a.PeakWeight, a.CoActivationCount, a.RestoredAt = decodeAssocValue(raw)
+	return a
+}
