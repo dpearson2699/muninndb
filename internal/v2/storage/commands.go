@@ -345,9 +345,6 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 				} else if !ok {
 					return RememberResult{}, ErrDanglingEndpoint
 				}
-				if err := checkAssociationSlot(scratch, scope, cmd.id, a.TargetID, codec.AssocEdge{RelType: a.RelType, Weight: defaultFloat32(a.Weight, 1)}); err != nil {
-					return RememberResult{}, err
-				}
 			}
 			err = writeInlineAssociations(scratch, scope, cmd.id, cmd.associations, nowNs)
 			return RememberResult{ID: cmd.id, RecordRev: existing.RecordRev, BodyRev: existing.BodyRev, LineageID: existing.LineageID}, err
@@ -467,9 +464,9 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 			}
 			if err := writeAssocScratch(scratch, scope, hdr.ID, a.TargetID, codec.AssocEdge{
 				RelType:          codec.RelSupersedes,
-				Weight:           defaultFloat32(a.Weight, 1.0),
+				Weight:           a.Weight,
 				Confidence:       defaultFloat32(a.Confidence, 1.0),
-				PeakWeight:       defaultFloat32(a.Weight, 1.0),
+				PeakWeight:       a.Weight,
 				TimePresenceMask: codec.AssocTimeCreated,
 				CreatedAtNs:      nowNs,
 			}); err != nil {
@@ -746,17 +743,8 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 			return RememberResult{}, err
 		}
 	}
-	for _, a := range normalAssocs {
-		if err := writeAssocScratch(scratch, scope, succHdr.ID, a.TargetID, codec.AssocEdge{
-			RelType:          a.RelType,
-			Weight:           defaultFloat32(a.Weight, 1.0),
-			Confidence:       defaultFloat32(a.Confidence, 1.0),
-			PeakWeight:       defaultFloat32(a.Weight, 1.0),
-			TimePresenceMask: codec.AssocTimeCreated,
-			CreatedAtNs:      nowNs,
-		}); err != nil {
-			return RememberResult{}, err
-		}
+	if err := writeInlineAssociations(scratch, scope, succHdr.ID, normalAssocs, nowNs); err != nil {
+		return RememberResult{}, err
 	}
 	if cmd.hasVector {
 		vec := cmd.vector
@@ -2130,7 +2118,7 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 	}
 	for _, h := range plan.PutHeads {
 		if slices.Contains(plan.Cycles, h.LineageID) {
-			raw, err := codec.EncodeLineageConflict(codec.LineageConflict{Kind: codec.ConflictCycle, Rev: h.HeadRev, ForkPointID: h.CanonicalHead, DetectedAtNs: nowNs})
+			raw, err := codec.EncodeLineageConflict(codec.LineageConflict{LineageID: h.LineageID, Kind: codec.ConflictCycle, Rev: h.HeadRev, ForkPointID: h.CanonicalHead, DetectedAtNs: nowNs})
 			if err != nil {
 				return err
 			}
@@ -2974,14 +2962,18 @@ func writeInlineAssociations(scratch *cmdScratch, scope prefix.Scope, src [16]by
 		if a.CreatedAtNs != 0 {
 			createdAt = a.CreatedAtNs
 		}
-		if err := writeAssocScratch(scratch, scope, src, a.TargetID, codec.AssocEdge{
+		edge := codec.AssocEdge{
 			RelType:          a.RelType,
-			Weight:           defaultFloat32(a.Weight, 1.0),
+			Weight:           a.Weight,
+			PeakWeight:       a.Weight,
 			Confidence:       defaultFloat32(a.Confidence, 1.0),
-			PeakWeight:       defaultFloat32(a.Weight, 1.0),
 			TimePresenceMask: codec.AssocTimeCreated,
 			CreatedAtNs:      createdAt,
-		}); err != nil {
+		}
+		if err := checkAssociationSlot(scratch, scope, src, a.TargetID, edge); err != nil {
+			return err
+		}
+		if err := writeAssocScratch(scratch, scope, src, a.TargetID, edge); err != nil {
 			return err
 		}
 	}

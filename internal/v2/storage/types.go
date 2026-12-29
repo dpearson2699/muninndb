@@ -225,6 +225,7 @@ type View interface {
 }
 
 type MemoryReader interface {
+	ScanDigests(*[16]byte, func(*codec.HeaderV2, []DigestStage) error) error
 	ScanBodies(func([16]byte, string) (bool, error)) error
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
@@ -572,6 +573,13 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 	entities := normalizeEntities(in.Entities)
 	relationships := normalizeRelationships(in.Relationships)
 	associations := cloneAssocs(in.Associations)
+	for i, a := range associations {
+		weight := min(defaultFloat32(a.Weight, 1), 1)
+		if !unitScore(weight) {
+			return nil, ErrInvalidRequest
+		}
+		associations[i].Weight = weight
+	}
 
 	encodedBody, err := codec.EncodeBodyV2([]byte(content), true)
 	if err != nil {
@@ -1952,10 +1960,14 @@ func stringSliceBytes(xs []string) int64 {
 	return total
 }
 
+func (e InlineEntityInput) stringBytes() int {
+	return len(e.Name) + len(e.EntityType) + len(e.displayName) + len(e.State) + len(e.Source) + len(e.MergedInto)
+}
+
 func entitySliceBytes(xs []InlineEntityInput) int64 {
 	total := mulSaturatingBytes(int64(cap(xs)), int64(unsafe.Sizeof(InlineEntityInput{})))
 	for _, e := range xs {
-		total = addSaturatingBytes(total, int64(len(e.Name)+len(e.EntityType)+len(e.displayName)+len(e.State)+len(e.Source)+len(e.MergedInto)))
+		total = addSaturatingBytes(total, int64(e.stringBytes()))
 	}
 	return total
 }

@@ -252,6 +252,7 @@ func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]by
 }
 
 func (e *Engine) evictVault(vaultName string, ws [8]byte) {
+	e.declaredScanCache.Delete(ws)
 	if e.semantic != nil {
 		v := e.semantic.vault(ws)
 		v.revision.Add(1)
@@ -430,7 +431,10 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
-	if e.hnswRegistry != nil && e.store.ResolveVaultPrefix(newName) != ws {
+	newWS := e.store.ResolveVaultPrefix(newName)
+	e.declaredScanCache.Delete(ws)
+	e.declaredScanCache.Delete(newWS)
+	if e.hnswRegistry != nil && newWS != ws {
 		e.hnswRegistry.ResetVault(ws)
 	}
 

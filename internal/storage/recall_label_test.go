@@ -70,7 +70,9 @@ func vaultKeysUnder(t *testing.T, store *PebbleStore, p byte, ws [8]byte) int {
 // TestRecallLabel_KeyShapes pins the byte layout and lengths.
 func TestRecallLabel_KeyShapes(t *testing.T) {
 	ws := [8]byte{0x9f, 0x1c, 1, 2, 3, 4, 5, 6}
-	ev, mem := NewULID(), NewULID()
+	ev := ULID{14: 0x12, 15: 0xff}
+	next := ULID{14: 0x13}
+	mem := ULID{0: 0x42, 15: 0x23}
 	parent := keys.RecallEventKey(ws, ev)
 	header := keys.RecallROHeaderKey(ws, ev)
 	label := keys.RecallLabelKey(ws, ev, mem, testLC)
@@ -87,9 +89,6 @@ func TestRecallLabel_KeyShapes(t *testing.T) {
 	require.Equal(t, -1, bytes.Compare(parent, header))
 	require.Equal(t, -1, bytes.Compare(header, label), "'H' sorts before every 'L' row")
 	// A child never sorts past the NEXT event's parent.
-	var next [16]byte
-	copy(next[:], ev[:])
-	next[15]++
 	require.Equal(t, -1, bytes.Compare(label, keys.RecallEventKey(ws, next)))
 }
 

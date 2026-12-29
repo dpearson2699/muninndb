@@ -115,9 +115,12 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			return nil, err
 		}
 		for _, name := range names {
-			entity, _, err := v.Entities().GetEntity(name)
+			entity, ok, err := v.Entities().GetEntity(name)
 			if err != nil {
 				return nil, err
+			}
+			if !ok {
+				entity.Name = name
 			}
 			r.entities = append(r.entities, v2.InlineEntityInput{Name: displayName(entity), Source: entity.Source, State: entity.State, MergedInto: entity.MergedInto, EntityType: entity.EntityType, Confidence: entity.Confidence})
 		}

@@ -8,7 +8,6 @@ import (
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/erf"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
@@ -35,7 +34,11 @@ func meta(h *codec.HeaderV2) *storage.EngramMeta {
 }
 
 func readEngram(v v2.View, key id) (*storage.Engram, error) {
-	e, err := readRecord(v, key)
+	return readEngramAt(v, key, 0)
+}
+
+func readEngramAt(v v2.View, key id, stamp int64) (*storage.Engram, error) {
+	e, err := readRecordAt(v, key, stamp)
 	if err != nil || e == nil {
 		return nil, err
 	}
@@ -51,16 +54,27 @@ func readEngram(v v2.View, key id) (*storage.Engram, error) {
 	return e, nil
 }
 func readRecord(v v2.View, key id) (*storage.Engram, error) {
+	return readRecordAt(v, key, 0)
+}
+
+func readRecordAt(v v2.View, key id, stamp int64) (*storage.Engram, error) {
 	h, body, ok, err := v.Memories().Get(key)
 	if err != nil || !ok {
 		return nil, err
 	}
+	if stamp != 0 {
+		v2.CacheAccessTime(v, h, stamp)
+	}
+	return record(h, body), nil
+}
+
+func record(h *codec.HeaderV2, body string) *storage.Engram {
 	m := meta(h)
 	e := &storage.Engram{ID: m.ID, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, LastAccess: m.LastAccess, ValidFrom: m.ValidFrom, ValidUntil: m.ValidUntil, Confidence: m.Confidence, Relevance: m.Relevance, Stability: m.Stability, AccessCount: m.AccessCount, State: m.State, MemoryType: m.MemoryType, Trust: m.Trust, Importance: m.Importance, Concept: h.Concept, CreatedBy: h.CreatedBy, Content: body, Tags: h.Tags, Summary: h.Summary, KeyPoints: h.KeyPoints, TypeLabel: h.TypeLabel, Classification: h.Classification, DedupMode: storage.DedupIndependent}
 	if h.Ownership == codec.OwnershipContent {
 		e.DedupMode = storage.DedupByContent
 	}
-	return e, nil
+	return e
 }
 
 func (s *Store) GetEngram(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {
@@ -72,14 +86,7 @@ func (s *Store) GetEngram(ctx context.Context, ws [8]byte, key id) (*storage.Eng
 		return nil, err
 	}
 	defer v.Close()
-	e, err := readEngram(v, key)
-	if e != nil && !storage.NoAccessCacheStampFromContext(ctx) {
-		if h, ok, err := v.Memories().GetHeader(key); err != nil {
-			return nil, err
-		} else if ok {
-			v2.CacheAccessTime(v, h, s.clock.NowUnixNano())
-		}
-	}
+	e, err := readEngramAt(v, key, s.accessStamp(ctx))
 	if e == nil && err == nil {
 		return nil, storage.ErrNotFound
 	}
@@ -104,16 +111,23 @@ func (s *Store) GetEngrams(ctx context.Context, ws [8]byte, ids []id) ([]*storag
 		return nil, err
 	}
 	defer v.Close()
-	return readMany(ctx, v, ids)
+	return readMany(ctx, v, ids, s.accessStamp(ctx))
 }
 
-func readMany(ctx context.Context, v v2.View, ids []id) ([]*storage.Engram, error) {
+func (s *Store) accessStamp(ctx context.Context) int64 {
+	if storage.NoAccessCacheStampFromContext(ctx) {
+		return 0
+	}
+	return s.clock.NowUnixNano()
+}
+
+func readMany(ctx context.Context, v v2.View, ids []id, stamp int64) ([]*storage.Engram, error) {
 	out := make([]*storage.Engram, len(ids))
 	for i, key := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		e, err := readRecord(v, key)
+		e, err := readRecordAt(v, key, stamp)
 		if err != nil {
 			return nil, err
 		}
@@ -275,10 +289,52 @@ func (s *Store) WriteEngram(ctx context.Context, ws [8]byte, e *storage.Engram) 
 
 func (s *Store) WriteEngramBatch(ctx context.Context, items []storage.EngramBatchItem) ([]id, []error) {
 	ids, errs := make([]id, len(items)), make([]error, len(items))
-	for i, item := range items {
-		ids[i], errs[i] = s.WriteEngram(ctx, item.WSPrefix, item.Engram)
+	for start := 0; start < len(items); {
+		end := start
+		for end < len(items) && end-start < v2.DefaultGroupCommitMaxReqs {
+			item := items[end]
+			e := item.Engram
+			if item.WSPrefix != items[start].WSPrefix || e == nil || e.InitialSpace != nil || len(e.Embedding) > 0 || len(e.Associations) > 0 {
+				break
+			}
+			end++
+		}
+		if end <= start+1 {
+			item := items[start]
+			ids[start], errs[start] = s.WriteEngram(ctx, item.WSPrefix, item.Engram)
+			start++
+			continue
+		}
+		s.writeRecords(ctx, items[start:end], ids[start:end], errs[start:end])
+		start = end
 	}
 	return ids, errs
+}
+
+func (s *Store) writeRecords(ctx context.Context, items []storage.EngramBatchItem, ids []id, errs []error) {
+	b := &StoreBatch{s: s}
+	for _, item := range items {
+		if err := b.WriteEngram(ctx, item.WSPrefix, item.Engram); err != nil {
+			break
+		}
+	}
+	c, err := b.submit()
+	if err != nil {
+		if b.err != nil || errors.Is(err, v2.ErrConflict) || errors.Is(err, v2.ErrTooLarge) {
+			for i, item := range items {
+				ids[i], errs[i] = s.WriteEngram(ctx, item.WSPrefix, item.Engram)
+			}
+		} else {
+			for i := range errs {
+				errs[i] = err
+			}
+		}
+		return
+	}
+	for i, result := range c.Result.([]any) {
+		ids[i] = result.(v2.RememberResult).ID
+		items[i].Engram.ID = ids[i]
+	}
 }
 
 func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInput, error) {
@@ -310,17 +366,7 @@ func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInp
 		e.LastAccess = e.CreatedAt
 	}
 	in := v2.RememberInput{ID: e.ID, Concept: e.Concept, Content: e.Content, CreatedBy: e.CreatedBy, Tags: e.Tags, Summary: e.Summary, KeyPoints: e.KeyPoints, TypeLabel: e.TypeLabel, MemoryType: codec.MemoryType(e.MemoryType), Trust: codec.TrustLevel(e.Trust), Classification: e.Classification, Confidence: e.Confidence, Stability: e.Stability, Importance: e.Importance, CreatedAtNs: nanos(e.CreatedAt), ValidFromNs: nanos(e.ValidFrom), ValidUntilNs: nanos(e.ValidUntil), DedupByContent: e.DedupMode == storage.DedupByContent}
-	type slot struct {
-		target id
-		weight [4]byte
-	}
-	seen := make(map[slot]storage.Association, len(e.Associations))
 	for _, a := range e.Associations {
-		k := slot{a.TargetID, keys.WeightComplement(a.Weight)}
-		if prior, ok := seen[k]; ok && prior.RelType != a.RelType {
-			return v2.RememberInput{}, &storage.AssocRelTypeCollisionError{Existing: prior.RelType, ExistingWeight: prior.Weight, New: a.RelType, Weight: a.Weight, Src: e.ID, Dst: a.TargetID}
-		}
-		seen[k] = a
 		in.Associations = append(in.Associations, v2.InlineAssocInput{CreatedAtNs: archiveEdge(a).CreatedAtNs, TargetID: a.TargetID, RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence})
 	}
 	if len(e.Embedding) > 0 {

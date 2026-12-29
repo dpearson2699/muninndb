@@ -9,7 +9,9 @@ import (
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
@@ -253,7 +255,12 @@ func TestGetRankingNeighbors_BatchedIsPerIDExact(t *testing.T) {
 	}
 	v2test.SeedConflict(t, db, "batched-exact", ids[0], ring...)
 	for i := range ids {
-		if err := store.UpdateAssocWeight(ctx, ws, ids[i], ids[(i+7)%n], .05, 0); err != nil {
+		key := v2.AssociationKey{Src: ids[i], Dst: ids[(i+7)%n], RelType: codec.RelSupersedes}
+		update, err := v2.PrepareUpdateAssocWeights([]v2.AssocWeightUpdate{{AssociationKey: key, Weight: .05}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Submit(ctx, ws, update); err != nil {
 			t.Fatal(err)
 		}
 		mustWriteAssoc(t, store, ws, ids[i], ids[(i+1)%n], ringWeight(i), storage.RelRelatesTo)

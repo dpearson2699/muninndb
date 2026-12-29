@@ -3,8 +3,10 @@ package v2bridge
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"io"
 	"slices"
 	"sync"
@@ -57,13 +59,19 @@ func (s *Store) LineageReadVersion(ctx context.Context) (uint64, bool) {
 	return r.view.Stamp().Seq, true
 }
 
+var contradictionSeed = maphash.MakeSeed()
+
 func (s *Store) ContradictsWriteGen(ws [8]byte) uint64 {
 	v, err := s.Pin(context.Background(), ws)
 	if err != nil {
 		return 0
 	}
 	defer v.Close()
-	return v.Stamp().ContradictsRev
+	stamp := v.Stamp()
+	var key [24]byte
+	copy(key[:], stamp.IncarnationID[:])
+	binary.BigEndian.PutUint64(key[16:], stamp.ContradictsRev)
+	return maphash.Bytes(contradictionSeed, key[:])
 }
 
 func (s *Store) Metrics() *storage.Metrics {

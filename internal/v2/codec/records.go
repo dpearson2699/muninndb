@@ -1920,7 +1920,7 @@ func EncodeVaultRegistration(v VaultRegistration) ([]byte, error) {
 	w.fixed16(v.IncarnationID)
 	w.u64(v.Rev)
 	w.str(v.Name)
-	if v.AuthOnly {
+	if v.AuthOnly || v.ReservedBy != [16]byte{} {
 		w.fixed16(v.ReservedBy)
 	}
 	return EncodeEnvelope(KindVaultRegistration, CurrentVersion, w.buf)

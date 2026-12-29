@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -175,7 +176,10 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 		if err != nil || e.Name == "" {
 			return t.seal(r, out)
 		}
-		rec := codec.EntityRecord{Name: e.Name, Source: e.Source, State: e.State, MergedInto: e.MergedInto, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		rec := codec.EntityRecord{Name: strings.ToLower(strings.TrimSpace(e.Name)), Source: e.Source, State: e.State, MergedInto: e.MergedInto, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		if rec.Name != e.Name {
+			rec.DisplayName = e.Name
+		}
 		if rec.Source == "inline" {
 			rec.Source = ""
 		}
@@ -187,7 +191,7 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 				return err
 			}
 		}
-		return t.uniqueRows(r, out).at(prefix.EntityKey(s, e.Name))(codec.EncodeEntityRecord(rec))
+		return t.uniqueRows(r, out).at(prefix.EntityKey(s, rec.Name))(codec.EncodeEntityRecord(rec))
 	case "EntityEngramLink":
 		exists, err := t.hasMemory([8]byte(r.Vault), memoryID(f[0]))
 		if err != nil {
@@ -208,7 +212,7 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 		if !ok {
 			return t.seal(r, out)
 		}
-		return out(prefix.EntityMentionKey(s, memoryID(f[0]), e.Name), codec.EncodeMarker())
+		return out(prefix.EntityMentionKey(s, memoryID(f[0]), strings.ToLower(strings.TrimSpace(e.Name))), codec.EncodeMarker())
 	case "Relationship":
 		var rel struct {
 			Weight  float32 `msgpack:"weight"`

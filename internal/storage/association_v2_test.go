@@ -495,7 +495,7 @@ func TestAssocWeightRelocationPreservesZeroWeightLinks(t *testing.T) {
 			store := newV2Store(t)
 			ws := store.VaultPrefix("weights")
 			src, dst := storage.NewULID(), storage.NewULID()
-			seedEdge(t, store, ws, src, dst, 0)
+			seedEdge(t, store, ws, src, dst, storage.RelSupports, 0)
 			changes := []storage.AssocWeightUpdate{
 				{WS: ws, Src: src, Dst: dst, Weight: .9, CountDelta: 2},
 				{WS: ws, Src: src, Dst: dst, Weight: 0, CountDelta: 3},
@@ -531,7 +531,7 @@ func TestAssocWeightRelocationPreservesZeroWeightLinks(t *testing.T) {
 				t.Fatalf("got %d forward and %d reverse links, want one each", len(forward[src]), len(reverse))
 			}
 			for _, edge := range []storage.Association{forward[src][0], reverse[0]} {
-				if edge.Weight != .5 || edge.RelType != storage.RelSupersedes || edge.Confidence != .9 || edge.PeakWeight != .9 || edge.CoActivationCount != 10 || edge.CreatedAt.IsZero() {
+				if edge.Weight != .5 || edge.RelType != storage.RelSupports || edge.Confidence != .9 || edge.PeakWeight != .9 || edge.CoActivationCount != 10 || edge.CreatedAt.IsZero() {
 					t.Errorf("lost metadata moving a link through weight zero: %+v", edge)
 				}
 			}
@@ -544,7 +544,7 @@ func TestAssocWeightBatchContinuesFromLastAcceptedChange(t *testing.T) {
 	store := newV2Store(t)
 	ws := store.VaultPrefix("weights")
 	src, dst := storage.NewULID(), storage.NewULID()
-	seedEdge(t, store, ws, src, dst, .8)
+	seedEdge(t, store, ws, src, dst, storage.RelSupersedes, .8)
 	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{TargetID: dst, RelType: storage.RelSupports, Weight: .3}); err != nil {
 		t.Fatal(err)
 	}

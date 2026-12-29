@@ -175,7 +175,7 @@ func PrepareUpsertEntity(in InlineEntityInput) (*PreparedUpsertEntity, error) {
 		return nil, ErrInvalidRequest
 	}
 	e := normalized[0]
-	return newMutation(cmdDomain, e, len(e.Name)+len(e.EntityType), upsertEntity), nil
+	return newMutation(cmdDomain, e, e.stringBytes(), upsertEntity), nil
 }
 
 func upsertEntity(w *cmdScratch, s prefix.Scope, now int64, e InlineEntityInput) (any, error) {
@@ -211,7 +211,9 @@ func upsertEntity(w *cmdScratch, s prefix.Scope, now int64, e InlineEntityInput)
 	if e.EntityType != "" {
 		rec.EntityType = e.EntityType
 	}
-	rec.Source = e.Source
+	if e.Source != "" {
+		rec.Source = e.Source
+	}
 	rec.Confidence = max(rec.Confidence, e.Confidence)
 	rec.LastSeenNs = now
 	raw, err := codec.EncodeEntityRecord(rec)
@@ -239,7 +241,7 @@ func PrepareLinkEntity(id [16]byte, in InlineEntityInput) (*PreparedLinkEntity, 
 		return nil, ErrInvalidRequest
 	}
 	e := normalized[0]
-	return newMutation(cmdDomain, entityLink{id, e}, len(e.Name)+len(e.EntityType), func(w *cmdScratch, s prefix.Scope, now int64, l entityLink) (any, error) {
+	return newMutation(cmdDomain, entityLink{id, e}, e.stringBytes(), func(w *cmdScratch, s prefix.Scope, now int64, l entityLink) (any, error) {
 		h, ok, err := readHeaderScratch(w, s, l.id)
 		if err != nil {
 			return nil, err

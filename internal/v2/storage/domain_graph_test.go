@@ -145,9 +145,12 @@ func TestDomainAssociationUpdatesAndDecay(t *testing.T) {
 	}
 	decay := AssocDecay{HalfLife: time.Hour, MinWeight: .04}
 	e.clock.Advance(time.Hour)
-	submit(PrepareDecayAssocWeights(decay))
-	submit(PrepareDecayAssocWeights(decay))
+	first := submit(PrepareDecayAssocWeights(decay))
+	idle := submit(PrepareDecayAssocWeights(decay))
 	halfway := domainPin(t, e.store, e.full)
+	if idle.Seq != first.Seq || halfway.Stamp().Seq != first.Seq || idle.Result.(AssocDecayResult) != (AssocDecayResult{}) {
+		t.Fatalf("empty decay advanced sequence or changed edges: first=%+v idle=%+v stamp=%+v", first, idle, halfway.Stamp())
+	}
 	if rows, err := halfway.GetReverseAssociations(b, 10); err != nil || len(rows) != 2 || rows[1].Edge.Weight != .4 {
 		t.Fatal(rows, err)
 	}

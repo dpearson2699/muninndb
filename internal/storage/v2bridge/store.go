@@ -65,8 +65,11 @@ func (s *Store) Close() error {
 	return nil
 }
 
-func (s *Store) grant(id, inc [16]byte, op policy.OpClass) (policy.Grant, error) {
+func (s *Store) grant(ctx context.Context, id, inc [16]byte, op policy.OpClass) (policy.Grant, error) {
 	mode := policy.ModeFull
+	if op == policy.OpRead && storage.NoAccessCacheStampFromContext(ctx) {
+		mode = policy.ModeObserve
+	}
 	if op == policy.OpAdmin {
 		mode = policy.ModeAdmin
 	}
@@ -74,7 +77,7 @@ func (s *Store) grant(id, inc [16]byte, op policy.OpClass) (policy.Grant, error)
 }
 
 func (s *Store) catalog(ctx context.Context) (v2.View, error) {
-	g, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	g, err := s.grant(ctx, [16]byte{}, [16]byte{}, policy.OpAdmin)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +186,7 @@ func (s *Store) CreateVault(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	g, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	g, err := s.grant(ctx, [16]byte{}, [16]byte{}, policy.OpAdmin)
 	if err != nil {
 		return err
 	}
@@ -230,7 +233,7 @@ func (s *Store) resolve(ctx context.Context, ws [8]byte, op policy.OpClass, crea
 		view.Close()
 		return policy.Grant{}, v2.ErrVaultNotFound
 	}
-	return s.grant(id, inc, op)
+	return s.grant(ctx, id, inc, op)
 }
 
 func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
@@ -238,7 +241,7 @@ func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 		if snap.view == nil {
 			return nil, v2.ErrVaultNotFound
 		}
-		return v2.Retain(snap.view)
+		return v2.Retain(snap.view, storage.NoAccessCacheStampFromContext(ctx))
 	}
 	g, err := s.resolve(ctx, ws, policy.OpRead, false)
 	if err != nil {
@@ -274,7 +277,7 @@ func (s *Store) createAndSubmit(ctx context.Context, ws [8]byte, p v2.Prepared) 
 	if err != nil {
 		return v2.Commit{}, err
 	}
-	admin, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	admin, err := s.grant(ctx, [16]byte{}, [16]byte{}, policy.OpAdmin)
 	if err != nil {
 		return v2.Commit{}, err
 	}
@@ -302,7 +305,7 @@ func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared)
 	if s.backend.DatasetID() != stamp.DatasetID {
 		return v2.Commit{}, v2.ErrIncarnationMismatch
 	}
-	g, err := s.grant(stamp.VaultID, stamp.IncarnationID, policy.OpMutate)
+	g, err := s.grant(ctx, stamp.VaultID, stamp.IncarnationID, policy.OpMutate)
 	if err != nil {
 		return v2.Commit{}, err
 	}

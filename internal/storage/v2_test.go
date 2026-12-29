@@ -85,14 +85,14 @@ func writeTestEngram(t *testing.T, store *v2bridge.Store, ws [8]byte, concept, c
 	return id
 }
 
-func seedEdge(t *testing.T, store *v2bridge.Store, ws [8]byte, src, dst storage.ULID, weight float32) {
+func seedEdge(t *testing.T, store *v2bridge.Store, ws [8]byte, src, dst storage.ULID, rel storage.RelType, weight float32) {
 	t.Helper()
 	ctx := context.Background()
 	seedEndpoints(t, store, ws, src, dst)
 	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID:      dst,
 		Weight:        weight,
-		RelType:       storage.RelSupersedes,
+		RelType:       rel,
 		Confidence:    0.9,
 		CreatedAt:     time.Now().Add(-72 * time.Hour),
 		LastActivated: int32(time.Now().Add(-24 * time.Hour).Unix()),

@@ -2011,6 +2011,10 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 			outcomes[i] = envelopeResult{err: err}
 			continue
 		}
+		if env.prepared.preparedKind() == cmdDomain && len(scratch.ops) == 0 {
+			outcomes[i].commit = Commit{Ticket: env.ticket, Seq: baseRoot.seq, Result: res}
+			continue
+		}
 		if local && !scratch.localOnly() {
 			outcomes[i] = envelopeResult{err: ErrInvalidRequest}
 			continue
@@ -2073,6 +2077,14 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 
 	chunk := envelopes[:consumed]
 	if succeeded == 0 {
+		if !local && auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
+			s.failBatch(chunk, ErrNotLeader)
+			return consumed
+		}
+		if err := chunk[0].cluster.check(); err != nil {
+			s.failBatch(chunk, err)
+			return consumed
+		}
 		for i, env := range chunk {
 			_ = s.tracker.Complete(env.ticket)
 			env.done <- outcomes[i]

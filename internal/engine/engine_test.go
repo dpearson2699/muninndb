@@ -19,6 +19,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/require"
 )
 
 func testEnv(t testing.TB) (*Engine, func()) {
@@ -2501,4 +2502,37 @@ func TestRecall_ReturnsTags(t *testing.T) {
 	if top.Tags[0] != "deploy" || top.Tags[1] != "pipeline" {
 		t.Errorf("Tags = %v, want [deploy pipeline]", top.Tags)
 	}
+}
+
+func TestDeclaredContradictionsAfterVaultReplacement(t *testing.T) {
+	ctx := t.Context()
+	opts := v2.Options{Path: t.TempDir()}
+	db := v2test.Open(t, opts)
+	s := v2bridge.New(db, policy.NewManualClock(1700000000000000000))
+	for _, name := range []string{"original", "source"} {
+		ws := s.VaultPrefix(name)
+		a, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "first", Content: "yes"})
+		require.NoError(t, err)
+		b, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "second", Content: "no"})
+		require.NoError(t, err)
+		require.NoError(t, s.WriteAssociation(ctx, ws, a, b, &storage.Association{RelType: storage.RelContradicts, Weight: 1}))
+	}
+	require.NoError(t, s.Close())
+	e, store, stop := testEnvWithBackend(t, v2test.Open(t, opts))
+	defer stop()
+	ws := store.VaultPrefix("original")
+	scan := func() int { return len(e.declaredContradictionsCached(ctx, ws).Records) }
+	require.Equal(t, 1, scan())
+	before := store.ContradictsWriteGen(ws)
+	require.NoError(t, e.DeleteVault(ctx, "original"))
+	require.NoError(t, store.CreateVault(ctx, "original"))
+	if got := scan(); got != 0 {
+		t.Errorf("recreated vault has %d stale contradictions", got)
+	}
+	if store.ContradictsWriteGen(ws) == before {
+		t.Error("reused contradiction generation")
+	}
+	require.NoError(t, store.RenameVault(ctx, "original", "empty"))
+	require.NoError(t, e.RenameVault(ctx, "source", "original"))
+	require.Equal(t, 1, scan())
 }

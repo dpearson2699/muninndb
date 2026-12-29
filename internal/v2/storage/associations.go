@@ -209,9 +209,6 @@ func (moves weightMoves) write(w *cmdScratch, s prefix.Scope, k AssociationKey, 
 }
 
 func preferWeightTarget(candidate, current codec.AssocEdge) bool {
-	if candidate.RelType == codec.RelSupersedes || current.RelType == codec.RelSupersedes {
-		return current.RelType == codec.RelSupersedes
-	}
 	return max(candidate.LastActivatedAtNs, candidate.CreatedAtNs) > max(current.LastActivatedAtNs, current.CreatedAtNs)
 }
 
@@ -255,6 +252,9 @@ func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeig
 					candidate, err := codec.DecodeAssocEdge(row.Value)
 					if err != nil {
 						return nil, err
+					}
+					if candidate.RelType == codec.RelSupersedes {
+						continue
 					}
 					if !found || preferWeightTarget(candidate, edge) {
 						edge = candidate
@@ -404,7 +404,8 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		}
 		peak := max(e.PeakWeight, e.Weight)
 		ceiling := float32(float64(peak) * math.Exp2(-elapsed/float64(p.HalfLife)))
-		if ceiling >= old {
+		const decayWriteEpsilon = 0.001
+		if float64(old-ceiling) < decayWriteEpsilon {
 			continue
 		}
 		days := max(1., elapsed/float64(24*time.Hour))
