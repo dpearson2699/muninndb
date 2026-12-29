@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 
@@ -182,61 +183,144 @@ func TestServerWiresVaultCountsIntoTheCluster(t *testing.T) {
 }
 
 func TestWireApplierToStore_SerializesEvolveRepairWithReplicatedDelete(t *testing.T) {
-	ctx := context.Background()
-	store, db := wiringOpen(t, t.TempDir())
-	defer store.Close()
+	newFixture := func(t *testing.T) (*storage.PebbleStore, *replication.Applier, [8]byte, storage.ULID, []byte) {
+		t.Helper()
+		ctx := context.Background()
+		store, db := wiringOpen(t, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
 
-	ws := store.VaultPrefix("repair-wire")
-	if err := store.WriteVaultName(ws, "repair-wire"); err != nil {
-		t.Fatal(err)
-	}
-	id, err := store.WriteEngram(ctx, ws, &storage.Engram{
-		Concept: "wired-target",
-		Content: "target engram for applier serialization",
-	})
-	if err != nil {
-		t.Fatal(err)
+		ws := store.VaultPrefix("repair-wire")
+		if err := store.WriteVaultName(ws, "repair-wire"); err != nil {
+			t.Fatal(err)
+		}
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{
+			Concept: "wired-target",
+			Content: "target engram for applier serialization",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		delBatch := db.NewBatch()
+		if err := delBatch.Delete(keys.EngramKey(ws, id), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := delBatch.Delete(keys.MetaKey(ws, id), nil); err != nil {
+			t.Fatal(err)
+		}
+		repr := append([]byte(nil), delBatch.Repr()...)
+		delBatch.Close()
+
+		applier := replication.NewApplier(db)
+		wireApplierToStore(applier, store)
+		return store, applier, ws, id, repr
 	}
 
-	delBatch := db.NewBatch()
-	if err := delBatch.Delete(keys.EngramKey(ws, id), nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := delBatch.Delete(keys.MetaKey(ws, id), nil); err != nil {
-		t.Fatal(err)
-	}
-	repr := append([]byte(nil), delBatch.Repr()...)
-	delBatch.Close()
+	t.Run("replicated delete before lock aborts repair at reread", func(t *testing.T) {
+		ctx := context.Background()
+		store, applier, ws, id, repr := newFixture(t)
 
-	applier := replication.NewApplier(db)
-	wireApplierToStore(applier, store)
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, gotID storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommit" && gotID == id {
+				close(paused)
+				<-resume
+			}
+		})
+		defer restore()
 
-	paused := make(chan struct{})
-	resume := make(chan struct{})
-	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, gotID storage.ULID) {
-		if op == "RepairEvolveEntityCarry:beforeCommit" && gotID == id {
-			close(paused)
-			<-resume
+		errCh := make(chan error, 1)
+		go func() {
+			_, rErr := store.RepairEvolveEntityCarry(ctx, ws, id, []string{"Alice"}, nil, 0x08)
+			errCh <- rErr
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			close(resume)
+			t.Fatal("repair did not reach beforeCommit hook")
+		}
+		if err := applier.Apply(replication.ReplicationEntry{Seq: 1, Op: replication.OpBatch, Value: repr}); err != nil {
+			close(resume)
+			t.Fatalf("applier.Apply: %v", err)
+		}
+		close(resume)
+		if err := <-errCh; err != nil {
+			t.Fatalf("RepairEvolveEntityCarry: %v", err)
+		}
+		if _, err := store.GetEngramUncached(ctx, ws, id); err == nil {
+			t.Fatal("wireApplierToStore did not prevent paused repair from resurrecting replicated hard delete")
 		}
 	})
-	defer restore()
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, rErr := store.RepairEvolveEntityCarry(ctx, ws, id, []string{"Alice"}, nil, 0x08)
-		errCh <- rErr
-	}()
+	t.Run("replicated delete after validation waits on ApplyGuard mutual exclusion", func(t *testing.T) {
+		ctx := context.Background()
+		store, applier, ws, id, repr := newFixture(t)
 
-	<-paused
-	if err := applier.Apply(replication.ReplicationEntry{Seq: 1, Op: replication.OpBatch, Value: repr}); err != nil {
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, gotID storage.ULID) {
+			if op == "RepairEvolveEntityCarry:beforeCommitLocked" && gotID == id {
+				close(paused)
+				<-resume
+			}
+		})
+		defer restore()
+
+		repairErrCh := make(chan error, 1)
+		go func() {
+			_, rErr := store.RepairEvolveEntityCarry(ctx, ws, id, []string{"Alice"}, nil, 0x08)
+			repairErrCh <- rErr
+		}()
+
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			close(resume)
+			t.Fatal("repair did not reach beforeCommitLocked hook")
+		}
+
+		applyErrCh := make(chan error, 1)
+		go func() {
+			applyErrCh <- applier.Apply(replication.ReplicationEntry{Seq: 1, Op: replication.OpBatch, Value: repr})
+		}()
+
+		bypassed := false
+		var applyErr error
+		select {
+		case applyErr = <-applyErrCh:
+			bypassed = true
+		case <-time.After(75 * time.Millisecond):
+		}
+
 		close(resume)
-		t.Fatalf("applier.Apply: %v", err)
-	}
-	close(resume)
-	if err := <-errCh; err != nil {
-		t.Fatalf("RepairEvolveEntityCarry: %v", err)
-	}
-	if _, err := store.GetEngramUncached(ctx, ws, id); err == nil {
-		t.Fatal("wireApplierToStore did not prevent paused repair from resurrecting replicated hard delete")
-	}
+
+		select {
+		case err := <-repairErrCh:
+			if err != nil {
+				t.Fatalf("RepairEvolveEntityCarry: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("RepairEvolveEntityCarry did not finish after resume")
+		}
+
+		if !bypassed {
+			select {
+			case applyErr = <-applyErrCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("applier.Apply did not finish after repair released ApplyGuard")
+			}
+		}
+		if applyErr != nil {
+			t.Fatalf("applier.Apply: %v", applyErr)
+		}
+		if bypassed {
+			t.Error("applier.Apply completed while repair held applierMu after final validation: ApplyGuard mutual exclusion is missing")
+		}
+		if _, err := store.GetEngramUncached(ctx, ws, id); err == nil {
+			t.Fatal("repair committed after unguarded replicated hard delete and resurrected the deleted engram")
+		}
+	})
 }

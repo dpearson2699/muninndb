@@ -188,6 +188,8 @@ func (ps *PebbleStore) writeEntityRecord(ctx context.Context, dst pebble.Writer,
 	return dst.Set(key, val, pebble.NoSync)
 }
 
+var ErrCorruptEntityRecord = errors.New("corrupt entity record")
+
 // GetEntityRecord reads a vault's entity record by name. Returns nil, nil if
 // the vault has no record for that name — including when another vault does.
 func (ps *PebbleStore) GetEntityRecord(ctx context.Context, ws [8]byte, name string) (*EntityRecord, error) {
@@ -206,7 +208,7 @@ func (ps *PebbleStore) GetEntityRecord(ctx context.Context, ws [8]byte, name str
 	}
 	var record EntityRecord
 	if err := msgpack.Unmarshal(val, &record); err != nil {
-		return nil, fmt.Errorf("decode entity record: %w", err)
+		return nil, fmt.Errorf("%w: decode entity record: %w", ErrCorruptEntityRecord, err)
 	}
 	return &record, nil
 }
@@ -365,6 +367,9 @@ func (ps *PebbleStore) ScanEntityEngrams(ctx context.Context, entityName string,
 // Uses the EntityEngramLinkPrefix (0x20|ws|engramID) as the scan prefix;
 // the value stored at each key is the raw entity name string.
 func (ps *PebbleStore) ScanEngramEntities(ctx context.Context, ws [8]byte, engramID ULID, fn func(entityName string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	prefix := keys.EntityEngramLinkPrefix(ws, [16]byte(engramID))
 	upperBound := make([]byte, len(prefix))
 	copy(upperBound, prefix)
@@ -409,7 +414,7 @@ func (ps *PebbleStore) ScanEngramEntities(ctx context.Context, ws [8]byte, engra
 	if err := errors.Join(iterErr, closeErr); err != nil {
 		return fmt.Errorf("scan engram entities: iter: %w", err)
 	}
-	return nil
+	return ctx.Err()
 }
 
 // coOccurrenceRecord is the msgpack value stored at each 0x24 co-occurrence key.
@@ -557,6 +562,9 @@ func (ps *PebbleStore) ScanEngramRelationshipsStrict(ctx context.Context, ws [8]
 }
 
 func (ps *PebbleStore) scanEngramRelationships(ctx context.Context, ws [8]byte, engramID ULID, strictDecode bool, fn func(record RelationshipRecord) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	prefix := keys.RelationshipEngramPrefix(ws, [16]byte(engramID))
 	rawIter, err := PrefixIterator(ps.db, prefix)
 	if err != nil {
@@ -595,7 +603,7 @@ func (ps *PebbleStore) scanEngramRelationships(ctx context.Context, ws [8]byte, 
 	if err := errors.Join(iterErr, closeErr); err != nil {
 		return fmt.Errorf("scan engram relationships: iter: %w", err)
 	}
-	return nil
+	return ctx.Err()
 }
 
 // ScanEntityRelationships returns all relationship records where entityName appears

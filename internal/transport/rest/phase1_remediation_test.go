@@ -94,6 +94,24 @@ func newRealRESTEnv(t *testing.T, publicDefault bool) *realRESTEnv {
 	}
 }
 
+type flushHookResponseWriter struct {
+	http.ResponseWriter
+	onFlush func()
+}
+
+func (f *flushHookResponseWriter) Flush() {
+	if fl, ok := f.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+	if f.onFlush != nil {
+		f.onFlush()
+	}
+}
+
+func (f *flushHookResponseWriter) Unwrap() http.ResponseWriter {
+	return f.ResponseWriter
+}
+
 func extractSSEErrorData(t *testing.T, body string) (string, map[string]string) {
 	t.Helper()
 	lines := strings.Split(body, "\n")
@@ -292,6 +310,175 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 					}
 				case <-time.After(2 * time.Second):
 					t.Fatal("RevokeAdminSession did not finish after releasing replicator")
+				}
+			})
+		}
+	})
+
+	t.Run("logout during CancelByPrincipal unlock-to-cancel window never emits shutdown", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			keepalive time.Duration
+			mode      string
+		}{
+			{name: "notification check", keepalive: time.Minute, mode: "notify"},
+			{name: "keepalive check", keepalive: 10 * time.Millisecond, mode: "keepalive"},
+			{name: "mid-batch entry 2 check after entry 1", keepalive: time.Minute, mode: "mid_batch"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newRealRESTEnv(t, false)
+				coord := newTestCoordinator(t)
+				env.srv.SetCoordinator(coord)
+				env.srv.sseKeepalive = tc.keepalive
+
+				tok, err := auth.NewSessionToken("admin", env.secret)
+				if err != nil {
+					t.Fatalf("NewSessionToken: %v", err)
+				}
+				wantPrincipal := auth.AdminSessionPrincipal(tok)
+
+				paused := make(chan struct{})
+				release := make(chan struct{})
+				var pauseOnce sync.Once
+				restoreHook := stream.SetCancelByPrincipalBeforeCancelHookForTesting(func(principalKey, reason string) {
+					if principalKey == wantPrincipal && reason == "logout" {
+						pauseOnce.Do(func() { close(paused) })
+						<-release
+					}
+				})
+				var releaseOnce sync.Once
+				releaseCancel := func() { releaseOnce.Do(func() { close(release) }) }
+				defer func() {
+					releaseCancel()
+					restoreHook()
+				}()
+
+				revokeDone := make(chan error, 1)
+				startRevoke := func() {
+					go func() {
+						_, ok, revErr := env.authStore.RevokeAdminSession(tok, env.secret)
+						if revErr != nil {
+							revokeDone <- revErr
+							return
+						}
+						if !ok {
+							revokeDone <- fmt.Errorf("RevokeAdminSession returned ok=false")
+							return
+						}
+						revokeDone <- nil
+					}()
+				}
+
+				var handler http.Handler = env.srv.Handler()
+				if tc.mode == "mid_batch" || tc.mode == "keepalive" {
+					base := handler
+					var flushCount atomic.Int32
+					handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						fw := &flushHookResponseWriter{
+							ResponseWriter: w,
+							onFlush: func() {
+								if flushCount.Add(1) == 2 {
+									startRevoke()
+									select {
+									case <-paused:
+									case <-time.After(5 * time.Second):
+									}
+								}
+							},
+						}
+						base.ServeHTTP(fw, r)
+					})
+				}
+
+				ts := httptest.NewServer(handler)
+				defer ts.Close()
+
+				if tc.mode == "mid_batch" {
+					if _, err := coord.RepLog().Append(replication.OpSet, []byte("mid-batch-entry-1"), []byte("v1")); err != nil {
+						t.Fatalf("RepLog.Append 1: %v", err)
+					}
+				}
+
+				req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
+				req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+				resp, err := ts.Client().Do(req)
+				if err != nil {
+					t.Fatalf("GET /api/admin/cluster/events: %v", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+
+				done := make(chan string, 1)
+				go func() {
+					sc := bufio.NewScanner(resp.Body)
+					var out strings.Builder
+					for sc.Scan() {
+						out.WriteString(sc.Text())
+						out.WriteByte('\n')
+					}
+					done <- out.String()
+				}()
+
+				switch tc.mode {
+				case "notify":
+					startRevoke()
+					select {
+					case <-paused:
+					case <-time.After(5 * time.Second):
+						t.Fatal("CancelByPrincipal did not pause before context cancellation")
+					}
+					if _, err := coord.RepLog().Append(replication.OpSet, []byte("unlock-window-entry"), []byte("v")); err != nil {
+						t.Fatalf("RepLog.Append: %v", err)
+					}
+				case "keepalive":
+					select {
+					case <-paused:
+					case <-time.After(5 * time.Second):
+						t.Fatal("CancelByPrincipal did not pause before context cancellation")
+					}
+				case "mid_batch":
+					if _, err := coord.RepLog().Append(replication.OpSet, []byte("mid-batch-entry-2"), []byte("v2")); err != nil {
+						t.Fatalf("RepLog.Append 2: %v", err)
+					}
+				}
+
+				select {
+				case body := <-done:
+					if strings.Contains(body, "event: shutdown") {
+						t.Fatalf("logout during unlock-to-cancel window emitted shutdown frame: %q", body)
+					}
+					if tc.mode == "notify" && strings.Contains(body, "unlock-window-entry") {
+						t.Fatalf("post-logout entry leaked: %q", body)
+					}
+					if tc.mode == "mid_batch" {
+						if !strings.Contains(body, "mid-batch-entry-1") {
+							t.Fatalf("expected entry 1 before logout, got %q", body)
+						}
+						if strings.Contains(body, "mid-batch-entry-2") {
+							t.Fatalf("entry 2 leaked after logout: %q", body)
+						}
+					}
+					raw, parsed := extractSSEErrorData(t, body)
+					if raw != wantLogoutWire {
+						t.Fatalf("unlock-to-cancel logout SSE payload = %s, want %s", raw, wantLogoutWire)
+					}
+					if parsed["reason"] != "logout" {
+						t.Fatalf("unexpected logout payload: %s", raw)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("/api/admin/cluster/events did not close during CancelByPrincipal unlock-to-cancel window")
+				}
+
+				releaseCancel()
+				select {
+				case err := <-revokeDone:
+					if err != nil {
+						t.Fatalf("RevokeAdminSession: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("RevokeAdminSession did not finish after releasing cancel hook")
 				}
 			})
 		}

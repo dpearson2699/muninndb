@@ -1644,11 +1644,11 @@ func (e *Engine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadRespo
 	if err := e.store.ScanEngramEntities(ctx, wsPrefix, id, func(name string) error {
 		rec, err := e.store.GetEntityRecord(ctx, wsPrefix, name)
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if errors.Is(err, storage.ErrCorruptEntityRecord) {
+				entities = append(entities, mbp.InlineEntity{Name: name})
+				return nil
 			}
-			entities = append(entities, mbp.InlineEntity{Name: name})
-			return nil
+			return err
 		}
 		if rec == nil {
 			entities = append(entities, mbp.InlineEntity{Name: name})

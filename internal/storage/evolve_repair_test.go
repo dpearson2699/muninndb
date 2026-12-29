@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -219,4 +221,167 @@ func TestRepairEvolveEntityCarry_MidIteratorErrorOnEntityCheckAndPredecessorScan
 		return nil
 	})
 	require.Error(t, err, "strict scan must abort on malformed relationship row")
+}
+
+func TestScanEngramEntitiesAndRelationships_EmptyScanChecksCanceledContext(t *testing.T) {
+	store := openTestStore(t)
+	ws := store.VaultPrefix("empty-canceled-scan")
+	id := NewULID()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := store.ScanEngramEntities(canceledCtx, ws, id, func(string) error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+
+	err = store.ScanEngramRelationships(canceledCtx, ws, id, func(RelationshipRecord) error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+
+	err = store.ScanEngramRelationshipsStrict(canceledCtx, ws, id, func(RelationshipRecord) error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestRepairEvolveEntityCarry_AtomicLedgerCapAndConcurrentWriters(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	ws := store.VaultPrefix("repair-ledger-cap-race")
+	require.NoError(t, store.WriteVaultName(ws, "repair-ledger-cap-race"))
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("60 entities deduplicated and co-occurrence capped at 50", func(t *testing.T) {
+		succID := NewULID()
+		_, err := store.WriteEngram(ctx, ws, &Engram{
+			ID:         succID,
+			Concept:    "wide-successor",
+			Content:    "many entities",
+			Confidence: 1.0,
+			Stability:  30.0,
+			State:      StateActive,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+			LastAccess: now,
+		})
+		require.NoError(t, err)
+
+		names := make([]string, 0, 62)
+		for i := 0; i < 60; i++ {
+			name := fmt.Sprintf("Entity-%02d", i)
+			require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+				Name:       name,
+				Type:       "concept",
+				Confidence: 1.0,
+			}, "inline"))
+			names = append(names, name)
+		}
+		names = append(names, "entity-00", "ENTITY-01")
+
+		did, err := store.RepairEvolveEntityCarry(ctx, ws, succID, names, nil, digestEntitiesFlag)
+		require.NoError(t, err)
+		require.True(t, did)
+
+		for i := 0; i < 60; i++ {
+			rec, rErr := store.GetEntityRecord(ctx, ws, fmt.Sprintf("Entity-%02d", i))
+			require.NoError(t, rErr)
+			require.NotNil(t, rec)
+			require.Equal(t, int32(2), rec.MentionCount, "entity %d must increment exactly once", i)
+		}
+
+		pairCount := 0
+		require.NoError(t, store.ScanEntityClusters(ctx, ws, 1, func(_, _ string, count int) error {
+			require.Equal(t, 1, count)
+			pairCount++
+			return nil
+		}))
+		require.Equal(t, 50*49/2, pairCount, "co-occurrence funding must cap at 50 unique entities")
+	})
+
+	t.Run("concurrent repair and entity writers preserve exact ledger counts without deadlock", func(t *testing.T) {
+		wsRace := store.VaultPrefix("repair-ledger-concurrent")
+		require.NoError(t, store.WriteVaultName(wsRace, "repair-ledger-concurrent"))
+		for _, name := range []string{"Alpha", "Beta", "Gamma"} {
+			require.NoError(t, store.UpsertEntityRecord(ctx, wsRace, EntityRecord{
+				Name:       name,
+				Type:       "concept",
+				Confidence: 1.0,
+			}, "inline"))
+		}
+
+		const repairs = 12
+		succIDs := make([]ULID, repairs)
+		for i := 0; i < repairs; i++ {
+			id := NewULID()
+			_, err := store.WriteEngram(ctx, wsRace, &Engram{
+				ID:         id,
+				Concept:    fmt.Sprintf("succ-%d", i),
+				Content:    "concurrent target",
+				Confidence: 1.0,
+				Stability:  30.0,
+				State:      StateActive,
+				CreatedAt:  now,
+				UpdatedAt:  now,
+				LastAccess: now,
+			})
+			require.NoError(t, err)
+			succIDs[i] = id
+		}
+
+		const directIncs = 20
+		var wg sync.WaitGroup
+		errCh := make(chan error, repairs+2)
+		for i := 0; i < repairs; i++ {
+			id := succIDs[i]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				did, err := store.RepairEvolveEntityCarry(ctx, wsRace, id, []string{"Alpha", "Beta", "Gamma"}, nil, digestEntitiesFlag)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if !did {
+					errCh <- fmt.Errorf("expected repair to commit for %s", id)
+				}
+			}()
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < directIncs; i++ {
+				for _, name := range []string{"Gamma", "Alpha", "Beta"} {
+					if err := store.IncrementEntityMentionCount(ctx, wsRace, name); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < directIncs; i++ {
+				if err := store.IncrementEntityCoOccurrence(ctx, wsRace, "Alpha", "Beta"); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+
+		for _, name := range []string{"Alpha", "Beta", "Gamma"} {
+			rec, err := store.GetEntityRecord(ctx, wsRace, name)
+			require.NoError(t, err)
+			require.Equal(t, int32(1+repairs+directIncs), rec.MentionCount, "exact mention count conservation for %s", name)
+		}
+		alphaBeta := 0
+		require.NoError(t, store.ScanEntityClusters(ctx, wsRace, 1, func(a, b string, count int) error {
+			if (a == "Alpha" && b == "Beta") || (a == "Beta" && b == "Alpha") {
+				alphaBeta = count
+			}
+			return nil
+		}))
+		require.Equal(t, repairs+directIncs, alphaBeta, "exact co-occurrence count conservation for Alpha/Beta")
+	})
 }

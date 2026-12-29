@@ -166,4 +166,52 @@ func TestRegistry_AuthRevocationAndPrincipalCancel(t *testing.T) {
 		t.Fatal("h3 should not be cancelled")
 	default:
 	}
+
+	h4, err := reg.Register(context.Background(), StreamMeta{Kind: KindRESTClusterEvents, PrincipalKey: "session-window"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h4.Close()
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	restore := SetCancelByPrincipalBeforeCancelHookForTesting(func(principalKey, reason string) {
+		if principalKey == "session-window" && reason == "logout" {
+			close(paused)
+			<-release
+		}
+	})
+	defer restore()
+
+	cancelDone := make(chan int, 1)
+	go func() {
+		cancelDone <- reg.CancelByPrincipal("session-window", "logout")
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("CancelByPrincipal did not reach before-cancel hook")
+	}
+
+	checkErr := h4.CheckAuth()
+	if !errors.Is(checkErr, ErrAuthRevoked) {
+		close(release)
+		t.Fatalf("CheckAuth during unlock-to-cancel window = %v, want ErrAuthRevoked", checkErr)
+	}
+	var revTyped *AuthRevokedError
+	if !errors.As(checkErr, &revTyped) || revTyped.Reason != "logout" {
+		close(release)
+		t.Fatalf("CheckAuth during unlock-to-cancel window = %#v, want AuthRevokedError{Reason: logout}", checkErr)
+	}
+	if _, resErr := h4.Reserve(context.Background(), 64); !errors.Is(resErr, ErrAuthRevoked) {
+		close(release)
+		t.Fatalf("Reserve during unlock-to-cancel window = %v, want ErrAuthRevoked", resErr)
+	}
+
+	close(release)
+	if n := <-cancelDone; n != 1 {
+		t.Fatalf("CancelByPrincipal = %d, want 1", n)
+	}
 }

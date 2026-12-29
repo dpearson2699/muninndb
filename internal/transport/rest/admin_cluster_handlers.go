@@ -375,6 +375,15 @@ func classifyClusterEventsAuthErr(err error) error {
 	}
 }
 
+func isClusterEventsAuthReason(reason string) bool {
+	switch reason {
+	case "logout", "session_expired", "session_invalid", "auth_revoked", "api_key_revoked", "capability_revoked", "vault_retired":
+		return true
+	default:
+		return false
+	}
+}
+
 func clusterEventsAuthErrorPayload(handle *stream.Handle, err error) clusterEventErrorPayload {
 	var revTyped *stream.AuthRevokedError
 	reason := handle.CloseReason()
@@ -492,13 +501,21 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 		if r.Context().Err() != nil {
 			return
 		}
-		if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(ctx), stream.ErrAuthRevoked) {
-			payload, _ := json.Marshal(clusterEventsAuthErrorPayload(handle, err))
+		closeErr := handle.CloseErr()
+		reason := handle.CloseReason()
+		if errors.Is(err, stream.ErrAuthRevoked) ||
+			errors.Is(closeErr, stream.ErrAuthRevoked) ||
+			errors.Is(context.Cause(ctx), stream.ErrAuthRevoked) ||
+			isClusterEventsAuthReason(reason) {
+			authErr := err
+			if !errors.Is(authErr, stream.ErrAuthRevoked) && errors.Is(closeErr, stream.ErrAuthRevoked) {
+				authErr = closeErr
+			}
+			payload, _ := json.Marshal(clusterEventsAuthErrorPayload(handle, authErr))
 			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
 			flusher.Flush()
 			return
 		}
-		reason := handle.CloseReason()
 		if reason != "" && reason != "closed" {
 			_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
 			flusher.Flush()

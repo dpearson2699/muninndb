@@ -205,6 +205,7 @@ func (r *Registry) SealAndCancel(reason string) int {
 		if !h.closed {
 			h.closed = true
 			h.closeReason = reason
+			h.closeErr = cause
 			toCancel = append(toCancel, h)
 		}
 	}
@@ -217,6 +218,17 @@ func (r *Registry) SealAndCancel(reason string) int {
 	return len(toCancel)
 }
 
+var cancelByPrincipalBeforeCancelHook atomic.Pointer[func(principalKey, reason string)]
+
+func SetCancelByPrincipalBeforeCancelHookForTesting(fn func(principalKey, reason string)) func() {
+	if fn == nil {
+		cancelByPrincipalBeforeCancelHook.Store(nil)
+		return func() {}
+	}
+	cancelByPrincipalBeforeCancelHook.Store(&fn)
+	return func() { cancelByPrincipalBeforeCancelHook.Store(nil) }
+}
+
 func (r *Registry) CancelByPrincipal(principalKey, reason string) int {
 	if principalKey == "" {
 		return 0
@@ -224,7 +236,7 @@ func (r *Registry) CancelByPrincipal(principalKey, reason string) int {
 	if reason == "" {
 		reason = "auth_revoked"
 	}
-	cause := fmt.Errorf("%w: %s", ErrAuthRevoked, reason)
+	cause := AuthRevokedWithReason(reason, nil)
 
 	r.mu.Lock()
 	var toCancel []*Handle
@@ -232,6 +244,7 @@ func (r *Registry) CancelByPrincipal(principalKey, reason string) int {
 		if h.meta.PrincipalKey == principalKey && !h.closed {
 			h.closed = true
 			h.closeReason = reason
+			h.closeErr = cause
 			toCancel = append(toCancel, h)
 		}
 	}
@@ -239,6 +252,12 @@ func (r *Registry) CancelByPrincipal(principalKey, reason string) int {
 		r.broadcastLocked()
 	}
 	r.mu.Unlock()
+
+	if len(toCancel) > 0 {
+		if hook := cancelByPrincipalBeforeCancelHook.Load(); hook != nil {
+			(*hook)(principalKey, reason)
+		}
+	}
 
 	for _, h := range toCancel {
 		h.cancel(cause)
@@ -258,6 +277,7 @@ func (r *Registry) CancelByKind(kind Kind, reason string) int {
 		if h.meta.Kind == kind && !h.closed {
 			h.closed = true
 			h.closeReason = reason
+			h.closeErr = cause
 			toCancel = append(toCancel, h)
 		}
 	}
@@ -307,6 +327,7 @@ type Handle struct {
 
 	closed        bool
 	closeReason   string
+	closeErr      error
 	reservedItems int
 	reservedBytes int64
 	permits       map[*Permit]struct{}
@@ -325,12 +346,26 @@ func (h *Handle) CloseReason() string {
 	return reason
 }
 
-func (h *Handle) Closed() bool {
+func (h *Handle) CloseErr() error {
+	_, err := h.closeState()
+	return err
+}
+
+func (h *Handle) closeState() (bool, error) {
 	r := h.registry
 	r.mu.Lock()
-	c := h.closed || r.sealed
+	closed := h.closed || r.sealed
+	cause := h.closeErr
+	if cause == nil && r.sealed {
+		cause = fmt.Errorf("%w: %s", ErrRegistrySealed, r.sealReason)
+	}
 	r.mu.Unlock()
-	return c
+	return closed, cause
+}
+
+func (h *Handle) Closed() bool {
+	closed, _ := h.closeState()
+	return closed
 }
 
 func (h *Handle) ReservedItems() int {
@@ -350,7 +385,10 @@ func (h *Handle) ReservedBytes() int64 {
 }
 
 func (h *Handle) CheckAuth() error {
-	if h.Closed() {
+	if closed, closeErr := h.closeState(); closed {
+		if closeErr != nil {
+			return closeErr
+		}
 		if cause := context.Cause(h.ctx); cause != nil {
 			return cause
 		}
@@ -389,6 +427,7 @@ func (h *Handle) cancelWithCause(reason string, cause error) {
 	if !already {
 		h.closed = true
 		h.closeReason = reason
+		h.closeErr = cause
 		r.broadcastLocked()
 	}
 	r.mu.Unlock()
@@ -407,6 +446,9 @@ func (h *Handle) Close() {
 		h.closed = true
 		if h.closeReason == "" {
 			h.closeReason = "closed"
+		}
+		if h.closeErr == nil {
+			h.closeErr = ErrStreamClosed
 		}
 	}
 	for p := range h.permits {
@@ -485,8 +527,12 @@ func (h *Handle) Reserve(ctx context.Context, estimatedBytes int64) (*Permit, er
 			return nil, fmt.Errorf("%w: %s", ErrRegistrySealed, reason)
 		}
 		if h.closed {
+			cause := h.closeErr
 			reason := h.closeReason
 			r.mu.Unlock()
+			if cause != nil {
+				return nil, cause
+			}
 			return nil, fmt.Errorf("%w: %s", ErrStreamClosed, reason)
 		}
 
@@ -525,6 +571,9 @@ func (h *Handle) Reserve(ctx context.Context, estimatedBytes int64) (*Permit, er
 			return nil, ctx.Err()
 		case <-h.ctx.Done():
 			if err := context.Cause(h.ctx); err != nil {
+				return nil, err
+			}
+			if err := h.CloseErr(); err != nil {
 				return nil, err
 			}
 			return nil, ErrStreamClosed

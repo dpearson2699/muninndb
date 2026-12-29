@@ -6,11 +6,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/stretchr/testify/require"
 
 	"github.com/scrypster/muninndb/internal/auth"
@@ -1235,6 +1239,49 @@ func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(
 		succID := simulateStrippedEvolve(t, leaderEng, ws, oldULID, "Ada refined Engine")
 		require.Positive(t, syncLog())
 
+		for _, rawKey := range [][]byte{
+			keys.EntityKey(ws, keys.EntityNameHash("Ada")),
+			keys.EntityKey(ws, keys.EntityNameHash("Engine")),
+		} {
+			val, closer, gErr := leaderDB.Get(rawKey)
+			require.NoError(t, gErr)
+			cloned := bytes.Clone(val)
+			require.NoError(t, closer.Close())
+			require.NoError(t, followerDB.Set(rawKey, cloned, pebble.NoSync))
+		}
+		hashAda := keys.EntityNameHash("Ada")
+		hashEng := keys.EntityNameHash("Engine")
+		var coKey []byte
+		if bytes.Compare(hashAda[:], hashEng[:]) <= 0 {
+			coKey = keys.CoOccurrenceKey(ws, hashAda, hashEng)
+		} else {
+			coKey = keys.CoOccurrenceKey(ws, hashEng, hashAda)
+		}
+		coVal, coCloser, err := leaderDB.Get(coKey)
+		require.NoError(t, err)
+		coCloned := bytes.Clone(coVal)
+		require.NoError(t, coCloser.Close())
+		require.NoError(t, followerDB.Set(coKey, coCloned, pebble.NoSync))
+
+		for _, node := range []struct {
+			name string
+			eng  *Engine
+		}{
+			{name: "leader", eng: leaderEng},
+			{name: "follower", eng: followerEng},
+		} {
+			for _, entName := range []string{"Ada", "Engine"} {
+				tl, tlErr := node.eng.GetEntityTimeline(ctx, "test", entName, 10)
+				require.NoError(t, tlErr, "%s pre-repair timeline %s", node.name, entName)
+				require.Equal(t, 1, tl.MentionCount, "%s pre-repair mention count %s", node.name, entName)
+				require.Zero(t, tl.Count, "%s pre-repair live timeline count %s", node.name, entName)
+			}
+			require.Equal(t, 1, coOccurrenceCount(t, node.eng, ws, "Ada", "Engine"), "%s pre-repair co-occurrence", node.name)
+			clusters, clErr := node.eng.GetEntityClusters(ctx, "test", 2, 10)
+			require.NoError(t, clErr, "%s pre-repair clusters", node.name)
+			require.Empty(t, clusters, "%s pre-repair clusters(min_count=2)", node.name)
+		}
+
 		select {
 		case <-followerEng.evolveRepairDone:
 		case <-time.After(5 * time.Second):
@@ -1246,13 +1293,59 @@ func TestEvolveEntityLinkRepair_ReplicatedHardDeleteAndVaultClearDoNotResurrect(
 		require.NoError(t, err)
 		require.Equal(t, uint8(0), mark, "follower must not set local 0x2B watermark")
 
+		seqBeforeRepair := syncedSeq
 		leaderEng.repairEvolveVault(ctx, "test")
+		repairEntries, err := leaderLog.ReadSince(seqBeforeRepair, 1000)
+		require.NoError(t, err)
+		require.NotEmpty(t, repairEntries)
 		require.Positive(t, syncLog())
 		require.ElementsMatch(t, []string{"Ada", "Engine"}, engramEntities(t, followerEng, ws, succID))
 		require.Len(t, engramRelationships(t, followerEng, ws, succID), 2)
 		mark, err = followerStore.GetEvolveRepairMark(ctx, ws)
 		require.NoError(t, err)
 		require.Equal(t, evolveRepairVersion, mark, "leader repair watermark must replicate to follower")
+
+		assertBothNodesCounted := func(phase string) {
+			t.Helper()
+			for _, node := range []struct {
+				name string
+				eng  *Engine
+			}{
+				{name: "leader", eng: leaderEng},
+				{name: "follower", eng: followerEng},
+			} {
+				for _, entName := range []string{"Ada", "Engine"} {
+					rec, rErr := node.eng.store.GetEntityRecord(ctx, ws, entName)
+					require.NoError(t, rErr, "%s %s entity record %s", phase, node.name, entName)
+					require.NotNil(t, rec, "%s %s entity record %s", phase, node.name, entName)
+					require.Equal(t, int32(2), rec.MentionCount, "%s %s mention count %s", phase, node.name, entName)
+
+					tl, tlErr := node.eng.GetEntityTimeline(ctx, "test", entName, 10)
+					require.NoError(t, tlErr, "%s %s timeline %s", phase, node.name, entName)
+					require.Equal(t, 2, tl.MentionCount, "%s %s timeline mention count %s", phase, node.name, entName)
+					require.Equal(t, 1, tl.Count, "%s %s live timeline entries %s", phase, node.name, entName)
+					require.Equal(t, succID.String(), tl.Entries[0].EngramID)
+				}
+				require.Equal(t, 2, coOccurrenceCount(t, node.eng, ws, "Ada", "Engine"), "%s %s co-occurrence", phase, node.name)
+				clusters, clErr := node.eng.GetEntityClusters(ctx, "test", 2, 10)
+				require.NoError(t, clErr, "%s %s clusters", phase, node.name)
+				require.Len(t, clusters, 1, "%s %s clusters(min_count=2)", phase, node.name)
+				require.Equal(t, 2, clusters[0].Count, "%s %s cluster count", phase, node.name)
+				require.ElementsMatch(t, []string{"Ada", "Engine"}, []string{clusters[0].EntityA, clusters[0].EntityB})
+			}
+		}
+		assertBothNodesCounted("after leader repair")
+
+		for _, e := range repairEntries {
+			require.NoError(t, applier.Apply(e))
+		}
+		assertBothNodesCounted("after idempotent sequence replay")
+
+		require.NoError(t, applier.ResetTo(seqBeforeRepair))
+		for _, e := range repairEntries {
+			require.NoError(t, applier.Apply(e))
+		}
+		assertBothNodesCounted("after re-applying repair batch reprs")
 
 		_, err = leaderEng.Forget(ctx, &mbp.ForgetRequest{
 			Vault: "test",
@@ -1407,4 +1500,107 @@ func TestRead_MalformedRelationshipRowDoesNotHideSubsequentValidRows(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, uint8(0), mark, "strict repair failure must leave vault watermark unmarked")
 	require.Empty(t, engramEntities(t, eng, ws, succID))
+}
+
+func TestRead_PropagatesEntityStorageErrorAndChecksCanceledContextOnEmptyScans(t *testing.T) {
+	t.Run("entity SST read failure propagates out of Engine.Read", func(t *testing.T) {
+		var failReads atomic.Bool
+		var injected atomic.Int32
+		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
+			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+				injected.Add(1)
+				return errorfs.ErrInjected
+			}
+			return nil
+		}))
+		cache := pebble.NewCache(0)
+		defer cache.Unref()
+		db, err := pebble.Open("", &pebble.Options{
+			FS:     fs,
+			Cache:  cache,
+			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
+		})
+		require.NoError(t, err)
+
+		eng, _, _, cleanup := newEngineOverDB(t, db)
+		defer cleanup()
+		ctx := context.Background()
+
+		ws := eng.store.ResolveVaultPrefix("test")
+		require.NoError(t, eng.store.WriteVaultName(ws, "test"))
+		require.NoError(t, eng.store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
+			Name:       "Ada",
+			Type:       "person",
+			Confidence: 1.0,
+		}, "inline"))
+		require.NoError(t, db.Flush())
+
+		id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+			Concept: "memtable-linked",
+			Content: "Memory linked to flushed Ada entity record",
+		})
+		require.NoError(t, err)
+		require.NoError(t, eng.store.WriteEntityEngramLink(ctx, ws, id, "Ada"))
+
+		warmResp, err := eng.Read(ctx, &mbp.ReadRequest{Vault: "test", ID: id.String(), ReadOnly: true})
+		require.NoError(t, err)
+		require.Equal(t, []mbp.InlineEntity{{Name: "Ada", Type: "person"}}, warmResp.Entities)
+
+		failReads.Store(true)
+		readResp, readErr := eng.Read(ctx, &mbp.ReadRequest{Vault: "test", ID: id.String(), ReadOnly: true})
+		failReads.Store(false)
+
+		require.Equal(t, int32(1), injected.Load(), "expected exactly one injected SST read failure during GetEntityRecord")
+		require.ErrorIs(t, readErr, errorfs.ErrInjected, "Engine.Read must propagate genuine Pebble I/O error instead of name-only fallback (got resp=%+v)", readResp)
+		require.Nil(t, readResp)
+	})
+
+	t.Run("corrupt 0x1F entity record still falls back to name-only entity", func(t *testing.T) {
+		db := openMemPebble(t)
+		eng, _, _, cleanup := newEngineOverDB(t, db)
+		defer cleanup()
+		ctx := context.Background()
+
+		resp, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault:    "test",
+			Concept:  "corrupt-entity",
+			Content:  "Ada wrote notes",
+			Entities: []mbp.InlineEntity{{Name: "Ada", Type: "person"}},
+		})
+		require.NoError(t, err)
+		ws := eng.store.ResolveVaultPrefix("test")
+		require.NoError(t, db.Set(keys.EntityKey(ws, keys.EntityNameHash("Ada")), []byte{0xff, 0x00, 0xfe}, pebble.NoSync))
+
+		_, directErr := eng.store.GetEntityRecord(ctx, ws, "Ada")
+		require.ErrorIs(t, directErr, storage.ErrCorruptEntityRecord)
+
+		readResp, err := eng.Read(ctx, &mbp.ReadRequest{Vault: "test", ID: resp.ID, ReadOnly: true})
+		require.NoError(t, err)
+		require.Equal(t, []mbp.InlineEntity{{Name: "Ada", Type: ""}}, readResp.Entities)
+	})
+
+	t.Run("already-canceled Read of warm engram with zero links and relationships returns context.Canceled", func(t *testing.T) {
+		db := openMemPebble(t)
+		eng, _, _, cleanup := newEngineOverDB(t, db)
+		defer cleanup()
+		ctx := context.Background()
+
+		resp, err := eng.Write(ctx, &mbp.WriteRequest{
+			Vault:   "test",
+			Concept: "empty-links-warm",
+			Content: "No entities or relationships",
+		})
+		require.NoError(t, err)
+
+		warmResp, err := eng.Read(ctx, &mbp.ReadRequest{Vault: "test", ID: resp.ID, ReadOnly: true})
+		require.NoError(t, err)
+		require.Empty(t, warmResp.Entities)
+		require.Empty(t, warmResp.EntityRelationships)
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		readResp, err := eng.Read(canceledCtx, &mbp.ReadRequest{Vault: "test", ID: resp.ID, ReadOnly: true})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, readResp)
+	})
 }
