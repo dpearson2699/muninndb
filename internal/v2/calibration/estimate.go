@@ -151,7 +151,7 @@ func (c *Corpus) vault(queries []vector, heads sample) (Stats, error) {
 	domains := make(map[string]int)
 	var pop moments
 	used := 0
-	for j, h := range heads {
+	for _, h := range heads {
 		words := make(map[string]bool)
 		for _, term := range terms(h.text) {
 			words[term] = true
@@ -169,7 +169,7 @@ func (c *Corpus) vault(queries []vector, heads sample) (Stats, error) {
 				blocks = append(blocks, make([]moments, len(heads)))
 			}
 			score := q.cosine(h.v)
-			blocks[row][j].add(score)
+			blocks[row][used].add(score)
 			pop.add(score)
 		}
 		if pop.n > before {
@@ -179,8 +179,11 @@ func (c *Corpus) vault(queries []vector, heads sample) (Stats, error) {
 	s := pop.stats()
 	s.Heads = used
 	s.Domains = len(blocks)
-	if s.Heads < minHeads || s.Domains < 12 || !(s.B >= 0 && s.B < 1) {
+	if s.Heads < minHeads || s.Domains < 12 || !(s.Sigma > 0 && s.B >= 0 && s.B < 1) {
 		return s, ErrInconclusive
+	}
+	for i := range blocks {
+		blocks[i] = blocks[i][:used]
 	}
 	s.CIWidth = intervalWidth(blocks)
 	if !(s.CIWidth <= 0.06) {

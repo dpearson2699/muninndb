@@ -20,15 +20,25 @@ type TwinThreshold struct {
 
 func (t TwinThreshold) ShadowOnly() bool { return t.GuardStatus != "ok" }
 
+func validCosine(score float64) bool {
+	return score >= -1 && score <= 1
+}
+
 func GuardVerdict(maxima []float64, threshold float64) (string, float64) {
-	if len(maxima) < 500 {
-		return "cold_start", 0
+	if !validCosine(threshold) {
+		return "invalid_sample", 0
 	}
 	count := 0
 	for _, score := range maxima {
+		if !validCosine(score) {
+			return "invalid_sample", 0
+		}
 		if score >= threshold {
 			count++
 		}
+	}
+	if len(maxima) < 500 {
+		return "cold_start", 0
 	}
 	share := float64(count) / float64(len(maxima))
 	if share > 0.05 {
@@ -41,7 +51,7 @@ func ResolveTwin(profile Profile, override *float64, ordinary []OrdinaryWrite) T
 	ordinary = ordinary[max(0, len(ordinary)-2000):]
 	scores := make([]float64, len(ordinary))
 	for i, w := range ordinary {
-		if (i > 0 && w.Sequence <= ordinary[i-1].Sequence) || math.Abs(w.EarlierNeighborMax) > 1 {
+		if (i > 0 && w.Sequence <= ordinary[i-1].Sequence) || !validCosine(w.EarlierNeighborMax) {
 			return TwinThreshold{GuardStatus: "invalid_sample"}
 		}
 		scores[i] = w.EarlierNeighborMax

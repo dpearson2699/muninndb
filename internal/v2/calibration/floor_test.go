@@ -128,3 +128,55 @@ func TestTwinUsesLatestOrdinaryWritesAndClampedHints(t *testing.T) {
 		t.Fatal("repeated sequence counted twice")
 	}
 }
+
+func TestSnapshotSurvivesOnlyForwardSampleRevisions(t *testing.T) {
+	for _, n := range []int{0, 64} {
+		f, c := setup(t, StandaloneBackground, n)
+		s := f.run(t, c)
+		current := f.target
+		current.SampleRev++
+		floor, err := Resolve(current, Policy{}, s, Pending)
+		if err != nil || floor.Status != Ready || floor.Basis != s.Basis || floor.B != s.Stats.B {
+			t.Errorf("%s lost on new writes: %+v, %v", s.Basis, floor, err)
+		}
+		for _, change := range []func(*Snapshot){
+			func(s *Snapshot) { s.Target.Vault = "other" },
+			func(s *Snapshot) { s.Target.Profile.SpaceID[0]++ },
+			func(s *Snapshot) { s.Target.ProviderGen++ },
+			func(s *Snapshot) { s.Target.SampleRev = current.SampleRev + 1 },
+			func(s *Snapshot) { s.Stats.Sigma = 0; s.Stats.B = s.Stats.Mean },
+		} {
+			invalid := s
+			invalid.Target = current
+			change(&invalid)
+			if got, err := Resolve(current, Policy{}, invalid, Pending); err != nil || got.Basis != NoModelBaseline {
+				t.Errorf("accepted %+v: %+v, %v", invalid, got, err)
+			}
+		}
+	}
+}
+
+func TestInvalidTwinSamplesStayShadowOnly(t *testing.T) {
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 1.01, -1.01} {
+		writes := make([]OrdinaryWrite, 1000)
+		for i := range writes {
+			writes[i] = OrdinaryWrite{uint64(i + 1), bad}
+		}
+		for _, count := range []int{1000, 1} {
+			for i := range len(writes) - count {
+				writes[i].EarlierNeighborMax = 0.2
+			}
+			if got := ResolveTwin(Profile{}, nil, writes); got.GuardStatus != "invalid_sample" || !got.ShadowOnly() || got.Value != 0 {
+				t.Errorf("%d scores of %v: %+v", count, bad, got)
+			}
+		}
+		maxima := make([]float64, 500)
+		if status, share := GuardVerdict(maxima, bad); status != "invalid_sample" || share != 0 {
+			t.Errorf("threshold %v: %s %v", bad, status, share)
+		}
+		maxima[499] = bad
+		if status, share := GuardVerdict(maxima, 0.5); status != "invalid_sample" || share != 0 {
+			t.Errorf("score %v: %s %v", bad, status, share)
+		}
+	}
+}

@@ -45,6 +45,7 @@ func (l *ledger) PutSpec(s SpaceID, _ SpaceSpec) {
 func (l *ledger) PutVector(s SpaceID, id string, v Vector) { l.vectors[s][id] = v; l.revision++ }
 func (l *ledger) PutObligation(o SpaceObligation)          { l.work[o.SpaceID][o.ID] = o }
 func (l *ledger) ClearObligation(s SpaceID, id string)     { delete(l.work[s], id) }
+func (l *ledger) ClearObligations(s SpaceID)               { clear(l.work[s]) }
 func (l *ledger) Remaining(s SpaceID) uint64               { return uint64(len(l.work[s])) }
 func (l *ledger) IndexReady(s SpaceID) bool                { return l.ready[s] }
 func (l *ledger) Freeze(s SpaceID, until time.Time)        { l.frozen[s] = until }
@@ -57,7 +58,7 @@ func (l *ledger) DeleteSpaceRange(s SpaceID) {
 	delete(l.work, s)
 }
 
-func transition(t *testing.T, grace time.Duration) (*TransitionManager, *ledger) {
+func steady(t *testing.T, grace time.Duration) (*TransitionManager, *ledger) {
 	t.Helper()
 	old := spec()
 	old.Revision = "original"
@@ -78,6 +79,12 @@ func transition(t *testing.T, grace time.Duration) (*TransitionManager, *ledger)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return m, l
+}
+
+func transition(t *testing.T, grace time.Duration) (*TransitionManager, *ledger) {
+	t.Helper()
+	m, l := steady(t, grace)
 	if err := m.Begin(l, spec()); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +185,8 @@ func TestShadowEnumerationAndConditionalCompletion(t *testing.T) {
 func TestLegacyVectorsStayUnattributed(t *testing.T) {
 	m, l := transition(t, 0)
 	l.searchable["legacy"] = 1
-	if err := m.ImportLegacy(l, "legacy", 1, []float32{1, 2}); err != nil {
+	values := []float32{1, 2}
+	if err := m.ImportLegacy(l, "legacy", 1, values); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Enumerate(l); err != nil {
@@ -187,10 +195,14 @@ func TestLegacyVectorsStayUnattributed(t *testing.T) {
 	if l.Remaining(l.state.Desired.ID) != 1 {
 		t.Fatal("matching width skipped backfill")
 	}
-	l.finish(t, m)
+	values[0] = 3
+	if ok, err := m.Complete(l, l.work[l.state.Desired.ID]["legacy"], values); !ok || err != nil {
+		t.Fatalf("completion failed: %v", err)
+	}
+	values[0] = 4
 	legacy := l.vectors[SpaceID{}]["legacy"]
 	fresh := l.vectors[l.state.Desired.ID]["legacy"]
-	if legacy.Origin != LegacyUnattributed || !slices.Equal(legacy.Values, []float32{1, 2}) || fresh.Origin != Generated {
+	if legacy.Origin != LegacyUnattributed || !slices.Equal(legacy.Values, []float32{1, 2}) || fresh.Origin != Generated || !slices.Equal(fresh.Values, []float32{3, 2}) {
 		t.Fatalf("legacy %+v, fresh %+v", legacy, fresh)
 	}
 }
@@ -212,6 +224,14 @@ func TestRoutingRollbackAndGrace(t *testing.T) {
 	l.ready[next] = true
 	if err := m.Cutover(l, l.finish(t, m)); err != nil {
 		t.Fatal(err)
+	}
+	for _, r := range []Route{l.state.Route(next, false), l.state.Route(old, true)} {
+		if r != (Route{SemanticDegradedReason: "space_client_unavailable"}) {
+			t.Errorf("steady route: %+v", r)
+		}
+	}
+	if r := (State{}).Route(SpaceID{}, true); r != (Route{SemanticDegradedReason: "space_unconfigured"}) {
+		t.Errorf("unconfigured route: %+v", r)
 	}
 	l.searchable["during-grace"] = 1
 	m.OnWrite(l, "during-grace")
@@ -275,5 +295,146 @@ func TestOutdatedCallerVectorRequiresCallerRefresh(t *testing.T) {
 	m.OnWrite(l, "edited")
 	if l.Remaining(next) != 0 {
 		t.Fatal("caller refresh did not satisfy obligation")
+	}
+}
+
+func TestRollbackRebuildsOnlyLiveObligations(t *testing.T) {
+	m, l := steady(t, 0)
+	old := l.state.Active.ID
+	for _, id := range []string{"deleted", "live"} {
+		l.searchable[id] = 1
+		m.OnWrite(l, id)
+	}
+	if l.Remaining(old) != 2 {
+		t.Fatal("missing pending work before transition")
+	}
+	if err := m.Begin(l, spec()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Enumerate(l); err != nil {
+		t.Fatal(err)
+	}
+	l.ready[l.state.Desired.ID] = true
+	if err := m.Cutover(l, l.finish(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	delete(l.searchable, "deleted")
+	m.OnWrite(l, "deleted")
+	if err := m.Rollback(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Enumerate(l); err != nil {
+		t.Fatal(err)
+	}
+	if l.Remaining(old) != 1 || l.work[old]["live"].Epoch != l.state.Epoch {
+		t.Fatalf("unexpected rollback work: %+v", l.work[old])
+	}
+	if ok, err := m.Complete(l, l.work[old]["live"], []float32{3, 4}); !ok || err != nil || l.Remaining(old) != 0 {
+		t.Fatalf("rollback did not drain: %v, %+v", err, l.work[old])
+	}
+}
+
+func TestCompleteClearsOnlyLocalDeadWork(t *testing.T) {
+	m, l := transition(t, 0)
+	next := l.state.Desired.ID
+	l.searchable["deleted"] = 1
+	m.OnWrite(l, "deleted")
+	job := l.work[next]["deleted"]
+	delete(l.searchable, job.ID)
+	foreign := job
+	foreign.Vault = "other"
+	if ok, err := m.Complete(l, foreign, nil); ok || err != nil || l.Remaining(next) != 1 {
+		t.Fatal("foreign completion consumed local work")
+	}
+	if ok, err := m.Complete(l, job, nil); ok || err != nil || l.Remaining(next) != 0 {
+		t.Fatal("dead obligation retained")
+	}
+}
+
+func TestAbortRestoresActiveAndPreservesRollback(t *testing.T) {
+	m, l := transition(t, 0)
+	l.searchable["kept"] = 1
+	previous, active := l.state.Active, l.state.Desired
+	l.PutVector(previous.ID, "kept", Vector{Caller, 1, []float32{1, 2}})
+	if err := m.Enumerate(l); err != nil {
+		t.Fatal(err)
+	}
+	l.ready[active.ID] = true
+	if err := m.Cutover(l, l.finish(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	l.searchable["deleted"] = 1
+	m.OnWrite(l, "deleted")
+	b := spec()
+	b.Revision = "blocked"
+	if err := m.Begin(l, b); err != nil {
+		t.Fatal(err)
+	}
+	blocked := l.state.Desired.ID
+	delete(l.searchable, "deleted")
+	m.OnWrite(l, "deleted")
+	l.searchable["edited"] = 2
+	l.PutVector(blocked, "edited", Vector{Caller, 1, []float32{3, 4}})
+	if err := m.Enumerate(l); err != nil || !l.work[blocked]["edited"].AwaitCaller {
+		t.Fatalf("expected caller refresh: %v", err)
+	}
+	stale := l.work[blocked]["kept"]
+	c := spec()
+	c.Revision = "replacement"
+	if err := m.Begin(l, c); err != ErrTransition {
+		t.Fatal("retargeted without explicit abort")
+	}
+	if err := m.Abort(l); err != nil {
+		t.Fatal(err)
+	}
+	if l.state.Active != active || l.state.Desired != active || l.state.Previous != previous || l.state.Cursor != "" || l.state.Epoch <= stale.Epoch {
+		t.Fatalf("unexpected state after abort: %+v", l.state)
+	}
+	if l.Remaining(blocked) != 0 || l.vectors[blocked] != nil || l.vectors[active.ID]["kept"].Origin != Generated || l.vectors[previous.ID]["kept"].Origin != Caller {
+		t.Fatal("abort failed to isolate abandoned space")
+	}
+	if _, frozen := l.FrozenUntil(previous.ID); !frozen {
+		t.Fatal("lost rollback grace")
+	}
+	if err := m.Enumerate(l); err != nil || l.Remaining(active.ID) != 1 || l.work[active.ID]["edited"].InputRev != 2 {
+		t.Fatalf("missed writes during transition: %v, %+v", err, l.work[active.ID])
+	}
+	if err := m.Abort(l); err != ErrTransition {
+		t.Fatal("aborted steady state")
+	}
+	if err := m.Begin(l, c); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := m.Complete(l, stale, []float32{1, 2}); ok || err != nil {
+		t.Fatal("accepted abandoned completion")
+	}
+}
+
+func TestAbortInitialSpaceFencesRepeatedAttempt(t *testing.T) {
+	m, l := steady(t, 0)
+	l.state = State{}
+	l.searchable["head"] = 1
+	if err := m.Begin(l, spec()); err != nil {
+		t.Fatal(err)
+	}
+	m.OnWrite(l, "head")
+	job := l.work[l.state.Desired.ID]["head"]
+	if err := m.Abort(l); err != nil || l.state.Active != (Space{}) || l.state.Desired != (Space{}) || l.Remaining(job.SpaceID) != 0 {
+		t.Fatalf("initial abort: %v, %+v", err, l.state)
+	}
+	next := spec()
+	next.Revision = "replacement"
+	if err := m.Begin(l, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Abort(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Begin(l, spec()); err != nil {
+		t.Fatal(err)
+	}
+	m.OnWrite(l, "head")
+	if ok, err := m.Complete(l, job, []float32{3, 4}); ok || err != nil || l.Remaining(job.SpaceID) != 1 {
+		t.Fatal("stale epoch consumed replacement work")
 	}
 }

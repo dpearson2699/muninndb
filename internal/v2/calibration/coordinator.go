@@ -33,17 +33,71 @@ type probeKey struct {
 	Version      int
 }
 
-type probe struct {
+var errProbeInterrupted = errors.New("calibration probe interrupted")
+
+type probe[T any] struct {
 	done  chan struct{}
-	stats Stats
+	value T
 	err   error
+	retry bool
+}
+
+func (p *probe[T]) run(load func() (T, error)) {
+	defer func() {
+		if recover() != nil {
+			p.err = errors.New("calibration probe panicked")
+		}
+	}()
+	p.value, p.err = load()
+}
+
+type sharedProbe[T any] struct {
+	mu      sync.Mutex
+	current *probe[T]
+}
+
+func (p *sharedProbe[T]) get(ctx context.Context, load func() (T, error)) (T, error) {
+	var zero T
+	for {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		p.mu.Lock()
+		active := p.current
+		if active == nil {
+			active = &probe[T]{done: make(chan struct{}), err: errProbeInterrupted}
+			p.current = active
+			p.mu.Unlock()
+
+			defer func() {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if active.err != nil {
+					active.retry = ctx.Err() != nil
+					p.current = nil
+				}
+				close(active.done)
+			}()
+			active.run(load)
+			return active.value, active.err
+		}
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-active.done:
+			if !active.retry {
+				return active.value, active.err
+			}
+		}
+	}
 }
 
 type generationCache struct {
 	generation uint64
 	dim        int
-	queries    []vector
-	prior      *probe
+	queries    sharedProbe[[]vector]
+	prior      sharedProbe[Stats]
 }
 
 type Coordinator struct {
@@ -72,8 +126,12 @@ func (c *Coordinator) Schedule(ctx context.Context, target Target, p Policy) <-c
 	}
 	enabled := p.priorEnabled()
 	go func() {
-		defer close(done)
-		done <- c.run(ctx, target, enabled)
+		result := errProbeInterrupted
+		defer func() {
+			done <- result
+			close(done)
+		}()
+		result = c.run(ctx, target, enabled)
 	}()
 	return done
 }
@@ -128,7 +186,9 @@ func (c *Coordinator) run(ctx context.Context, target Target, enabled bool) erro
 			return err
 		}
 	}
-	stats, err := c.sharedPrior(ctx, target, cache)
+	stats, err := cache.prior.get(ctx, func() (Stats, error) {
+		return c.measurePrior(ctx, target, cache)
+	})
 	if err != nil {
 		return err
 	}
@@ -141,7 +201,10 @@ func (c *Coordinator) save(ctx context.Context, target Target, basis Basis, stat
 	}
 	next := Snapshot{target, c.corpus.digest, estimatorVersion, basis, stats}
 	return c.store.Update(ctx, target, func(current Target, p Policy, previous Snapshot) (Snapshot, bool) {
-		if !next.valid(current) || p.SemanticFloor != nil || current.Profile.bundled() {
+		if next.Target != current || !next.valid(current) || p.SemanticFloor != nil || current.Profile.bundled() {
+			return previous, false
+		}
+		if previous.Target.sameGeneration(current) && previous.Target.SampleRev > current.SampleRev && previous.valid(previous.Target) {
 			return previous, false
 		}
 		if basis == ModelCorpusPrior && (!p.priorEnabled() || previous.valid(current) && previous.Basis == VaultCalibrated) {
@@ -149,31 +212,6 @@ func (c *Coordinator) save(ctx context.Context, target Target, basis Basis, stat
 		}
 		return next, true
 	})
-}
-
-func (c *Coordinator) sharedPrior(ctx context.Context, t Target, cache *generationCache) (Stats, error) {
-	c.mu.Lock()
-	if existing := cache.prior; existing != nil {
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return Stats{}, ctx.Err()
-		case <-existing.done:
-			return existing.stats, existing.err
-		}
-	}
-	active := &probe{done: make(chan struct{})}
-	cache.prior = active
-	c.mu.Unlock()
-
-	active.stats, active.err = c.measurePrior(ctx, t, cache)
-	c.mu.Lock()
-	if active.err != nil {
-		cache.prior = nil
-	}
-	close(active.done)
-	c.mu.Unlock()
-	return active.stats, active.err
 }
 
 func (c *Coordinator) measurePrior(ctx context.Context, t Target, cache *generationCache) (Stats, error) {
@@ -189,20 +227,9 @@ func (c *Coordinator) measurePrior(ctx context.Context, t Target, cache *generat
 }
 
 func (c *Coordinator) publicQueries(ctx context.Context, t Target, cache *generationCache) ([]vector, error) {
-	c.mu.Lock()
-	cached := cache.queries
-	c.mu.Unlock()
-	if cached != nil {
-		return cached, nil
-	}
-	queries, err := c.embed(ctx, t, c.provider.EmbedQueries)
-	if err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	cache.queries = queries
-	c.mu.Unlock()
-	return queries, nil
+	return cache.queries.get(ctx, func() ([]vector, error) {
+		return c.embed(ctx, t, c.provider.EmbedQueries)
+	})
 }
 
 type embedBatch func(context.Context, Profile, uint64, []string) ([][]float32, error)

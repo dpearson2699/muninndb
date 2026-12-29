@@ -2,6 +2,7 @@ package spaces
 
 import (
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -58,6 +59,7 @@ type Batch interface {
 	PutVector(SpaceID, string, Vector)
 	PutObligation(SpaceObligation)
 	ClearObligation(SpaceID, string)
+	ClearObligations(SpaceID)
 	Remaining(SpaceID) uint64
 	IndexReady(SpaceID) bool
 	Freeze(SpaceID, time.Time)
@@ -87,7 +89,7 @@ var (
 	ErrNotReady   = errors.New("space verification or index incomplete")
 	ErrFrozen     = errors.New("space retained for rollback")
 	ErrNoRollback = errors.New("no previous space within rollback window")
-	ErrTransition = errors.New("another space transition is in progress")
+	ErrTransition = errors.New("operation conflicts with current space transition state")
 )
 
 func (m *TransitionManager) Begin(tx Batch, spec SpaceSpec) error {
@@ -114,6 +116,26 @@ func (m *TransitionManager) Begin(tx Batch, spec SpaceSpec) error {
 	return nil
 }
 
+func (m *TransitionManager) Abort(tx Batch) error {
+	s := tx.State()
+	if s.Active == s.Desired {
+		return ErrTransition
+	}
+	abandoned := s.Desired.ID
+	if abandoned != (SpaceID{}) && abandoned != s.Active.ID && abandoned != s.Previous.ID {
+		tx.DeleteSpaceRange(abandoned)
+	}
+	s.Desired = s.Active
+	s.Epoch++
+	s.Cursor = ""
+	s.Enumerated = false
+	if s.Active.ID != (SpaceID{}) {
+		tx.ClearObligations(s.Active.ID)
+	}
+	tx.SetState(s)
+	return nil
+}
+
 func (vector Vector) current(space Space, rev uint64) bool {
 	return (vector.Origin == Caller || vector.Origin == Generated) && vector.InputRev == rev && ValidateVector(space.Dim, vector.Values) == nil
 }
@@ -123,7 +145,7 @@ func (m *TransitionManager) ImportLegacy(tx Batch, id string, rev uint64, values
 		return err
 	}
 	if _, exists := tx.Vector(SpaceID{}, id); !exists {
-		tx.PutVector(SpaceID{}, id, Vector{LegacyUnattributed, rev, values})
+		tx.PutVector(SpaceID{}, id, Vector{LegacyUnattributed, rev, slices.Clone(values)})
 	}
 	m.OnWrite(tx, id)
 	return nil
@@ -168,8 +190,15 @@ func (m *TransitionManager) Enumerate(tx Batch) error {
 
 func (m *TransitionManager) Complete(tx Batch, job SpaceObligation, values []float32) (bool, error) {
 	s := tx.State()
+	if job.Vault != tx.Vault() || job.SpaceID != s.Desired.ID {
+		return false, nil
+	}
 	rev, live := tx.SearchableRevision(job.ID)
-	if job.AwaitCaller || job.Vault != tx.Vault() || !live || rev != job.InputRev || job.Epoch != s.Epoch || job.SpaceID != s.Desired.ID {
+	if !live {
+		tx.ClearObligation(job.SpaceID, job.ID)
+		return false, nil
+	}
+	if job.AwaitCaller || rev != job.InputRev || job.Epoch != s.Epoch {
 		return false, nil
 	}
 	if v, ok := tx.Vector(job.SpaceID, job.ID); ok && (v.Origin == Caller || v.current(s.Desired, rev)) {
@@ -179,7 +208,7 @@ func (m *TransitionManager) Complete(tx Batch, job SpaceObligation, values []flo
 	if err := ValidateVector(s.Desired.Dim, values); err != nil {
 		return false, err
 	}
-	tx.PutVector(job.SpaceID, job.ID, Vector{Generated, rev, values})
+	tx.PutVector(job.SpaceID, job.ID, Vector{Generated, rev, slices.Clone(values)})
 	tx.ClearObligation(job.SpaceID, job.ID)
 	return true, nil
 }
@@ -254,6 +283,7 @@ func (m *TransitionManager) Rollback(tx Batch) error {
 		return ErrNotReady
 	}
 	tx.Thaw(s.Previous.ID)
+	tx.ClearObligations(s.Previous.ID)
 	s.Enumerated = false
 	m.activate(tx, s, s.Previous)
 	return nil
@@ -282,5 +312,11 @@ func (s State) Route(queryClient SpaceID, permitted bool) Route {
 	if permitted && queryClient == s.Active.ID && queryClient != (SpaceID{}) {
 		return Route{Space: s.Active}
 	}
-	return Route{SemanticDegradedReason: "space_reembedding"}
+	if s.Active != s.Desired {
+		return Route{SemanticDegradedReason: "space_reembedding"}
+	}
+	if s.Active.ID == (SpaceID{}) {
+		return Route{SemanticDegradedReason: "space_unconfigured"}
+	}
+	return Route{SemanticDegradedReason: "space_client_unavailable"}
 }

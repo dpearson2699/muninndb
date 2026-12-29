@@ -59,19 +59,26 @@ type Snapshot struct {
 	Stats            Stats
 }
 
+func (t Target) sameGeneration(other Target) bool {
+	return t.Vault == other.Vault && t.Profile == other.Profile && t.ProviderGen == other.ProviderGen
+}
+
 func (s Snapshot) valid(target Target) bool {
-	if s.Target != target || s.EstimatorVersion != estimatorVersion || fmt.Sprintf("%x", s.CorpusSHA256) != corpusDigest {
+	if !s.Target.sameGeneration(target) || s.Target.SampleRev > target.SampleRev {
+		return false
+	}
+	if s.EstimatorVersion != estimatorVersion || fmt.Sprintf("%x", s.CorpusSHA256) != corpusDigest {
 		return false
 	}
 	v := s.Stats
-	if !(v.B >= 0 && v.B < 1 && v.Pairs > 0 && v.Sigma >= 0 && v.Mean >= -1 && v.Mean <= 1 && v.B == v.Mean+1.3*v.Sigma) {
+	if !(v.B >= 0 && v.B < 1 && v.Pairs > 0 && v.Sigma > 0 && v.Mean >= -1 && v.Mean <= 1 && v.B == v.Mean+1.3*v.Sigma) {
 		return false
 	}
 	switch s.Basis {
 	case VaultCalibrated:
 		return v.Heads >= minHeads && v.Heads <= maxHeads && v.Domains >= 12 && v.CIWidth >= 0 && v.CIWidth <= 0.06
 	case ModelCorpusPrior:
-		return v.Pairs == 24320 && v.Sigma > 0 && v.Domains == 20
+		return v.Pairs == 24320 && v.Domains == 20
 	}
 	return false
 }

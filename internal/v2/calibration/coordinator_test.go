@@ -9,6 +9,7 @@ import (
 	"iter"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -323,10 +324,15 @@ func TestInsufficientDomainCoverage(t *testing.T) {
 
 func TestInvalidProviderResultsStayUnavailable(t *testing.T) {
 	for _, bad := range [][]float32{nil, {1}, {0, 0}, {float32(math.NaN()), 1}, {1, float32(math.Inf(1))}, {1, 0}} {
-		f, c := setup(t, StandaloneBackground, 0)
-		f.query = func(int) []float32 { return bad }
-		if err := <-c.Schedule(t.Context(), f.target, Policy{}); err == nil || len(f.saved) > 0 {
-			t.Fatalf("accepted %v", bad)
+		for _, n := range []int{0, 64} {
+			f, c := setup(t, StandaloneBackground, n)
+			for i := range f.heads {
+				f.heads[i].Vector = []float32{3, 4}
+			}
+			f.query = func(int) []float32 { return bad }
+			if err := <-c.Schedule(t.Context(), f.target, Policy{}); err == nil || len(f.saved) > 0 {
+				t.Errorf("accepted %v for %d heads", bad, n)
+			}
 		}
 	}
 	f, c := setup(t, StandaloneBackground, 64)
@@ -396,4 +402,136 @@ func TestProviderPauseAndRecovery(t *testing.T) {
 			t.Fatalf("recovery: %v", err)
 		}
 	})
+}
+
+func TestRefreshCannotDemoteEstablishedFloor(t *testing.T) {
+	f, c := setup(t, StandaloneBackground, 64)
+	established := f.run(t, c)
+	if established.Basis != VaultCalibrated {
+		t.Fatal(established)
+	}
+	f.target.SampleRev++
+	for i := range f.heads {
+		f.heads[i].Text = strings.Join(f.public[:80], " ")
+	}
+	if got := f.run(t, c); got != established || f.passages.Load() != 1 {
+		t.Fatalf("inconclusive refresh replaced calibration: %+v", got)
+	}
+}
+
+func TestSaveRequiresCurrentRevisionAndNeverRegresses(t *testing.T) {
+	f, c := setup(t, StandaloneBackground, 0)
+	old := f.target
+	f.target.SampleRev++
+	if err := <-c.Schedule(t.Context(), old, Policy{}); err != nil || len(f.saved) != 0 {
+		t.Fatalf("late result published: %v, %v", f.saved, err)
+	}
+	newer := f.run(t, c)
+	f.target = old
+	if got := f.run(t, c); got != newer {
+		t.Fatalf("older sample replaced newer prior: %+v", got)
+	}
+}
+
+func TestCanceledPriorLeaderDoesNotCancelSibling(t *testing.T) {
+	f, c := setup(t, StandaloneBackground, 0)
+	synctest.Test(t, func(t *testing.T) {
+		f.block = make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		leader := c.Schedule(ctx, f.target, Policy{})
+		synctest.Wait()
+		other := f.target
+		other.Vault = "b"
+		sibling := c.Schedule(t.Context(), other, Policy{})
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		close(f.block)
+		first, second := <-leader, <-sibling
+		if !errors.Is(first, context.Canceled) || second != nil || len(f.saved) != 1 || f.saved["b"].Basis != ModelCorpusPrior {
+			t.Fatalf("leader %v, sibling %v, saved %v", first, second, f.saved)
+		}
+	})
+}
+
+func TestMatureVaultsSharePublicQueries(t *testing.T) {
+	f, c := setup(t, StandaloneBackground, 64)
+	synctest.Test(t, func(t *testing.T) {
+		f.permit = make(chan struct{})
+		var jobs []<-chan error
+		for i := range 16 {
+			target := f.target
+			target.Vault = strconv.Itoa(i)
+			jobs = append(jobs, c.Schedule(t.Context(), target, Policy{}))
+		}
+		synctest.Wait()
+		close(f.permit)
+		for _, done := range jobs {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		if f.queries.Load() != 1 || f.passages.Load() != 0 || len(f.saved) != len(jobs) {
+			t.Fatalf("queries %d, passages %d, saved %d", f.queries.Load(), f.passages.Load(), len(f.saved))
+		}
+	})
+}
+
+func TestExcludedHeadsDoNotChangeBootstrap(t *testing.T) {
+	f, c := setup(t, StandaloneBackground, 64)
+	for i := range f.heads {
+		f.heads[i].Vector[1] = float32(i%7) * 0.1
+	}
+	base := f.run(t, c)
+	if base.Basis != VaultCalibrated || base.Stats.CIWidth == 0 {
+		t.Fatalf("expected a measurable interval: %+v", base)
+	}
+	excluded := strings.Join(f.public, " ")
+	for i := 64; i < 512; i++ {
+		h := f.head(i)
+		h.Text = excluded
+		f.heads = append(f.heads, h)
+	}
+	f.target.Vault = "b"
+	if got := f.run(t, c); got.Stats != base.Stats {
+		t.Fatalf("excluded heads changed estimate: %+v vs %+v", got.Stats, base.Stats)
+	}
+}
+
+func TestInterruptedProbeReleasesWaitersAndAllowsRetry(t *testing.T) {
+	for _, interrupt := range []func(){runtime.Goexit, func() { panic("provider failure") }} {
+		f, c := setup(t, StandaloneBackground, 0)
+		synctest.Test(t, func(t *testing.T) {
+			resume := make(chan struct{})
+			query := f.query
+			f.query = func(int) []float32 {
+				<-resume
+				interrupt()
+				return nil
+			}
+			first := c.Schedule(t.Context(), f.target, Policy{})
+			synctest.Wait()
+			other := f.target
+			other.Vault = "b"
+			second := c.Schedule(t.Context(), other, Policy{})
+			synctest.Wait()
+			close(resume)
+			synctest.Wait()
+			for _, result := range []<-chan error{first, second} {
+				select {
+				case err := <-result:
+					if err == nil {
+						t.Error("interrupted probe reported success")
+					}
+				default:
+					t.Fatal("interrupted probe stranded a waiter")
+				}
+			}
+			f.query = query
+			if got := f.run(t, c); got.Basis != ModelCorpusPrior {
+				t.Fatal(got)
+			}
+		})
+	}
 }
