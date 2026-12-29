@@ -3,9 +3,9 @@ package storage
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -22,13 +22,52 @@ func (ps *PebbleStore) LineageReadVersion(ctx context.Context) (uint64, bool) {
 var ErrForkChanged = errors.New("expected a fork with exactly the specified branches")
 
 type ForkResolution struct {
-	Root, Keep ULID
-	Rivals     []ULID
-	Retire     bool
+	Root, Keep      ULID
+	KeepDescendants []ULID
+	Rivals          []ULID
+	Retire          bool
+}
+
+func (req ForkResolution) Targets() []ULID {
+	return slices.Concat([]ULID{req.Root, req.Keep}, req.KeepDescendants, req.Rivals)
+}
+
+func (ps *PebbleStore) ForkKeepDescendants(ctx context.Context, ws [8]byte, root, keep ULID) ([]ULID, error) {
+	seen := map[ULID]bool{root: true}
+	var descendants []ULID
+	for id := keep; ; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if seen[id] {
+			return nil, ErrForkChanged
+		}
+		seen[id] = true
+		next, err := ps.SupersedersOf(ctx, ws, id)
+		if err != nil {
+			return nil, err
+		}
+		switch len(next) {
+		case 0:
+			return descendants, nil
+		case 1:
+			id = next[0]
+			descendants = append(descendants, id)
+		default:
+			return nil, ErrForkChanged
+		}
+	}
 }
 
 func (ps *PebbleStore) ResolveFork(ctx context.Context, ws [8]byte, req ForkResolution) error {
-	records := [][]byte{req.Root[:], req.Keep[:]}
+	ctx = ContextWithSnapshot(ctx, nil)
+	var records stripeSet
+	for _, id := range req.Targets() {
+		records.add(id[:])
+	}
+	unlock := records.lock(&ps.casLocks)
+	defer unlock()
+
 	pairs := [][]byte{assocPairLockKey(ws, req.Keep, req.Root)}
 	selected := make(map[ULID]bool, len(req.Rivals))
 	for _, id := range req.Rivals {
@@ -36,11 +75,8 @@ func (ps *PebbleStore) ResolveFork(ctx context.Context, ws [8]byte, req ForkReso
 			return ErrForkChanged
 		}
 		selected[id] = true
-		records = append(records, id[:])
 		pairs = append(pairs, assocPairLockKey(ws, id, req.Root))
 	}
-	unlock := ps.casLocks.lockMany(records)
-	defer unlock()
 	unlockPairs := ps.assocGuardLocks.lockMany(pairs)
 	defer unlockPairs()
 
@@ -51,76 +87,121 @@ func (ps *PebbleStore) ResolveFork(ctx context.Context, ws [8]byte, req ForkReso
 	if err != nil {
 		return err
 	}
-	if len(branches) < 2 {
+	if len(branches) < 2 || !slices.Contains(branches, req.Keep) {
+		return ErrForkChanged
+	}
+	now := ps.now()
+	kept, err := ps.validateForkKeep(ctx, ws, req, now)
+	if err != nil {
+		return err
+	}
+	if req.Retire {
+		if err := ps.validateRetirements(ctx, ws, branches, req.Keep, kept, selected); err != nil {
+			return err
+		}
+	} else if len(selected) != len(branches)-1 {
 		return ErrForkChanged
 	}
 
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-	now := ps.now()
-	visited := map[ULID]bool{req.Root: true}
-	kept := false
 	for _, branch := range branches {
-		keep := branch == req.Keep
-		kept = kept || keep
-		if !keep {
-			if !selected[branch] {
-				return ErrForkChanged
-			}
-			if err := ps.withdrawSupersedes(ctx, batch, ws, branch, req.Root); err != nil {
-				return err
-			}
+		if branch == req.Keep {
+			continue
 		}
-		for id := branch; ; {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if visited[id] {
-				return ErrForkChanged
-			}
-			visited[id] = true
-			eng, err := ps.GetEngramUncached(ctx, ws, id)
-			if err != nil {
-				return err
-			}
-			next, err := ps.SupersedersOf(ctx, ws, id)
-			if err != nil {
-				return err
-			}
-			if len(next) > 1 {
-				return ErrForkChanged
-			}
-			if keep {
-				if eng.State == StateArchived || (eng.State == StateSoftDeleted && (eng.ValidUntil.IsZero() || len(next) == 0)) {
-					return ErrForkChanged
-				}
-			} else if req.Retire || id == branch {
-				if !selected[id] {
-					return ErrForkChanged
-				}
-				delete(selected, id)
-				if req.Retire {
-					if err := retireForkMember(batch, ws, eng, now); err != nil {
-						return err
-					}
-				}
-				if err := auditForkMember(ctx, batch, ws, id, req, now); err != nil {
-					return err
-				}
-			}
-			if len(next) == 0 {
-				break
-			}
-			id = next[0]
+		if !selected[branch] {
+			return ErrForkChanged
+		}
+		if err := ps.withdrawSupersedes(ctx, batch, ws, branch, req.Root); err != nil {
+			return err
 		}
 	}
-	if !kept || len(selected) != 0 {
-		return ErrForkChanged
+	for _, id := range req.Rivals {
+		if req.Retire {
+			eng, raw, err := ps.readEngramWithRaw(ctx, ws, id)
+			if err != nil {
+				return err
+			}
+			if err := retireForkMember(batch, ws, eng, raw, now); err != nil {
+				return err
+			}
+		}
+		if err := auditForkMember(ctx, batch, ws, id, req, now); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return ps.commitRepairBatch(batch, pebble.Sync)
+}
+
+func (ps *PebbleStore) validateForkKeep(ctx context.Context, ws [8]byte, req ForkResolution, now time.Time) (map[ULID]bool, error) {
+	descendants, err := ps.ForkKeepDescendants(ctx, ws, req.Root, req.Keep)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(descendants, req.KeepDescendants) {
+		return nil, ErrForkChanged
+	}
+	keepVisited := map[ULID]bool{req.Root: true}
+	for i, id := range append([]ULID{req.Keep}, descendants...) {
+		keepVisited[id] = true
+		eng, err := ps.GetEngramUncached(ctx, ws, id)
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrForkChanged
+		}
+		if err != nil {
+			return nil, err
+		}
+		head := i == len(descendants)
+		if eng.State == StateArchived || head && eng.IsExpired(now) {
+			return nil, ErrForkChanged
+		}
+		if eng.State == StateSoftDeleted && (eng.ValidUntil.IsZero() || head) {
+			return nil, ErrForkChanged
+		}
+	}
+	return keepVisited, nil
+}
+
+func (ps *PebbleStore) validateRetirements(ctx context.Context, ws [8]byte, branches []ULID, keep ULID, kept, selected map[ULID]bool) error {
+	firstBranch := make(map[ULID]ULID, len(selected))
+	for _, branch := range branches {
+		if branch == keep {
+			continue
+		}
+		for id := branch; ; {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !selected[id] || kept[id] {
+				return ErrForkChanged
+			}
+			if first, seen := firstBranch[id]; seen {
+				if first == branch {
+					return ErrForkChanged
+				}
+				break
+			}
+			firstBranch[id] = branch
+			next, err := ps.SupersedersOf(ctx, ws, id)
+			if err != nil {
+				return err
+			}
+			if len(next) == 0 {
+				break
+			}
+			if len(next) > 1 {
+				return ErrForkChanged
+			}
+			id = next[0]
+		}
+	}
+	if len(firstBranch) != len(selected) {
+		return ErrForkChanged
+	}
+	return nil
 }
 
 func (ps *PebbleStore) withdrawSupersedes(ctx context.Context, batch *pebble.Batch, ws [8]byte, src, dst ULID) error {
@@ -170,7 +251,7 @@ func (ps *PebbleStore) withdrawSupersedes(ctx context.Context, batch *pebble.Bat
 	return batch.Delete(index, nil)
 }
 
-func retireForkMember(batch *pebble.Batch, ws [8]byte, eng *Engram, now time.Time) error {
+func retireForkMember(batch *pebble.Batch, ws [8]byte, eng *Engram, originalRaw []byte, now time.Time) error {
 	if eng.State == StateArchived {
 		return ErrForkChanged
 	}
@@ -185,7 +266,7 @@ func retireForkMember(batch *pebble.Batch, ws [8]byte, eng *Engram, now time.Tim
 	if eng.ValidUntil.IsZero() {
 		eng.ValidUntil = now
 	}
-	raw, err := encodeRecordV2(eng)
+	raw, err := encodeRecordPreservingInline(eng, originalRaw)
 	if err != nil {
 		return err
 	}
@@ -206,9 +287,5 @@ func auditForkMember(ctx context.Context, batch *pebble.Batch, ws [8]byte, id UL
 		Note:    action + " at " + req.Root.String() + ", kept " + req.Keep.String(),
 		Details: stampWriterIdentity(ctx, &provenance.Details{EffectiveAt: &now}),
 	}
-	raw, err := json.Marshal(entry)
-	if err != nil {
-		return err
-	}
-	return batch.Set(keys.ProvenanceSuffixKey(ws, id, uint64(now.UnixNano()), 0), raw, nil)
+	return provenance.AppendToBatch(batch, ws, id, entry)
 }

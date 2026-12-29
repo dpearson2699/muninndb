@@ -2,11 +2,15 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
@@ -19,10 +23,7 @@ func seedFork(h *versionHeadHarness) (string, string, string) {
 	root, keep := seedRetentionChain(h)
 	rival := h.write("orchard harvest", "Ladders are stored in the apple packing shed.")
 	h.eng.waitWriteTimeIdle()
-	target := h.mustParse(root)
-	if err := h.eng.store.WriteAssociation(h.ctx, h.ws, h.mustParse(rival), target, &storage.Association{TargetID: target, RelType: storage.RelSupersedes, Weight: 0.9}); err != nil {
-		h.t.Fatal(err)
-	}
+	h.addForkEdge(rival, root)
 	return root, keep, rival
 }
 
@@ -58,7 +59,6 @@ func TestResolveForkRecall(t *testing.T) {
 			if got := itemByID(h.recall("apple packing shed"), rival); (got != nil) != (action == "unlink") {
 				t.Fatalf("rival after %s: %+v", action, got)
 			}
-			h.eng.store.DrainProvenance()
 			entries, err := h.eng.store.ProvenanceStore().Get(ctx, h.ws, h.mustParse(rival))
 			if err != nil {
 				t.Fatal(err)
@@ -157,5 +157,162 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 	}
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockAmbiguous {
 		t.Fatalf("late fork: %+v", walk)
+	}
+}
+
+func (h *versionHeadHarness) addForkEdge(src, dst string) {
+	h.t.Helper()
+	target := h.mustParse(dst)
+	if err := h.eng.store.WriteAssociation(h.ctx, h.ws, h.mustParse(src), target, &storage.Association{TargetID: target, RelType: storage.RelSupersedes, Weight: 0.9}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func TestResolveForkJoinedBranches(t *testing.T) {
+	for _, scenario := range []string{"diamond", "unlink", "retire_other", "cycle"} {
+		t.Run(scenario, func(t *testing.T) {
+			h, cleanup := newVersionHeadHarness(t)
+			defer cleanup()
+			root, keep, rival := seedFork(h)
+			ctx := withMode(auth.ModeFull)
+			req := &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "unlink", UnlinkIDs: []string{rival}}
+			var head string
+			if scenario == "cycle" {
+				x := h.evolve(rival, "orchard", "Climb the north ladder.")
+				y := h.evolve(x, "orchard", "Climb the south ladder.")
+				h.addForkEdge(x, y)
+			} else {
+				other := keep
+				if scenario != "diamond" {
+					other = h.write("garden", "The rake is in the tool shed.")
+					h.addForkEdge(other, root)
+					req.UnlinkIDs = append(req.UnlinkIDs, other)
+				}
+				result, err := h.eng.Consolidate(ctx, "default", []string{other, rival}, "Combined storage instructions.")
+				if err != nil || len(result.Archived) != 2 {
+					t.Fatalf("consolidation: %+v, %v", result, err)
+				}
+				head = result.MergedID.String()
+				if scenario == "diamond" {
+					retire := &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "retire_other", RetireIDs: []string{rival, head}}
+					if _, err := h.eng.ResolveFork(ctx, retire); !errors.Is(err, storage.ErrForkChanged) {
+						t.Fatalf("retiring shared head: %v", err)
+					}
+				}
+				if scenario == "retire_other" {
+					req.Action, req.UnlinkIDs, req.RetireIDs = scenario, nil, []string{rival, other, head}
+				}
+			}
+			if _, err := h.eng.ResolveFork(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.successors(root); len(got) != 1 || got[0] != keep {
+				t.Fatalf("remaining successors: %v", got)
+			}
+			if head != "" {
+				if got := h.successors(rival); len(got) != 1 || got[0] != head {
+					t.Fatalf("lost join: %v", got)
+				}
+				if (h.engram(head).State == storage.StateSoftDeleted) != (scenario == "retire_other") {
+					t.Fatalf("unexpected merged state: %v", h.engram(head).State)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveForkCommitDemotion(t *testing.T) {
+	eng, cleanup := testEnvWithStoreConfig(t, storage.PebbleStoreConfig{CacheSize: 1000, RepLogCommit: func(*pebble.Batch, func() error) error {
+		return mbp.ErrNotLeader
+	}})
+	defer cleanup()
+	h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+	root, keep, rival := seedFork(h)
+	_, err := eng.ResolveFork(withMode(auth.ModeFull), &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "unlink", UnlinkIDs: []string{rival}})
+	if !errors.Is(err, mbp.ErrNotLeader) || len(h.successors(root)) != 2 {
+		t.Fatalf("commit refusal: %v", err)
+	}
+	for _, failure := range []error{err, fmt.Errorf("commit: %w", mbp.ErrNotLeader)} {
+		rest := app.ToREST(failure)
+		mcp, _ := app.ToMCP(failure)
+		wire, _ := app.ToMBP(failure)
+		if rest.HTTPStatus != 421 || mcp != -32002 || wire != 4015 {
+			t.Errorf("demotion: REST %d MCP %d MBP %d", rest.HTTPStatus, mcp, wire)
+		}
+	}
+}
+
+func TestResolveForkSerializesKeptHeadMutation(t *testing.T) {
+	for _, op := range []string{"forget", "archive"} {
+		t.Run(op, func(t *testing.T) {
+			atCommit := make(chan struct{})
+			resume := make(chan struct{})
+			eng, cleanup := testEnvWithStoreConfig(t, storage.PebbleStoreConfig{CacheSize: 1000, RepLogCommit: func(_ *pebble.Batch, commit func() error) error {
+				close(atCommit)
+				<-resume
+				return commit()
+			}})
+			defer cleanup()
+			h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+			root, keep, rival := seedFork(h)
+			head := h.evolve(keep, "retention policy", "Use refrigerated storage.")
+			repair := make(chan error, 1)
+			go func() {
+				_, err := eng.ResolveFork(withMode(auth.ModeFull), &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "retire_other", RetireIDs: []string{rival}})
+				repair <- err
+			}()
+			select {
+			case <-atCommit:
+			case err := <-repair:
+				t.Fatalf("repair missed commit: %v", err)
+			case <-time.After(5 * time.Second):
+				close(resume)
+				<-repair
+				t.Fatal("repair stalled")
+			}
+			if mu := eng.evolveLock(h.ws, h.mustParse(head)); mu.TryLock() {
+				mu.Unlock()
+				t.Error("kept head can evolve during commit")
+			}
+			mutation := make(chan error, 1)
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				if op == "forget" {
+					_, err := eng.Forget(h.ctx, &mbp.ForgetRequest{Vault: "default", ID: head})
+					mutation <- err
+				} else {
+					mutation <- eng.UpdateLifecycleState(h.ctx, "default", head, "archived")
+				}
+				close(mutation)
+			}()
+			<-started
+			select {
+			case err := <-mutation:
+				t.Errorf("%s finished before fork commit: %v", op, err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(resume)
+			if err := <-repair; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-mutation; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLineageHeadCacheCapacity(t *testing.T) {
+	var cache lineageHeadCache
+	members := make(map[storage.ULID]bool)
+	for i := range 100000 {
+		var id storage.ULID
+		binary.BigEndian.PutUint64(id[:], uint64(i))
+		members[id] = true
+	}
+	cache.remember([8]byte{}, members, storage.NewULID(), 1)
+	if len(cache.heads) > maxLineageHeads {
+		t.Fatalf("cached %d heads", len(cache.heads))
 	}
 }

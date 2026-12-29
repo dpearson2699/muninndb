@@ -47,6 +47,14 @@ func (e *Engine) distinctSuperseders(ctx context.Context, ws [8]byte, id storage
 	return e.store.SupersedersOf(ctx, ws, id)
 }
 
+func (e *Engine) canNameSuccessor(ctx context.Context, vault string, ws [8]byte, eng *storage.Engram) bool {
+	if auth.WriteOnlyFromContext(ctx) {
+		return false
+	}
+	gate := newVisibilityGate(&activation.ActivateRequest{ExcludeUntrusted: e.ResolveVaultPlasticity(vault).ExcludeUntrusted}, time.Now())
+	return gate.Nameable(ctx, e.store, ws, eng)
+}
+
 func (e *Engine) refuseSupersededEvolveTarget(ctx context.Context, vault string, ws [8]byte, target, except storage.ULID) error {
 	version, cacheable := e.store.LineageReadVersion(ctx)
 	succ, err := e.distinctSuperseders(ctx, ws, target)
@@ -64,8 +72,7 @@ func (e *Engine) refuseSupersededEvolveTarget(ctx context.Context, vault string,
 		if eng.State != storage.StateActive {
 			return refuse("Its current version has been forgotten or is inactive.")
 		}
-		gate := newVisibilityGate(&activation.ActivateRequest{ExcludeUntrusted: e.ResolveVaultPlasticity(vault).ExcludeUntrusted}, time.Now())
-		if auth.WriteOnlyFromContext(ctx) || !gate.Nameable(ctx, e.store, ws, eng) {
+		if !e.canNameSuccessor(ctx, vault, ws, eng) {
 			return refuse("Its current version is not visible.")
 		}
 		return refuse(fmt.Sprintf("Its current version is %s. Read it first, then evolve %s instead.", eng.ID, eng.ID))
@@ -112,7 +119,7 @@ func (e *Engine) refuseSupersededEvolveTarget(ctx context.Context, vault string,
 
 // refuseSupersededTrustTarget returns nil when target has no successor (the
 // ordinary case). Otherwise it walks the supersession chain as far as it
-// resolves and returns an ErrTrustTargetSuperseded naming the current version,
+// resolves and returns an ErrTrustTargetSuperseded naming the visible current version,
 // so the caller can set the level on the memory that is actually served.
 //
 // A successor counts unless recall's walk would treat it as retracted
@@ -121,7 +128,7 @@ func (e *Engine) refuseSupersededEvolveTarget(ctx context.Context, vault string,
 // but the supersession is voided at that hop and recall serves A, so the level
 // is set on A. A successor in any other state (completed, paused, retired by a
 // later evolve) still carries the chain, exactly as it does for recall.
-func (e *Engine) refuseSupersededTrustTarget(ctx context.Context, ws [8]byte, target storage.ULID) error {
+func (e *Engine) refuseSupersededTrustTarget(ctx context.Context, vault string, ws [8]byte, target storage.ULID) error {
 	succ, err := e.distinctSuperseders(ctx, ws, target)
 	if err != nil {
 		return fmt.Errorf("trust: check for a successor: %w", err)
@@ -134,42 +141,45 @@ func (e *Engine) refuseSupersededTrustTarget(ctx context.Context, ws [8]byte, ta
 			ErrTrustTargetSuperseded, target.String(), detail)
 	}
 	visited := map[storage.ULID]bool{target: true}
-	cur := target
-	servedIs := func(v storage.ULID) error {
-		if v == target {
+	var current *storage.Engram
+	served := func() error {
+		if current == nil {
 			return nil
 		}
-		return refuse(fmt.Sprintf("Its current version is %s. Set the trust level on %s instead.", v.String(), v.String()))
+		if !e.canNameSuccessor(ctx, vault, ws, current) {
+			return refuse("Its current version is not visible.")
+		}
+		return refuse(fmt.Sprintf("Its current version is %s. Set the trust level on %s instead.", current.ID, current.ID))
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if len(succ) > 1 {
-			return refuse(fmt.Sprintf("Its version history is forked at %s. Read it with muninn_read and set the level on the version you mean.", cur.String()))
+			return refuse("Its version history is forked. Use muninn_resolve_fork to choose a branch.")
 		}
 		next := succ[0]
 		if visited[next] {
-			return refuse(fmt.Sprintf("Its supersession chain has a cycle at %s.", next.String()))
+			return refuse("Its supersession chain has a cycle.")
 		}
 		visited[next] = true
 		eng, err := e.store.GetEngram(ctx, ws, next)
 		if errors.Is(err, storage.ErrNotFound) {
-			return servedIs(cur) // a dangling edge ends the chain, as it does for recall
+			return served() // a dangling edge ends the chain, as it does for recall
 		}
 		if err != nil {
-			return fmt.Errorf("trust: read successor %s: %w", next.String(), err)
+			return refuse("Its successor could not be read.")
 		}
 		if supersederRetracted(eng) {
-			return servedIs(cur) // supersession voided at this hop, as recall treats it
+			return served() // supersession voided at this hop, as recall treats it
 		}
-		cur = next
-		succ, err = e.distinctSuperseders(ctx, ws, cur)
+		current = eng
+		succ, err = e.distinctSuperseders(ctx, ws, next)
 		if err != nil {
-			return fmt.Errorf("trust: walk successor chain: %w", err)
+			return refuse("Its successor chain could not be read.")
 		}
 		if len(succ) == 0 {
-			return servedIs(cur)
+			return served()
 		}
 	}
 }

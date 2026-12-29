@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -170,5 +171,16 @@ func TestConsolidate_SkipsAlreadySupersededSourceWithWarning(t *testing.T) {
 	}
 	if got := supersedersOf(t, h, original); len(got) != 1 || got[0] != head {
 		t.Fatalf("a stale source acquired a rival successor: %v", got)
+	}
+}
+
+func TestConsolidateAllSupersededLeavesNoOrphan(t *testing.T) {
+	h, cleanup := newVersionHeadHarness(t)
+	defer cleanup()
+	a, b, _ := seedConsolidation(h)
+	before := h.countEngrams()
+	_, err := h.eng.Consolidate(h.ctx, "default", []string{a, b}, "This stale merge must never be stored.")
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || h.countEngrams() != before {
+		t.Fatalf("records before %d after %d, error %v", before, h.countEngrams(), err)
 	}
 }

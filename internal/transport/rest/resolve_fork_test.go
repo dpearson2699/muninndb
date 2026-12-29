@@ -79,3 +79,32 @@ func TestResolveForkRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveForkAuthless(t *testing.T) {
+	env := newRealRESTEnv(t, false)
+	srv := NewServer("127.0.0.1:0", env.srv.engine, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, t.TempDir(), nil)
+	defer srv.Close()
+	ws := env.pstore.ResolveVaultPrefix("default")
+	var ids []storage.ULID
+	for _, name := range []string{"root", "keep", "rival"} {
+		id, err := env.pstore.WriteEngram(t.Context(), ws, &storage.Engram{Concept: name, Content: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range ids[1:] {
+		if err := env.pstore.WriteAssociation(t.Context(), ws, id, ids[0], &storage.Association{TargetID: ids[0], RelType: storage.RelSupersedes, Weight: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(ResolveForkRequest{Vault: "default", Action: "unlink", LineageID: ids[0].String(), KeepID: ids[1].String(), UnlinkIDs: []string{ids[2].String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	srv.mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/engrams/resolve-fork", bytes.NewReader(raw)))
+	if w.Code != 200 {
+		t.Fatalf("authless resolve: %d %s", w.Code, w.Body)
+	}
+}

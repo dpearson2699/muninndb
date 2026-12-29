@@ -151,11 +151,11 @@ func splitInlineSupersedes(edges []storage.Association) (ordinary, declared []st
 // are 256 stripes, so a write naming hundreds of targets holds most of them for
 // its commit — about 220 for 500 targets — and every evolve and supersedes link
 // on those stripes waits for it.)
-func (e *Engine) lockSupersedeTargets(ws [8]byte, declared []storage.Association) (unlock func()) {
+func (e *Engine) lockSupersedeTargets(ws [8]byte, targets []storage.ULID) (unlock func()) {
 	var seen [len(e.evolveLocks)]bool
-	stripes := make([]uint32, 0, min(len(declared), len(seen)))
-	for i := range declared {
-		s := evolveStripe(ws, declared[i].TargetID)
+	stripes := make([]uint32, 0, min(len(targets), len(seen)))
+	for _, id := range targets {
+		s := evolveStripe(ws, id)
 		if !seen[s] {
 			seen[s] = true
 			stripes = append(stripes, s)
@@ -235,7 +235,11 @@ func linkEndpointStateErr(state storage.LifecycleState) error {
 // so a target whose valid_until was already set, including one set in the
 // future, keeps it (and, in the future case, stays current until then).
 func (e *Engine) commitNewEngramSuperseding(ctx context.Context, vault string, ws [8]byte, eng *storage.Engram, declared []storage.Association) error {
-	unlock := e.lockSupersedeTargets(ws, declared)
+	targets := make([]storage.ULID, len(declared))
+	for i := range declared {
+		targets[i] = declared[i].TargetID
+	}
+	unlock := e.lockSupersedeTargets(ws, targets)
 	defer unlock()
 
 	for i := range declared {

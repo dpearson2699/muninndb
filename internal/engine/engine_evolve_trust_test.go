@@ -1033,7 +1033,7 @@ func TestSetTrust_VerifiedNeedsTheStampGate(t *testing.T) {
 func TestSetTrust_SupersededTargetIsRefusedAndNamesTheHead(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+	ctx := withMode(auth.ModeFull)
 	const vault = "trailwork"
 
 	first, err := eng.Write(ctx, &mbp.WriteRequest{
@@ -1094,7 +1094,7 @@ func TestSetTrust_SupersededTargetIsRefusedAndNamesTheHead(t *testing.T) {
 func TestSetTrust_AfterAnUndoneEvolve_SetsTheServedVersion(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+	ctx := withMode(auth.ModeFull)
 	const vault = "trailwork"
 
 	a, err := eng.Write(ctx, &mbp.WriteRequest{
@@ -1190,7 +1190,7 @@ func TestSetTrust_AfterAnUndoneEvolve_SetsTheServedVersion(t *testing.T) {
 func TestSetTrust_RacingAnEvolve_NeverLandsOnARetiredVersion(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+	ctx := withMode(auth.ModeFull)
 	const vault = "trailwork"
 	const rounds = 200
 

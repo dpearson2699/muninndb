@@ -2086,11 +2086,15 @@ type forkResolver interface {
 }
 
 func (s *Server) handleResolveFork(w http.ResponseWriter, r *http.Request) {
-	mode, _ := r.Context().Value(auth.ContextMode).(string)
-	spec, _ := app.DefaultCatalog().Lookup("resolve_fork")
-	if err := app.DefaultCatalog().Authorize(spec, mode, false); err != nil {
-		s.sendAppError(r, w, err)
-		return
+	if s.authStore != nil {
+		mode, _ := r.Context().Value(auth.ContextMode).(string)
+		spec, _ := app.DefaultCatalog().Lookup("resolve_fork")
+		if err := app.DefaultCatalog().Authorize(spec, mode, false); err != nil {
+			s.sendAppError(r, w, err)
+			return
+		}
+	} else {
+		r = r.WithContext(context.WithValue(r.Context(), auth.ContextMode, auth.ModeFull))
 	}
 	var req ResolveForkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

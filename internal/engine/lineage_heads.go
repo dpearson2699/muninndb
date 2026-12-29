@@ -6,6 +6,8 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
+const maxLineageHeads = 65536
+
 type lineageHeadCache struct {
 	mu      sync.RWMutex
 	version uint64
@@ -36,6 +38,9 @@ func (c *lineageHeadCache) remember(ws [8]byte, members map[storage.ULID]bool, h
 	}
 	for id := range members {
 		if id != head {
+			if len(c.heads) >= maxLineageHeads {
+				clear(c.heads)
+			}
 			c.heads[lineageMember{ws, id}] = head
 		}
 	}

@@ -38,14 +38,15 @@ func (e *Engine) ResolveFork(ctx context.Context, req *mbp.ResolveForkRequest) (
 		return nil, err
 	}
 	defer release()
-	targets := []storage.Association{{TargetID: plan.Root}, {TargetID: plan.Keep}}
-	for _, id := range plan.Rivals {
-		targets = append(targets, storage.Association{TargetID: id})
+	plan.KeepDescendants, err = e.store.ForkKeepDescendants(ctx, ws, plan.Root, plan.Keep)
+	if err == nil {
+		unlock := e.lockSupersedeTargets(ws, plan.Targets())
+		defer unlock()
+		err = e.store.ResolveFork(e.withWriterIdentity(ctx), ws, plan)
 	}
-	unlock := e.lockSupersedeTargets(ws, targets)
-	defer unlock()
-	err = e.store.ResolveFork(e.withWriterIdentity(ctx), ws, plan)
 	switch {
+	case errors.Is(err, mbp.ErrNotLeader):
+		return nil, app.Classify(err)
 	case errors.Is(err, storage.ErrNotFound):
 		return nil, app.NotFound("fork or branch not found", err)
 	case errors.Is(err, storage.ErrForkChanged):

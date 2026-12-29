@@ -261,3 +261,63 @@ func TestEvolve_StaleTargetRespectsVaultTrustFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleWritesRespectDefaultVaultVisibility(t *testing.T) {
+	eng, config, _, cleanup := testEnvWithAuth(t)
+	defer cleanup()
+	h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+	root, head := seedRetentionChain(h)
+	other := h.write("other", "Another source of information.")
+	hide := true
+	if err := config.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true, Plasticity: &auth.PlasticityConfig{ExcludeUntrusted: &hide}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetTrust(h.ctx, "default", head, "untrusted"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := eng.Evolve(h.ctx, "", root, "Old information.", "", nil, "")
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), head) {
+		t.Errorf("evolve: %v", err)
+	}
+	_, err = eng.Link(h.ctx, &mbp.LinkRequest{SourceID: other, TargetID: root, RelType: uint16(storage.RelSupersedes), Weight: 1})
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), head) {
+		t.Errorf("link: %v", err)
+	}
+	err = eng.SetTrust(h.ctx, "", root, "inferred")
+	if !errors.Is(err, ErrTrustTargetSuperseded) || strings.Contains(err.Error(), head) {
+		t.Errorf("trust: %v", err)
+	}
+	result, err := eng.Consolidate(h.ctx, "", []string{root, other}, "Combined information.")
+	if err != nil || len(result.Warnings) != 1 || strings.Contains(result.Warnings[0], head) {
+		t.Errorf("consolidate: %+v, %v", result, err)
+	}
+}
+
+func TestSetTrustRedactsHiddenSuccessors(t *testing.T) {
+	for _, kind := range []string{"lease", "fork", "cycle", "write"} {
+		t.Run(kind, func(t *testing.T) {
+			h, cleanup := newVersionHeadHarness(t)
+			defer cleanup()
+			root, head := seedRetentionChain(h)
+			ctx := withMode(auth.ModeWrite)
+			switch kind {
+			case "lease":
+				ctx = withMode(auth.ModeFull)
+				if _, err := h.eng.Claim(h.ctx, "default", head, "another-crew", 300); err != nil {
+					t.Fatal(err)
+				}
+			case "fork", "cycle":
+				next := h.evolve(head, "retention policy", "Cold storage policy for spring.")
+				if kind == "fork" {
+					h.addForkEdge(h.write("alternate", "Separate policy for summer."), head)
+				} else {
+					h.addForkEdge(head, next)
+				}
+			}
+			err := h.eng.SetTrust(ctx, "default", root, "inferred")
+			if !errors.Is(err, ErrTrustTargetSuperseded) || strings.Contains(err.Error(), head) {
+				t.Fatalf("trust refusal: %v", err)
+			}
+		})
+	}
+}
