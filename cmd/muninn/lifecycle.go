@@ -317,10 +317,10 @@ func checkStartArgs(args []string) error {
 }
 
 func runStart(webEnabled bool) error {
-	return startDaemon(webEnabled, "")
+	return launchDaemon(webEnabled, "")
 }
 
-func startDaemon(webEnabled bool, candidate string) error {
+func launchDaemon(webEnabled bool, candidate string) error {
 	dataDir := defaultDataDir()
 	pidPath := filepath.Join(dataDir, "muninn.pid")
 

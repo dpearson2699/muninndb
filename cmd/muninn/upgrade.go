@@ -419,7 +419,7 @@ func runUpgrade(args []string) {
 		if daemonWasRunning {
 			fmt.Println()
 			fmt.Printf("  %-28s", "Restarting daemon...")
-			if err := startDaemon(true, candidate); err != nil {
+			if err := launchDaemon(true, candidate); err != nil {
 				if plan.Present {
 					err = errors.Join(err, upgrade.TrialRollback(dir, update.Update.ID))
 				}
@@ -1041,7 +1041,7 @@ func (update databaseUpdate) install(tmpPath, exe, bakPath string, plan upgrade.
 	// Restart daemon if it was running before
 	if daemonWasRunning {
 		fmt.Printf("  %-28s", "Restarting daemon...")
-		if err := startDaemon(true, exe); err != nil {
+		if err := launchDaemon(true, exe); err != nil {
 			fmt.Println(" ✗")
 			restoreErr := os.Rename(bakPath, exe)
 			if plan.Present {
