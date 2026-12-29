@@ -75,7 +75,7 @@ type Target interface {
 	DecodeProvenance([]byte) (Provenance, error)
 	ScanSource(func(func(Record) error) error, func(Tuple) error) error
 	ScanCanonical(pebble.Reader, func(Tuple) error) error
-	CheckIndexes(pebble.Reader) error
+	CheckIndexes(string, pebble.Reader) error
 }
 
 type state struct {

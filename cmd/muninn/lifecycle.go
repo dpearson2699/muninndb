@@ -317,6 +317,10 @@ func checkStartArgs(args []string) error {
 }
 
 func runStart(webEnabled bool) error {
+	return startDaemon(webEnabled, "")
+}
+
+func startDaemon(webEnabled bool, candidate string) error {
 	dataDir := defaultDataDir()
 	pidPath := filepath.Join(dataDir, "muninn.pid")
 
@@ -365,13 +369,13 @@ func runStart(webEnabled bool) error {
 		fmt.Fprintln(os.Stderr, "If no daemon should be running, find and stop the process holding the lock:")
 		fmt.Fprintf(os.Stderr, "  fuser %s/pebble/LOCK\n", dataDir)
 		fmt.Fprintf(os.Stderr, "  lsof  %s/pebble/LOCK\n", dataDir)
-		os.Exit(1)
+		return errors.New("database lock held by another process")
 	}
 
 	// Ensure data directory exists
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create data dir: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	// Determine dev mode from os.Args
@@ -392,7 +396,11 @@ func runStart(webEnabled bool) error {
 	_, _ = rand.Read(nonceBuf[:])
 	bootNonce := hex.EncodeToString(nonceBuf[:])
 
-	cmd := exec.Command(os.Args[0], args...)
+	executable := os.Args[0]
+	if candidate != "" {
+		executable = candidate
+	}
+	cmd := exec.Command(executable, args...)
 	cmd.SysProcAttr = daemonSysProcAttr()
 	daemonExtraSetup(cmd)
 	cmd.Stdout = nil
@@ -412,7 +420,7 @@ func runStart(webEnabled bool) error {
 			lf.Close()
 		}
 		fmt.Fprintf(os.Stderr, "failed to start: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	// Close parent's copy — child has inherited the fd
@@ -428,6 +436,7 @@ func runStart(webEnabled bool) error {
 	exitCh := make(chan error, 1)
 	go func() {
 		exitCh <- cmd.Wait()
+		close(exitCh)
 	}()
 
 	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPortFromArgs(args)) + "/mcp/health"
@@ -455,8 +464,17 @@ func runStart(webEnabled bool) error {
 		fmt.Println()
 		return nil
 	}
+	if candidate != "" {
+		stopErr := stopFailedCandidate(cmd.Process, exitCh)
+		readyErr = errors.Join(readyErr, stopErr)
+		if pid, err := readPID(pidPath); stopErr == nil && err == nil && pid == cmd.Process.Pid {
+			readyErr = errors.Join(readyErr, removeSidecars(dataDir, pidPath))
+		}
+	}
 	if errors.Is(readyErr, errDaemonExitedEarly) {
-		_ = os.Remove(pidPath)
+		if candidate == "" {
+			_ = os.Remove(pidPath)
+		}
 		fmt.Fprintf(os.Stderr, "muninn exited before becoming ready: %v\n", readyErr)
 	} else {
 		fmt.Fprintf(os.Stderr, "muninn started but readiness check failed: %v\n", readyErr)
@@ -467,6 +485,26 @@ func runStart(webEnabled bool) error {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "  For more detail: muninn logs")
 	return readyErr
+}
+
+func stopFailedCandidate(proc *os.Process, exited <-chan error) error {
+	select {
+	case <-exited:
+		return nil
+	default:
+	}
+	if err := stopProcess(proc); err == nil {
+		select {
+		case <-exited:
+			return nil
+		case <-time.After(upgradeDaemonStopTimeout):
+		}
+	}
+	if err := proc.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("stop failed upgrade candidate: %w", err)
+	}
+	<-exited
+	return nil
 }
 
 // removeSidecars deletes the PID file and the address file that the daemon

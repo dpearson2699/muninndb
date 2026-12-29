@@ -78,7 +78,7 @@ func main() {
 	case "status":
 		runStatus()
 	case "doctor", "doctor:inspect", "doctor:compact", "doctor:remove-legacy-db":
-		runDoctor(rest)
+		runDoctor(doctorArgs(os.Args[1:]))
 	case "exec":
 		runExec(rest)
 	case "remember":

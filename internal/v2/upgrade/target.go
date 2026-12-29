@@ -73,6 +73,9 @@ func (t *productionTarget) prepare(root codec.NodeRoot, source pebble.Reader, wo
 	if source == nil {
 		return nil
 	}
+	if err := work.DeleteRange(projectionClaims, keys.PrefixUpperBound(projectionClaims), pebble.NoSync); err != nil {
+		return err
+	}
 	for _, kind := range []byte{v1.VaultMeta, v1.ContentHash, v1.UpsertKey, v1.AssocFwd, v1.ArchiveAssoc, v1.Engram} {
 		err := scan(source, []byte{kind}, []byte{kind + 1}, func(k, v []byte) error {
 			if len(k) < 9 || kind == v1.VaultMeta && len(k) != 9 {
@@ -106,6 +109,12 @@ func (t *productionTarget) prepare(root codec.NodeRoot, source pebble.Reader, wo
 					rel = binary.BigEndian.Uint16(v)
 				}
 				if rel == uint16(codec.RelSupersedes) {
+					for _, id := range []memoryID{src, dst} {
+						ok, err := t.hasMemory([8]byte(k[1:9]), id)
+						if err != nil || !ok {
+							return err
+						}
+					}
 					vault.graph.add(dst, src)
 				}
 				return work.Set(legacyEdgeKey([8]byte(k[1:9]), src, dst), k, pebble.NoSync)
@@ -330,9 +339,16 @@ func (t *productionTarget) inlineEdge(ws [8]byte, src memoryID, a erf.Associatio
 	if !errors.Is(err, pebble.ErrNotFound) {
 		return false, err
 	}
-	_, err = get(t.source, keys.EngramKey(ws, a.TargetID))
+	return t.hasMemory(ws, a.TargetID)
+}
+
+func (t *productionTarget) hasMemory(ws [8]byte, id memoryID) (bool, error) {
+	_, closer, err := t.source.Get(keys.EngramKey(ws, id))
+	if err == nil {
+		return true, closer.Close()
+	}
 	if errors.Is(err, pebble.ErrNotFound) {
 		return false, nil
 	}
-	return err == nil, err
+	return false, err
 }

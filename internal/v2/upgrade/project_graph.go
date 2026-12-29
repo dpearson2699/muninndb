@@ -1,8 +1,10 @@
 package upgrade
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -45,25 +47,34 @@ func (t *productionTarget) edge(v *importVault, r Record, out rowSink) error {
 			edge.TimePresenceMask |= codec.AssocTimeRestored
 		}
 	}
-	return writeEdge(v, src, dst, edge, archive, out)
+	return t.writeEdge(r, v, src, dst, edge, archive, out)
 }
 
-func writeEdge(v *importVault, src, dst memoryID, edge codec.AssocEdge, archive bool, out rowSink) error {
+func (t *productionTarget) writeEdge(r Record, v *importVault, src, dst memoryID, edge codec.AssocEdge, archive bool, out rowSink) error {
 	rel := uint16(edge.RelType)
 	key := prefix.AssocEdgeKey(v.scope, src, rel, dst)
 	if archive {
 		edge.Weight = edge.PeakWeight
 		key = prefix.ArchiveAssocKey(v.scope, src, rel, dst)
 	}
-	if edge.RelType == codec.RelSupersedes {
-		n := v.graph[dst]
-		if n == nil {
-			return errors.New("missing supersession component")
-		}
-		decl := codec.SupersedeDecl{PredID: dst, SuccID: src, LineageID: n.member.LineageID, Kind: codec.SupersedeKindLink, DeclaredAtNs: edge.CreatedAtNs}
-		if err := out.at(prefix.SupersedeDeclKey(v.scope, dst, src))(codec.EncodeSupersedeDecl(decl)); err != nil {
-			return err
-		}
+	if edge.RelType != codec.RelSupersedes {
+		return t.uniqueRows(r, out).at(key)(codec.EncodeAssocEdge(edge))
+	}
+	declKey := prefix.SupersedeDeclKey(v.scope, dst, src)
+	first, err := t.claim(declKey)
+	if err != nil {
+		return err
+	}
+	if !first {
+		return t.seal(r, out)
+	}
+	n := v.graph[dst]
+	if n == nil || v.graph[src] == nil {
+		return t.seal(r, out)
+	}
+	decl := codec.SupersedeDecl{PredID: dst, SuccID: src, LineageID: n.member.LineageID, Kind: codec.SupersedeKindLink, DeclaredAtNs: edge.CreatedAtNs}
+	if err := out.at(declKey)(codec.EncodeSupersedeDecl(decl)); err != nil {
+		return err
 	}
 	return out.at(key)(codec.EncodeAssocEdge(edge))
 }
@@ -77,9 +88,17 @@ func (t *productionTarget) digest(v *importVault, r Record, out rowSink) error {
 			return t.seal(r, out)
 		}
 		state := codec.DigestState{Stage: byte(stage), InputRev: 1, Status: codec.DigestStatusFailed, Detail: hex.EncodeToString(raw)}
-		return out.at(prefix.DigestStateKey(v.scope, id, state.Stage, [32]byte(raw)))(codec.EncodeDigestState(state))
+		return t.uniqueRows(r, out).at(prefix.DigestStateKey(v.scope, id, state.Stage, [32]byte(raw)))(codec.EncodeDigestState(state))
 	}
+	const (
+		embedFailed  = 0x80
+		enrichFailed = 0x100
+		enrichStage  = 0x04
+	)
 	flags := uint16(raw[0])
+	if len(raw) == 1 && flags&embedFailed != 0 {
+		flags |= enrichFailed
+	}
 	if len(raw) > 1 {
 		flags = binary.LittleEndian.Uint16(raw)
 	}
@@ -95,17 +114,23 @@ func (t *productionTarget) digest(v *importVault, r Record, out rowSink) error {
 	for i := range 8 {
 		stage := byte(1 << i)
 		state := codec.DigestState{Stage: stage, InputRev: 1}
-		if flags&uint16(stage) != 0 {
+		switch {
+		case stage == embedFailed && flags&embedFailed != 0:
+			state.Status = codec.DigestStatusFailed
+		case stage == enrichStage && flags&enrichFailed != 0:
+			state.Status = codec.DigestStatusFailed
+			state.Detail = "0x100"
+		case flags&uint16(stage) != 0:
 			state.Status = codec.DigestStatusApplied
 			state.StageRev = 1
 		}
 		if len(raw) == 34 && i >= 3 && i <= 6 {
 			state.StageRev = max(state.StageRev, binary.BigEndian.Uint64(raw[2+(i-3)*8:]))
 		}
-		if state.StageRev == 0 {
+		if state.StageRev == 0 && state.Status != codec.DigestStatusFailed {
 			continue
 		}
-		if err := out.at(prefix.DigestStateKey(v.scope, id, stage, [32]byte{}))(codec.EncodeDigestState(state)); err != nil {
+		if err := t.uniqueRows(r, out).at(prefix.DigestStateKey(v.scope, id, stage, [32]byte{}))(codec.EncodeDigestState(state)); err != nil {
 			return err
 		}
 	}
@@ -120,27 +145,51 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 	switch r.Family {
 	case "Entity":
 		var e struct {
-			Name       string  `msgpack:"name"`
-			Type       string  `msgpack:"type"`
-			Confidence float32 `msgpack:"confidence"`
-			First      int64   `msgpack:"first_seen"`
-			Last       int64   `msgpack:"updated_at"`
-			Count      int32   `msgpack:"mention_count"`
-			Source     string  `msgpack:"source"`
-			State      string  `msgpack:"state"`
-			MergedInto string  `msgpack:"merged_into"`
+			Name       string  `msgpack:"name" json:"name"`
+			Type       string  `msgpack:"type" json:"type"`
+			Confidence float32 `msgpack:"confidence" json:"confidence"`
+			First      int64   `msgpack:"first_seen" json:"first_seen"`
+			Last       int64   `msgpack:"updated_at" json:"updated_at"`
+			Count      int32   `msgpack:"mention_count" json:"mention_count"`
+			Source     string  `msgpack:"source" json:"source"`
+			State      string  `msgpack:"state" json:"state"`
+			MergedInto string  `msgpack:"merged_into" json:"merged_into"`
 		}
-		if msgpack.Unmarshal(f[1], &e) != nil || e.Name == "" {
+		var err error
+		var extra bool
+		if json.Valid(f[1]) {
+			d := json.NewDecoder(bytes.NewReader(f[1]))
+			d.DisallowUnknownFields()
+			if d.Decode(&e) != nil {
+				extra = true
+				err = json.Unmarshal(f[1], &e)
+			}
+		} else {
+			d := msgpack.NewDecoder(bytes.NewReader(f[1]))
+			d.DisallowUnknownFields(true)
+			if d.Decode(&e) != nil {
+				extra = true
+				err = msgpack.Unmarshal(f[1], &e)
+			}
+		}
+		if err != nil || e.Name == "" {
 			return t.seal(r, out)
 		}
 		rec := codec.EntityRecord{Name: e.Name, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
-		if e.Source != "" || e.State != "" || e.MergedInto != "" {
+		if extra || e.Count < 0 || (e.Source != "" && e.Source != "inline") || (e.State != "" && e.State != "active") || e.MergedInto != "" {
 			if err := t.seal(r, out); err != nil {
 				return err
 			}
 		}
-		return out.at(prefix.EntityKey(s, e.Name))(codec.EncodeEntityRecord(rec))
+		return t.uniqueRows(r, out).at(prefix.EntityKey(s, e.Name))(codec.EncodeEntityRecord(rec))
 	case "EntityEngramLink":
+		exists, err := t.hasMemory([8]byte(r.Vault), memoryID(f[0]))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return t.seal(r, out)
+		}
 		key := keys.EntityKey([8]byte(r.Vault), [8]byte(f[1]))
 		raw, err := get(t.source, key)
 		if errors.Is(err, pebble.ErrNotFound) {
@@ -169,13 +218,13 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 			}
 		}
 		rec := codec.RelationshipRecord{From: string(f[1]), Predicate: string(f[2]), To: string(f[3]), Confidence: rel.Weight, CreatedAtNs: rel.Updated}
-		return out.at(prefix.RelationshipKey(s, memoryID(f[0]), rec.From, rec.Predicate, rec.To))(codec.EncodeRelationshipRecord(rec))
+		return t.uniqueRows(r, out).at(prefix.RelationshipKey(s, memoryID(f[0]), rec.From, rec.Predicate, rec.To))(codec.EncodeRelationshipRecord(rec))
 	case "CoOccurrence":
 		a, b := string(f[0]), string(f[1])
 		if b < a {
 			a, b = b, a
 		}
-		return out.at(prefix.CoOccurrenceKey(s, a, b))(codec.EncodeCoOccurrence(codec.CoOccurrence{Count: uint64(binary.BigEndian.Uint32(f[2]))}))
+		return t.uniqueRows(r, out).at(prefix.CoOccurrenceKey(s, a, b))(codec.EncodeCoOccurrence(codec.CoOccurrence{Count: uint64(binary.BigEndian.Uint32(f[2]))}))
 	case "ProspectiveIntent":
 		var intent struct {
 			Cues []string `msgpack:"q"`

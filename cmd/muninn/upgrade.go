@@ -375,27 +375,23 @@ func runUpgrade(args []string) {
 		fmt.Println()
 
 		dir := defaultDataDir()
-		plan, err := upgrade.PreflightUpdate(dir, upgrade.NewTarget())
+		update := newDatabaseUpdate(dir, current, latest)
+		daemonWasRunning := isDaemonRunning()
+		plan, err := update.prepare("", func() error {
+			if !daemonWasRunning {
+				return nil
+			}
+			return upgradeStep("Stopping daemon...", func() error {
+				if !stopDaemonForUpgrade(filepath.Join(dir, "muninn.pid"), upgradeDaemonStopTimeout) {
+					return errors.New("the daemon is still running and could not be stopped. If it was started with elevated privileges, stop it the same way (for example 'sudo muninn stop' or systemctl), then upgrade again.")
+				}
+				return nil
+			})
+		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			osExit(1)
 			return
-		}
-		update := newDatabaseUpdate(dir, current, latest)
-		daemonWasRunning := isDaemonRunning()
-
-		if daemonWasRunning {
-			fmt.Printf("  %-28s", "Stopping daemon...")
-			pidPath := filepath.Join(defaultDataDir(), "muninn.pid")
-			if !stopDaemonForUpgrade(pidPath, upgradeDaemonStopTimeout) {
-				fmt.Println(" ✗")
-				fmt.Fprintln(os.Stderr, "the daemon is still running and could not be stopped.")
-				fmt.Fprintln(os.Stderr, "If it was started with elevated privileges, stop it the same way")
-				fmt.Fprintln(os.Stderr, "(for example 'sudo muninn stop' or systemctl), then upgrade again.")
-				osExit(1)
-				return
-			}
-			fmt.Println(" ✓")
 		}
 
 		fmt.Println("  Running brew upgrade...")
@@ -409,9 +405,9 @@ func runUpgrade(args []string) {
 			osExit(1)
 			return
 		}
-		if plan.Present {
-			candidate, err := exec.LookPath("muninn")
-			if err == nil {
+		candidate, err := exec.LookPath("muninn")
+		if plan.Present || daemonWasRunning {
+			if err == nil && plan.Present {
 				err = update.trial(candidate, plan)
 			}
 			if err != nil {
@@ -423,10 +419,14 @@ func runUpgrade(args []string) {
 		if daemonWasRunning {
 			fmt.Println()
 			fmt.Printf("  %-28s", "Restarting daemon...")
-			if err := runStart(true); err != nil {
+			if err := startDaemon(true, candidate); err != nil {
+				if plan.Present {
+					err = errors.Join(err, upgrade.TrialRollback(dir, update.Update.ID))
+				}
 				fmt.Println(" ✗")
 				fmt.Fprintf(os.Stderr, "  Failed to restart daemon: %v\n", err)
 				osExit(1)
+				return
 			}
 			fmt.Println(" ✓")
 			fmt.Println()
@@ -997,15 +997,6 @@ func selfUpdate(latest string) error {
 	defer os.Remove(tmpPath)
 	dir := defaultDataDir()
 	update := newDatabaseUpdate(dir, muninnVersion(), latest)
-	plan, err := upgrade.PreflightUpdate(dir, upgrade.NewTarget())
-	if err != nil {
-		return err
-	}
-	if plan.Present {
-		if err := update.run(tmpPath, daemonMigratingTimeout()); err != nil {
-			return err
-		}
-	}
 	// Keep the outgoing binary. Without it, backing out a bad upgrade means
 	// re-downloading the previous release — from a machine whose muninn is already
 	// broken, at the moment its operator least wants a network dependency.
@@ -1016,21 +1007,14 @@ func selfUpdate(latest string) error {
 		return err
 	}
 
-	pidPath := filepath.Join(defaultDataDir(), "muninn.pid")
-	if err := upgradeStep("Stopping daemon...", func() error {
-		stopped, stopErr := stopDaemonInstances(pidPath, upgradeDaemonStopTimeout)
-		if stopErr != nil {
-			return stopErr
-		}
-		if stopped {
-			// A live process was found and confirmed stopped even though
-			// isDaemonRunning() (PID-file-only) said no daemon was running —
-			// e.g. the exe-scan found a daemon with no PID file (#792). Make
-			// sure the restart step below still fires for it.
-			daemonWasRunning = true
-		}
-		return nil
-	}); err != nil {
+	plan, err := update.prepare(tmpPath, func() error {
+		return upgradeStep("Stopping daemon...", func() error {
+			stopped, err := stopDaemonInstances(filepath.Join(dir, "muninn.pid"), upgradeDaemonStopTimeout)
+			daemonWasRunning = daemonWasRunning || stopped
+			return err
+		})
+	})
+	if err != nil {
 		return err
 	}
 
@@ -1038,6 +1022,11 @@ func selfUpdate(latest string) error {
 		return err
 	}
 
+	return update.install(tmpPath, exe, bakPath, plan, daemonWasRunning)
+}
+
+func (update databaseUpdate) install(tmpPath, exe, bakPath string, plan upgrade.UpdatePlan, daemonWasRunning bool) error {
+	dir := update.Dir
 	if err := upgradeStep("Installing...", func() error {
 		return os.Rename(tmpPath, exe)
 	}); err != nil {
@@ -1052,16 +1041,13 @@ func selfUpdate(latest string) error {
 	// Restart daemon if it was running before
 	if daemonWasRunning {
 		fmt.Printf("  %-28s", "Restarting daemon...")
-		if err := runStart(true); err != nil {
+		if err := startDaemon(true, exe); err != nil {
 			fmt.Println(" ✗")
-			if errors.Is(err, errDaemonExitedEarly) {
-				restoreErr := os.Rename(bakPath, exe)
-				if plan.Present {
-					restoreErr = errors.Join(restoreErr, upgrade.TrialRollback(dir, update.Update.ID))
-				}
-				return errors.Join(fmt.Errorf("restart failed: %w", err), restoreErr)
+			restoreErr := os.Rename(bakPath, exe)
+			if plan.Present {
+				restoreErr = errors.Join(restoreErr, upgrade.TrialRollback(dir, update.Update.ID))
 			}
-			return fmt.Errorf("restart failed: %w", err)
+			return errors.Join(fmt.Errorf("restart failed: %w", err), restoreErr)
 		}
 		fmt.Println(" ✓")
 	}

@@ -162,7 +162,7 @@ func (g *guard) restore(b backup) error {
 	return syncPath(root)
 }
 
-func RunTrial(dir string, u Update, opt Options, workspace uint64, prepare func(pebble.Reader) error) error {
+func RunTrial(dir string, u Update, opt Options, workspace uint64, prepare func(string, pebble.Reader) error) error {
 	if opt.Target == nil || prepare == nil {
 		return errors.New("trial requires a v2 target and preparation function")
 	}
@@ -210,7 +210,7 @@ func RunTrial(dir string, u Update, opt Options, workspace uint64, prepare func(
 		err = migrateForward(db, opt.Target, len(s.Ledger), opt.AppliedAt)
 		if err == nil {
 			view := db.NewSnapshot()
-			err = errors.Join(prepare(view), view.Close())
+			err = errors.Join(prepare(dir, view), view.Close())
 		}
 		err = errors.Join(err, db.Close())
 	}
@@ -242,6 +242,26 @@ type UpdatePlan struct {
 	Present       bool
 	Workspace     uint64
 	MigrationHead uint64
+}
+
+func EstimateUpdate(dir string) (bool, error) {
+	path := filepath.Join(dir, live)
+	present, err := directory(path)
+	if err != nil || !present {
+		return present, err
+	}
+	_, size, err := inventory(dir, live)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	_, err = budget(path, dir, SpaceProbe{Workspace: size})
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return true, err
 }
 
 func PreflightUpdate(dir string, t Target) (UpdatePlan, error) {

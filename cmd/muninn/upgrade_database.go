@@ -38,21 +38,41 @@ func candidateDatabaseUpdate(in io.Reader, out io.Writer, at time.Time) error {
 	if req.Protocol != updateProtocol || req.Dir == "" {
 		return errors.New("incompatible database upgrade protocol")
 	}
-	target := upgrade.NewTarget()
-	plan, err := upgrade.PreflightUpdate(req.Dir, target)
-	if err != nil {
-		return err
-	}
-	if !plan.Present {
-		return errors.New("v2 database disappeared during upgrade")
-	}
 	if req.Trial {
+		target := upgrade.NewTarget()
+		plan, err := upgrade.PreflightUpdate(req.Dir, target)
+		if err != nil {
+			return err
+		}
+		if !plan.Present {
+			return errors.New("v2 database disappeared during upgrade")
+		}
 		err = upgrade.RunTrial(req.Dir, req.Update, upgrade.Options{Target: target, AppliedAt: at}, plan.Workspace, target.CheckIndexes)
 		if err != nil {
 			return err
 		}
 	}
 	return json.NewEncoder(out).Encode(updateProtocol)
+}
+
+func (req databaseUpdate) prepare(candidate string, stop func() error) (upgrade.UpdatePlan, error) {
+	present, err := upgrade.EstimateUpdate(req.Dir)
+	if err != nil {
+		return upgrade.UpdatePlan{}, err
+	}
+	if present && candidate != "" {
+		if err := req.run(candidate, daemonMigratingTimeout()); err != nil {
+			return upgrade.UpdatePlan{}, err
+		}
+	}
+	if err := stop(); err != nil {
+		return upgrade.UpdatePlan{}, err
+	}
+	plan, err := upgrade.PreflightUpdate(req.Dir, upgrade.NewTarget())
+	if err == nil && present && !plan.Present {
+		return plan, errors.New("v2 database disappeared during upgrade")
+	}
+	return plan, err
 }
 
 func (req databaseUpdate) run(candidate string, timeout time.Duration) error {

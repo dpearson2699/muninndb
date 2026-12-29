@@ -120,7 +120,7 @@ func (*target) DecodeProvenance(raw []byte) (p Provenance, err error) {
 	err = json.Unmarshal(raw, &p)
 	return
 }
-func (t *target) CheckIndexes(pebble.Reader) error {
+func (t *target) CheckIndexes(string, pebble.Reader) error {
 	if t.brokenIndex {
 		return errors.New("bad index")
 	}

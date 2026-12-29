@@ -26,7 +26,7 @@ func IndexImportedMemory(b *pebble.Batch, s prefix.Scope, h *codec.HeaderV2, con
 	if err := indexMemoryHeaderScratch(scratch, s, h); err != nil {
 		return err
 	}
-	if !h.State.IsRetired() || h.CarriesSupersessionSignature() {
+	if eligibleForFTS(h) {
 		ledger := BuildDocLedger(FTSDocument{Concept: h.Concept, CreatedBy: h.CreatedBy, Content: content, Tags: h.Tags})
 		if err := applyFTSUpsert(scratch, s, h.ID, ledger); err != nil {
 			return err

@@ -645,6 +645,10 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 	}, nil
 }
 
+func eligibleForFTS(h *codec.HeaderV2) bool {
+	return !h.State.IsRetired() || h.CarriesSupersessionSignature()
+}
+
 func (s *Store) execUpdateTags(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedUpdateTags, nowNs int64) (UpdateTagsResult, error) {
 	hdr, found, err := readHeaderScratch(scratch, scope, cmd.id)
 	if err != nil {
@@ -665,8 +669,7 @@ func (s *Store) execUpdateTags(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return UpdateTagsResult{}, err
 	}
 
-	isPlainTrash := hdr.State == codec.StateSoftDeleted && !hdr.CarriesSupersessionSignature()
-	if !isPlainTrash {
+	if eligibleForFTS(hdr) {
 		bodyRaw, foundBody, err := scratch.Get(prefix.BodyV2Key(scope, hdr.ID))
 		if err != nil {
 			return UpdateTagsResult{}, err

@@ -20,9 +20,36 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
+var projectionClaims = []byte{prefix.StagingScratch, 0xf2}
+
+func (t *productionTarget) claim(key []byte) (bool, error) {
+	k := append(projectionClaims, key...)
+	_, err := get(t.work, k)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return true, t.work.Set(k, nil, pebble.NoSync)
+	}
+	return false, err
+}
+
+func (t *productionTarget) uniqueRows(r Record, out rowSink) rowSink {
+	return func(k, v []byte) error {
+		first, err := t.claim(k)
+		if err != nil {
+			return err
+		}
+		if !first {
+			return t.seal(r, out)
+		}
+		return out(k, v)
+	}
+}
+
 func (t *productionTarget) seal(r Record, out rowSink) error {
 	hash := sha256.Sum256(r.SourceKey)
 	key := append(t.global(prefix.KindGlobalSealedLegacyArchive), hash[:]...)
+	if first, err := t.claim(key); err != nil || !first {
+		return err
+	}
 	data := binary.BigEndian.AppendUint64(nil, uint64(len(r.SourceKey)))
 	data = append(data, r.SourceKey...)
 	data = append(data, r.SourceValue...)
@@ -153,20 +180,13 @@ func (t *productionTarget) project(r Record, out rowSink) error {
 		a, b := f[0], f[1]
 		if bytes.Compare(a, b) > 0 {
 			a, b = b, a
-			reverse := keys.ContradictionKey([8]byte(r.Vault), binary.BigEndian.Uint32(f[3]), binary.BigEndian.Uint16(f[4]), memoryID(a))
-			other, err := get(t.source, reverse)
-			if err == nil && len(other) >= 16 && bytes.Equal(other[:16], b) {
-				return t.seal(r, out)
-			}
-			if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-				return err
-			}
 		}
+		key := prefix.ContradictionKey(s, memoryID(a), memoryID(b))
 		data, err := msgpack.Marshal(f)
 		if err != nil {
 			return err
 		}
-		return out.fields(prefix.ContradictionKey(s, memoryID(a), memoryID(b)), data)
+		return t.uniqueRows(r, out).fields(key, data)
 	case "Transition", "Ordinal", "Episode", "EpisodeFrame", "Coherence", "VaultWeights", "DreamState", "RecallEvent", "RecallReadOnlyHeader", "RecallLabel", "RecallDayMarker":
 		return importedState(r, s, out)
 	case "Entity", "EntityEngramLink", "Relationship", "CoOccurrence", "ProspectiveIntent":
@@ -293,6 +313,9 @@ func (t *productionTarget) memory(r Record, v *importVault, out rowSink) error {
 			return err
 		}
 		if !use {
+			if err := t.seal(r, out); err != nil {
+				return err
+			}
 			continue
 		}
 		edge := codec.AssocEdge{RelType: codec.RelType(a.RelType), Weight: a.Weight, PeakWeight: a.Weight, Confidence: a.Confidence}
@@ -304,7 +327,7 @@ func (t *productionTarget) memory(r Record, v *importVault, out rowSink) error {
 			edge.TimePresenceMask |= codec.AssocTimeLastActivated
 			edge.LastActivatedAtNs = int64(a.LastActivated) * int64(time.Second)
 		}
-		if err := writeEdge(v, e.ID, a.TargetID, edge, false, out); err != nil {
+		if err := t.writeEdge(r, v, e.ID, a.TargetID, edge, false, out); err != nil {
 			return err
 		}
 	}

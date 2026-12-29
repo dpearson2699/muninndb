@@ -24,13 +24,16 @@ func (t *productionTarget) BuildIndexes(db *pebble.DB) error {
 	return indexRows(db, db)
 }
 
-func (t *productionTarget) CheckIndexes(db pebble.Reader) (err error) {
+func (t *productionTarget) CheckIndexes(dir string, db pebble.Reader) (err error) {
 	state, err := readState(db, t)
 	if err != nil {
 		return err
 	}
 	allowHistory := state.ActiveSeq > 0 && (state.Import == nil || state.ActiveSeq > state.Import.Cutover)
-	path, err := os.MkdirTemp("", "muninn-index-check-*")
+	if dir == "" {
+		return errors.New("index check requires a data directory")
+	}
+	path, err := os.MkdirTemp(dir, fmt.Sprintf(".v2-import-%d-*", os.Getpid()))
 	if err != nil {
 		return err
 	}
@@ -314,7 +317,8 @@ func indexRows(src pebble.Reader, dst *pebble.DB) error {
 			if h.LineageID != m.LineageID {
 				return errors.New("lineage header mismatch")
 			}
-			path := codec.LineagePath{ParentIDs: parents[s][id], State: h.State, HasValidFrom: h.HasValidFrom(), ValidFromNs: h.ValidFromNs, HasValidUntil: h.HasValidUntil(), ValidUntilNs: h.ValidUntilNs}
+			from, hasFrom := h.EffectiveValidFromNs()
+			path := codec.LineagePath{ParentIDs: parents[s][id], State: h.State, HasValidFrom: hasFrom, ValidFromNs: from, HasValidUntil: h.HasValidUntil(), ValidUntilNs: h.ValidUntilNs}
 			if b.Count() >= 2048 || b.Len() >= 4<<20 {
 				if err := flush(); err != nil {
 					return err

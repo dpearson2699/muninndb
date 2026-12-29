@@ -335,7 +335,7 @@ func (g *guard) convert(opt Options) error {
 			if provenance != nil && s.ActiveSeq != provenance.Cutover {
 				return errors.New("incorrect cutover position")
 			}
-			return verify(d, db, opt.Target)
+			return verify(g.dir, d, db, opt.Target)
 		})
 		return errors.Join(err, f.lock.Close())
 	}
