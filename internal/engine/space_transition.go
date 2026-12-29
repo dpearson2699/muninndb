@@ -17,10 +17,16 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 func (s *semanticEngine) run() {
 	ctx := s.engine.stopCtx
+	if s.manager != nil {
+		if err := s.manager.WaitUntilReady(ctx); err != nil {
+			return
+		}
+	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -48,7 +54,7 @@ func (s *semanticEngine) wake(name string) {
 	e := s.engine
 	ws := e.store.ResolveVaultPrefix(name)
 	v := s.vault(ws)
-	v.dirty.Store(true)
+	v.pending.Store(&name)
 	if !v.running.CompareAndSwap(false, true) {
 		return
 	}
@@ -59,13 +65,17 @@ func (s *semanticEngine) wake(name string) {
 			return
 		case <-time.After(15 * time.Millisecond):
 		}
-		v.dirty.Store(false)
 		defer func() {
 			v.running.Store(false)
-			if v.dirty.Load() {
-				s.wake(name)
+			if pending := v.pending.Load(); pending != nil {
+				s.wake(*pending)
 			}
 		}()
+		pending := v.pending.Swap(nil)
+		if pending == nil {
+			return
+		}
+		name := *pending
 		ctx := e.stopCtx
 		if s.writable(ctx) != nil {
 			return
@@ -108,20 +118,40 @@ func (e *Engine) beginSpaceWrite(name string) ([8]byte, func(), error) {
 	return ws, func() { v.revision.Add(1); release(); e.semantic.wake(name) }, nil
 }
 
-func (e *Engine) markCaller(ws [8]byte, name string, id storage.ULID) {
-	s := e.semantic
-	if s == nil {
-		return
+func (s *semanticEngine) initializeSpace(ctx context.Context, name string, ws [8]byte) error {
+	spec, id, err := s.configured()
+	if err != nil {
+		return nil
 	}
-	if name == "" {
-		name = "default"
+	v := s.vault(ws)
+	v.initMu.Lock()
+	defer v.initMu.Unlock()
+	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
+	if err != nil || raw != nil {
+		return err
+	}
+	dim, err := s.engine.store.VaultEmbedDimOnDisk(ws)
+	if err != nil || dim != 0 {
+		return err
+	}
+	if err := s.writable(ctx); err != nil {
+		return err
+	}
+	m := storage.ActiveManifest(spaces.Space{ID: id, Dim: spec.Dim}, spec, id)
+	m.SampleRev = v.sampleRev.Load()
+	data, err := msgpack.Marshal(m)
+	if err != nil {
+		return err
 	}
 	batch := s.persistence.newBatch()
 	defer batch.Close()
-	storage.BatchSet(batch, callerKey(ws, id), []byte{1})
-	if err := s.commit(e.stopCtx, name, ws, batch); err != nil {
-		slog.Error("record caller embedding", "error", err)
+	if err := batch.Set(keys.SpaceManifestKey(ws), data, nil); err != nil {
+		return err
 	}
+	if err := batch.Set(keys.EmbedModelKey(ws), []byte(spec.Model), nil); err != nil {
+		return err
+	}
+	return s.engine.store.CommitVaultRegistration(ws, name, batch)
 }
 
 func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte, job *vaultjob.Job) error {
@@ -167,18 +197,19 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 		}
 		b.Legacy = dim > 0
 		if dim == 0 && job == nil {
-			b.PutSpec(configID, spec)
-			b.Configured[configID] = configID
-			active := spaces.Space{ID: configID, Dim: spec.Dim}
-			b.SetState(spaces.State{Active: active, Desired: active, Epoch: 1})
-			batch := s.persistence.newBatch()
-			defer batch.Close()
-			storage.BatchSet(batch, keys.EmbedModelKey(ws), []byte(spec.Model))
-			if err := s.save(ctx, b, batch); err != nil {
+			if err := s.initializeSpace(ctx, name, ws); err != nil {
 				return err
 			}
-			s.schedule(name, ws, b.spaceManifest)
-			s.notify()
+			m, err := s.manifest(ws)
+			if err != nil {
+				return err
+			}
+			if m.matches(spec) {
+				s.schedule(name, ws, m)
+				s.notify()
+			} else {
+				s.wake(name)
+			}
 			return nil
 		}
 	}
@@ -326,7 +357,10 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 	b.ready = target.ID
 	batch := s.persistence.newBatch()
 	defer batch.Close()
-	if err := s.materialize(ctx, b, target.ID, batch); err != nil {
+	if err := storage.QueueSpacePublication(batch, b.ws, target, len(vectors)); err != nil {
+		return err
+	}
+	if err := batch.Set(keys.EmbedModelKey(b.ws), []byte(b.Specs[target.ID].Model), nil); err != nil {
 		return err
 	}
 	v := s.vault(b.ws)
@@ -341,6 +375,9 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 	if v.revision.Load() != b.revision {
 		return spaces.ErrNotReady
 	}
+	if err := s.stageSwitch(ctx, b, target); err != nil {
+		return err
+	}
 	if rollback {
 		if err := s.transitions.Rollback(b); err != nil {
 			return err
@@ -353,7 +390,9 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 			return err
 		}
 	}
-	b.SampleRev += v.revision.Add(1)
+	v.revision.Add(1)
+	b.SampleRev = max(b.SampleRev, v.sampleRev.Load()) + 1
+	v.sampleRev.Store(b.SampleRev)
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.BeginClear(b.ws)
 		defer e.hnswRegistry.EndClear(b.ws)
@@ -384,7 +423,7 @@ func (s *semanticEngine) repairRollback(ctx context.Context, b *spaceBatch) erro
 	p := calibration.Profile{SpaceID: b.State().Active.ID, Dim: b.State().Active.Dim}
 	gen := s.generation()
 	err := e.store.ScanEngrams(ctx, b.ws, func(eng *storage.Engram) error {
-		if eng.State == storage.StateSoftDeleted || eng.State == storage.StateArchived || len(eng.Embedding) != 0 {
+		if !spaceSearchable(eng) || len(eng.Embedding) != 0 {
 			return nil
 		}
 		rows, err := s.EmbedPassages(ctx, p, gen, []string{eng.Concept + " " + eng.Content})
@@ -392,7 +431,7 @@ func (s *semanticEngine) repairRollback(ctx context.Context, b *spaceBatch) erro
 			return err
 		}
 		hash := storage.EnrichmentInputHash(eng)
-		applied, err := e.store.ApplyEmbeddingAtomic(ctx, b.ws, eng.ID, rows[0], 0, hash, nil)
+		applied, err := e.store.RepairSpaceEmbedding(ctx, b.ws, eng.ID, rows[0], hash, spaceSearchable)
 		if errors.Is(err, storage.ErrSupersededDeleted) {
 			return nil
 		}
@@ -404,6 +443,9 @@ func (s *semanticEngine) repairRollback(ctx context.Context, b *spaceBatch) erro
 			if err := e.hnswRegistry.InsertMissing(ctx, b.ws, eng.ID, rows[0]); err != nil {
 				return err
 			}
+		}
+		if eng.State == storage.StateArchived || eng.State == storage.StateSoftDeleted {
+			return nil
 		}
 		return e.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, hash)
 	})
@@ -465,7 +507,7 @@ func (a *embeddingStore) ApplyEmbeddingAtomic(ctx context.Context, ref plugin.En
 	if !a.allowed(ref.WS) {
 		return false, nil
 	}
-	if marker, err := a.s.persistence.get(callerKey(ref.WS, ref.ID)); err != nil || marker != nil {
+	if marker, err := a.s.persistence.get(keys.CallerEmbeddingKey(ref.WS, ref.ID)); err != nil || marker != nil {
 		return false, err
 	}
 	applied, err := a.atomicStore.ApplyEmbeddingAtomic(ctx, ref, vec, flag, hash)

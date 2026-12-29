@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -13,9 +14,12 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,18 +28,31 @@ type spaceClock struct{ seconds atomic.Int64 }
 func (c *spaceClock) Now() time.Time { return time.Unix(1800000000+c.seconds.Load(), 0) }
 
 type spaceClient struct {
-	prior   chan struct{}
-	dim     int
-	calls   atomic.Int64
-	block   chan struct{}
-	started chan struct{}
-	once    sync.Once
+	manager   *provider.Manager
+	query     chan struct{}
+	dimension func() int
+	bundled   bool
+	prior     chan struct{}
+	dim       int
+	calls     atomic.Int64
+	block     chan struct{}
+	started   chan struct{}
+	once      sync.Once
 }
 
-func (c *spaceClient) Tokenize(t string) []string { return strings.Fields(t) }
+func (c *spaceClient) ProviderManager() *provider.Manager { return c.manager }
+func (c *spaceClient) Tokenize(t string) []string         { return strings.Fields(t) }
 func (c *spaceClient) Embed(ctx context.Context, texts []string) ([]float32, error) {
 	if len(texts) == 160 {
 		c.calls.Add(1)
+		if c.query != nil {
+			c.once.Do(func() { close(c.started) })
+			select {
+			case <-c.query:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 	}
 	out := make([]float32, len(texts)*c.dim)
 	for i := range texts {
@@ -90,7 +107,7 @@ func openSpaceEngine(t *testing.T, dir, model string, c *spaceClient, clock *spa
 	index := fts.New(db)
 	reg := hnsw.NewRegistry(db)
 	spec := spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: model, Dim: c.dim, Revision: "1", Truncation: "256", Pooling: "cls", Quantization: "float32", Normalization: "l2"}
-	e := NewEngine(EngineConfig{Store: store, AuthStore: auth.NewStore(db), FTSIndex: index, HNSWRegistry: reg, Embedder: c, ActivationEngine: activation.New(store, activation.NewFTSAdapter(index), activation.NewHNSWAdapter(reg), c), Spaces: &SpaceConfig{DB: db, Clock: clock, Spec: spec, Passage: passageClient{c}, CalibrationDisabled: off}})
+	e := NewEngine(EngineConfig{Store: store, AuthStore: auth.NewStore(db), FTSIndex: index, HNSWRegistry: reg, Embedder: c, ActivationEngine: activation.New(store, activation.NewFTSAdapter(index), activation.NewHNSWAdapter(reg), c), Spaces: &SpaceConfig{DB: db, Clock: clock, Bundled: c.bundled, Dimension: c.dimension, Spec: spec, Passage: passageClient{c}, CalibrationDisabled: off}})
 	closeEngine := sync.OnceFunc(func() { e.Stop(); require.NoError(t, store.Close()) })
 	t.Cleanup(closeEngine)
 	return e, closeEngine
@@ -279,4 +296,258 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 	vec, err := e.store.GetEmbedding(ctx, ws, id)
 	require.NoError(t, err)
 	require.InDeltaSlice(t, []float32{1, 0}, vec, 0.01)
+}
+
+func TestLiveSpaceFirstWrite(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	_, err := e.Write(t.Context(), &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "apricot", Embedding: []float32{1, 0}})
+	require.NoError(t, err)
+	status, err := e.VaultSpaceStatus(t.Context(), "library")
+	require.NoError(t, err)
+	require.NotNil(t, status.Active)
+	require.False(t, status.Legacy)
+	status = spaceWait(t, e, func(s SpaceStatus) bool {
+		return !e.semantic.vault(e.store.ResolveVaultPrefix("library")).running.Load()
+	})
+	require.False(t, status.Legacy)
+	require.Nil(t, status.Previous)
+}
+
+func TestLiveSpaceHistory(t *testing.T) {
+	dir := t.TempDir()
+	clock := new(spaceClock)
+	ctx := t.Context()
+	e, stop := openSpaceEngine(t, dir, "a", &spaceClient{dim: 2}, clock, true)
+	require.NoError(t, e.RegisterVaultName("library"))
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.Active != nil })
+	r, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "pears", Embedding: []float32{0, 1}})
+	require.NoError(t, err)
+	id, err := storage.ParseULID(r.ID)
+	require.NoError(t, err)
+	_, err = e.Evolve(ctx, "library", r.ID, "apples", "harvest", []float32{1, 0}, "")
+	require.NoError(t, err)
+	stop()
+	e, stop = openSpaceEngine(t, dir, "b", &spaceClient{dim: 3}, clock, true)
+	ws := e.store.ResolveVaultPrefix("library")
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.RollbackEligible && !e.semantic.vault(ws).running.Load() })
+	check := func(dim int) {
+		v, err := e.store.GetEmbedding(ctx, ws, id)
+		require.NoError(t, err)
+		require.Len(t, v, dim)
+		retired, err := e.store.RetiredIDs(ctx, ws)
+		require.NoError(t, err)
+		_, shadows, _, err := e.hnswRegistry.SearchLive(ctx, ws, v, 2, retired.Contains, 2)
+		require.NoError(t, err)
+		require.Len(t, shadows, 1)
+		require.Equal(t, [16]byte(id), shadows[0].ID)
+	}
+	check(3)
+	added, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "garden", Content: "cedar", Embedding: []float32{0, 1, 0}})
+	require.NoError(t, err)
+	later, err := storage.ParseULID(added.ID)
+	require.NoError(t, err)
+	_, err = e.Evolve(ctx, "library", added.ID, "maple", "planting", []float32{1, 0, 0}, "")
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	spaceWait(t, e, func(s SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	_, err = e.RollbackVaultSpace(ctx, "library")
+	require.NoError(t, err)
+	check(2)
+	stop()
+	e, _ = openSpaceEngine(t, dir, "a", &spaceClient{dim: 2}, clock, true)
+	require.Eventually(t, func() bool {
+		v, err := e.store.GetEmbedding(ctx, ws, later)
+		return err == nil && len(v) == 2 && !e.semantic.vault(ws).running.Load()
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func TestLiveSpaceLifecycle(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), false)
+	ctx := t.Context()
+	require.NoError(t, e.RegisterVaultName("library"))
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.Basis == "model_corpus_prior" })
+	r, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "apricot", Embedding: []float32{1, 0}})
+	require.NoError(t, err)
+	id, err := storage.ParseULID(r.ID)
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	for _, op := range []string{"clone", "merge", "import", "clear", "rename"} {
+		t.Run(op, func(t *testing.T) {
+			switch op {
+			case "clear":
+				require.NoError(t, e.ClearVault(ctx, "library"))
+				status, err := e.VaultSpaceStatus(ctx, "library")
+				require.NoError(t, err)
+				require.NotNil(t, status.Active)
+				spaceWait(t, e, func(s SpaceStatus) bool { return s.Basis == "model_corpus_prior" })
+				return
+			case "rename":
+				spaceWait(t, e, func(s SpaceStatus) bool {
+					v := e.semantic.vault(e.store.ResolveVaultPrefix("library"))
+					idle := !v.running.Load()
+					v.probes.Range(func(_, _ any) bool { idle = false; return false })
+					return idle
+				})
+				require.NoError(t, e.RenameVault(ctx, "library", op))
+			case "clone":
+				job, err := e.StartClone(ctx, "library", op)
+				require.NoError(t, err)
+				require.Empty(t, waitForJob(t, e, job.ID, 5*time.Second).Snapshot().Error)
+			case "merge":
+				require.NoError(t, e.RegisterVaultName(op))
+				job, err := e.StartMerge(ctx, "library", op, false)
+				require.NoError(t, err)
+				require.Empty(t, waitForJob(t, e, job.ID, 5*time.Second).Snapshot().Error)
+			case "import":
+				var archive bytes.Buffer
+				_, err := e.ExportVault(ctx, "library", "custom", 2, false, &archive)
+				require.NoError(t, err)
+				job, err := e.StartImport(ctx, op, "custom", 2, false, &archive)
+				require.NoError(t, err)
+				require.Empty(t, waitForJob(t, e, job.ID, 5*time.Second).Snapshot().Error)
+			}
+			if op != "rename" {
+				res, err := e.Activate(ctx, &mbp.ActivateRequest{Vault: op, Context: []string{"apricot"}, ReadOnly: true, IncludeWeak: true})
+				require.NoError(t, err)
+				require.False(t, res.SemanticDegraded, res.SemanticDegradedReason)
+				require.NotEmpty(t, res.Activations)
+				require.Equal(t, r.ID, res.Activations[0].ID)
+			}
+			ws := e.store.ResolveVaultPrefix(op)
+			require.Eventually(t, func() bool {
+				status, err := e.VaultSpaceStatus(ctx, op)
+				return err == nil && status.Basis == "model_corpus_prior" && !status.Legacy && !e.semantic.vault(ws).running.Load()
+			}, time.Second, 5*time.Millisecond)
+			if op == "rename" {
+				return
+			}
+			marker, err := e.semantic.persistence.get(keys.CallerEmbeddingKey(ws, id))
+			require.NoError(t, err)
+			require.NotEmpty(t, marker)
+			job, err := e.StartReembedVault(ctx, op, "custom")
+			require.NoError(t, err)
+			require.Empty(t, waitForJob(t, e, job.ID, 5*time.Second).Snapshot().Error)
+			vec, err := e.store.GetEmbedding(ctx, ws, id)
+			require.NoError(t, err)
+			require.InDeltaSlice(t, []float32{1, 0}, vec, 0.01)
+		})
+	}
+}
+
+type spaceOutage struct{}
+
+func (spaceOutage) Error() string                             { return "service unavailable" }
+func (spaceOutage) ProviderStatusCode() int                   { return 503 }
+func (spaceOutage) ProviderName() string                      { return "test" }
+func (spaceOutage) ProviderRetryAfter() (time.Duration, bool) { return 0, false }
+
+func TestLiveCalibrationTrafficAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	clock := new(spaceClock)
+	ctx := t.Context()
+	e, stop := openSpaceEngine(t, dir, "custom", &spaceClient{dim: 2}, clock, true)
+	require.NoError(t, e.RegisterVaultName("library"))
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.Active != nil })
+	write := func(i int) {
+		_, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: fmt.Sprintf("apples %d", i), Embedding: []float32{0, 1}})
+		require.NoError(t, err)
+	}
+	for i := range 64 {
+		write(i)
+	}
+	stop()
+	m := provider.NewManager(provider.ManagerConfig{Name: "test", InitialState: provider.StateHealthy})
+	defer m.Stop()
+	c := &spaceClient{dim: 2, manager: m, started: make(chan struct{}), query: make(chan struct{})}
+	e, stop = openSpaceEngine(t, dir, "custom", c, clock, false)
+	select {
+	case <-c.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no calibration probe")
+	}
+	ws := e.store.ResolveVaultPrefix("library")
+	manifest, err := e.semantic.manifest(ws)
+	require.NoError(t, err)
+	target := e.semantic.target("library", ws, manifest)
+	for i := range 32 {
+		write(64 + i)
+	}
+	close(c.query)
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.Basis == "vault_calibrated" })
+	saved, err := e.semantic.snapshot(ws, manifest.State.Active.ID)
+	require.NoError(t, err)
+	assert.Equal(t, target.SampleRev, saved.Target.SampleRev)
+	require.Equal(t, provider.StateDegradedTransient, m.RecordProbeOutcome(m.Generation(), spaceOutage{}))
+	check := func() {
+		status, err := e.VaultSpaceStatus(ctx, "library")
+		require.NoError(t, err)
+		assert.Equal(t, "ready", status.Calibration)
+		assert.Equal(t, "vault_calibrated", status.Basis)
+	}
+	check()
+	require.Equal(t, provider.StateHealthy, m.RecordProbeOutcome(m.Generation(), nil))
+	assert.NoError(t, e.semantic.AwaitPermit(ctx, target.Profile, target.ProviderGen))
+	check()
+	stop()
+	fresh := provider.NewManager(provider.ManagerConfig{Name: "test", InitialState: provider.StateHealthy})
+	defer fresh.Stop()
+	reopened := &spaceClient{dim: 2, manager: fresh}
+	e, stop = openSpaceEngine(t, dir, "custom", reopened, clock, false)
+	check()
+	stop()
+	require.Zero(t, reopened.calls.Load())
+}
+
+func TestLiveSpaceBootRecovery(t *testing.T) {
+	m := provider.NewManager(provider.ManagerConfig{Name: "test", InitialState: provider.StateDegradedTransient})
+	defer m.Stop()
+	var dim atomic.Int32
+	c := &spaceClient{manager: m, dim: 2, dimension: func() int { return int(dim.Load()) }}
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", c, new(spaceClock), true)
+	require.NoError(t, e.RegisterVaultName("library"))
+	v := e.semantic.vault(e.store.ResolveVaultPrefix("library"))
+	require.Eventually(t, func() bool { return !v.running.Load() }, time.Second, time.Millisecond)
+	dim.Store(2)
+	require.Equal(t, provider.StateHealthy, m.RecordProbeOutcome(m.Generation(), nil))
+	require.Eventually(t, func() bool {
+		status, err := e.VaultSpaceStatus(t.Context(), "library")
+		return err == nil && status.Active != nil && status.Active.RawDim == 2
+	}, time.Second, time.Millisecond)
+}
+
+func TestLiveCalibrationBundledOptOut(t *testing.T) {
+	c := &spaceClient{dim: 384, bundled: true}
+	e, _ := openSpaceEngine(t, t.TempDir(), "bge-small-en-v1.5", c, new(spaceClock), true)
+	require.NoError(t, e.RegisterVaultName("library"))
+	s := spaceWait(t, e, func(s SpaceStatus) bool { return s.Active != nil })
+	require.Equal(t, "bundled_profile", s.Basis)
+	ws := e.store.ResolveVaultPrefix("library")
+	m, err := e.semantic.manifest(ws)
+	require.NoError(t, err)
+	require.Equal(t, 0.520, e.semantic.floor("library", ws, m, e.ResolveVaultPlasticity("library")).B)
+	require.Zero(t, c.calls.Load())
+}
+
+func TestReplicatedSpaceRevisions(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	ws := e.store.ResolveVaultPrefix("library")
+	v := e.semantic.vault(ws)
+	batch := e.semantic.persistence.newBatch()
+	defer batch.Close()
+	id := storage.NewULID()
+	require.NoError(t, batch.Set(keys.EmbeddingKey(ws, id), []byte{1}, nil))
+	require.NoError(t, batch.Set(keys.CallerEmbeddingKey(ws, id), []byte{1}, nil))
+	for range 1000 {
+		release := e.BeginReplicatedSpaces(batch.Repr())
+		require.NotNil(t, release)
+		release()
+	}
+	require.Equal(t, uint64(1000), v.revision.Load())
+	require.Zero(t, v.sampleRev.Load())
+	require.NoError(t, batch.Set(keys.EmbedModelKey(ws), []byte("replacement"), nil))
+	require.NoError(t, batch.Set(keys.SpaceManifestKey(ws), []byte{1}, nil))
+	release := e.BeginReplicatedSpaces(batch.Repr())
+	require.NotNil(t, release)
+	release()
+	require.Equal(t, uint64(1), v.sampleRev.Load())
 }

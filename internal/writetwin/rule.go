@@ -248,10 +248,11 @@ func WilsonLower(k, n int) float64 {
 func Estimate(newestFirst []float64) (Threshold, string, float64) {
 	writes := make([]calibration.OrdinaryWrite, 0, len(newestFirst))
 	for i := len(newestFirst) - 1; i >= 0; i-- {
-		if math.IsNaN(newestFirst[i]) {
-			continue
+		score := newestFirst[i]
+		if math.IsNaN(score) {
+			score = -1
 		}
-		writes = append(writes, calibration.OrdinaryWrite{Sequence: uint64(len(writes) + 1), EarlierNeighborMax: newestFirst[i]})
+		writes = append(writes, calibration.OrdinaryWrite{Sequence: uint64(len(writes) + 1), EarlierNeighborMax: score})
 	}
 	estimate := calibration.ResolveTwin(calibration.Profile{}, nil, writes)
 	return Threshold{Value: estimate.Value, Source: estimate.Source, OK: estimate.Source == "estimated"}, estimate.GuardStatus, estimate.Share

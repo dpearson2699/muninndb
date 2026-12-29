@@ -1538,9 +1538,6 @@ func runServer() {
 		storeCfg.RepLogCommit = replication.LocalCommitFunc(coordinator, repLog)
 	}
 	store := storage.NewPebbleStore(db, storeCfg)
-	if applier != nil {
-		wireApplierToStore(applier, store)
-	}
 
 	// Run startup migrations before the engine is built.
 	runStartupMigrations(context.Background(), store)
@@ -1695,6 +1692,9 @@ func runServer() {
 		WriteGate:     clusterWriteGate,
 	})
 
+	if applier != nil {
+		wireApplierToStore(applier, store, eng)
+	}
 	eng.SetTransitionWorker(transitionWorkerImpl)
 
 	latTracker := latency.New()

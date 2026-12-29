@@ -50,8 +50,10 @@ type semanticVault struct {
 	gate          sync.RWMutex
 	calibrationMu sync.Mutex
 	revision      atomic.Uint64
+	sampleRev     atomic.Uint64
+	initMu        sync.Mutex
 	running       atomic.Bool
-	dirty         atomic.Bool
+	pending       atomic.Pointer[string]
 	probes        sync.Map
 	unavailable   atomic.Bool
 }
@@ -116,7 +118,7 @@ func (s *semanticEngine) configured() (spaces.SpaceSpec, spaces.SpaceID, error) 
 
 func (s *semanticEngine) generation() uint64 {
 	if s.manager != nil {
-		return s.manager.Generation()
+		return s.manager.ConfigGeneration()
 	}
 	return 1
 }
@@ -211,7 +213,7 @@ func (s *semanticEngine) target(name string, ws [8]byte, m spaceManifest) calibr
 	if spec, _, err := s.configured(); err == nil && s.cfg.Bundled && spec.Model == "bge-small-en-v1.5" && m.matches(spec) {
 		p.BundledBGEID = p.SpaceID
 	}
-	return calibration.Target{Vault: name, Profile: p, ProviderGen: s.generation(), SampleRev: m.SampleRev + s.vault(ws).revision.Load()}
+	return calibration.Target{Vault: name, Profile: p, ProviderGen: s.generation(), SampleRev: max(m.SampleRev, s.vault(ws).sampleRev.Load())}
 }
 
 func (s *semanticEngine) policy(resolved auth.ResolvedPlasticity) calibration.Policy {
@@ -286,7 +288,6 @@ func (s *semanticEngine) floor(name string, ws [8]byte, m spaceManifest, resolve
 	if s.cfg.CalibrationDisabled {
 		status = calibration.Disabled
 		snap = calibration.Snapshot{}
-		target.Profile.BundledBGEID = [32]byte{}
 	}
 	floor, err := calibration.Resolve(target, s.policy(resolved), snap, status)
 	if err != nil {
@@ -296,6 +297,8 @@ func (s *semanticEngine) floor(name string, ws [8]byte, m spaceManifest, resolve
 }
 
 type calibrationRun struct {
+	name       string
+	epoch      uint64
 	profile    calibration.Profile
 	generation uint64
 	mature     bool
@@ -316,24 +319,22 @@ func (s *semanticEngine) schedule(name string, ws [8]byte, m spaceManifest) {
 		v.unavailable.Store(true)
 		return
 	}
-	for {
-		rev := v.revision.Load()
-		if m.SampleRev+rev >= snap.Target.SampleRev || v.revision.CompareAndSwap(rev, snap.Target.SampleRev-m.SampleRev) {
-			break
-		}
-	}
-	start := v.revision.Load()
 	target := s.target(name, ws, m)
+	target.SampleRev = max(target.SampleRev, snap.Target.SampleRev)
 	policy := s.policy(resolved)
 	floor, err := calibration.Resolve(target, policy, snap, calibration.Pending)
 	if err != nil || floor.Basis == calibration.BundledProfile || floor.Basis == calibration.VaultCalibrated {
 		return
 	}
-	key := calibrationRun{profile: target.Profile, generation: target.ProviderGen}
-	if _, coldRunning := v.probes.Load(key); coldRunning || floor.Basis == calibration.ModelCorpusPrior {
-		if e.store.GetVaultCount(e.stopCtx, ws) < 64 {
-			return
-		}
+	key := calibrationRun{name: name, epoch: m.State.Epoch, profile: target.Profile, generation: target.ProviderGen}
+	mature := key
+	mature.mature = true
+	if _, running := v.probes.Load(mature); running {
+		return
+	}
+	_, coldRunning := v.probes.Load(key)
+	hasPrior := floor.Basis == calibration.ModelCorpusPrior
+	if e.store.GetVaultCount(e.stopCtx, ws) >= 64 {
 		count := 0
 		for head, err := range s.Heads(e.stopCtx, target) {
 			if err != nil {
@@ -347,28 +348,32 @@ func (s *semanticEngine) schedule(name string, ws [8]byte, m spaceManifest) {
 				break
 			}
 		}
-		if count < 64 {
-			return
+		if count >= 64 {
+			key = mature
 		}
-		key.mature = true
 	}
-	if _, loaded := v.probes.LoadOrStore(key, true); loaded {
+	if !key.mature && (coldRunning || hasPrior) {
 		return
 	}
+	token := new(int)
+	if _, loaded := v.probes.LoadOrStore(key, token); loaded {
+		return
+	}
+	v.calibrationMu.Lock()
+	target.SampleRev = max(target.SampleRev, v.sampleRev.Load()) + 1
+	v.sampleRev.Store(target.SampleRev)
+	v.calibrationMu.Unlock()
 	if !e.spawnJob(func() {
-		defer func() {
-			v.probes.Delete(key)
-			if v.revision.Load() != start {
-				s.wake(name)
-			}
-		}()
+		defer v.probes.CompareAndDelete(key, token)
 		err := <-s.coordinator.Schedule(e.stopCtx, target, policy)
-		v.unavailable.Store(err != nil)
+		if v.sampleRev.Load() == target.SampleRev {
+			v.unavailable.Store(err != nil)
+		}
 		if err != nil && e.stopCtx.Err() == nil {
 			slog.Warn("semantic calibration unavailable", "vault", name, "error", err)
 		}
 	}) {
-		v.probes.Delete(key)
+		v.probes.CompareAndDelete(key, token)
 	}
 }
 

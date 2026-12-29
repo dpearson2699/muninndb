@@ -105,10 +105,16 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	if err != nil {
 		return preparedWrite{}, err
 	}
+	if e.semantic != nil {
+		if err := e.semantic.initializeSpace(ctx, vault, ws); err != nil {
+			return preparedWrite{}, err
+		}
+	}
 	if err := e.validateClientEmbeddingDim(ws, req.Embedding); err != nil {
 		return preparedWrite{}, err
 	}
 	eng.Embedding = slices.Clone(req.Embedding)
+	eng.CallerVector = e.semantic != nil && len(eng.Embedding) > 0
 	return p, nil
 }
 
@@ -247,9 +253,6 @@ func (e *Engine) finishWrite(ctx context.Context, p *preparedWrite) {
 		slog.Warn("engine: failed to persist vault name", "vault", p.vault, "err", err)
 	}
 	eng := p.eng
-	if len(eng.Embedding) > 0 {
-		e.markCaller(p.ws, p.vault, eng.ID)
-	}
 	e.submitContradictions(p.ws, eng)
 	if e.coherence != nil {
 		e.coherence.GetOrCreate(p.vault).RecordWrite(eng.Confidence)

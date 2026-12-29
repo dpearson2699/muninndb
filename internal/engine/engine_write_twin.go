@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -777,7 +778,7 @@ func (e *Engine) processTwinJob(job twinJob) {
 	thr, guard, _ := e.twinGuardStatus(job.ws, e.twinThreshold(vault, job.ws))
 	if !thr.OK {
 		metrics.WriteTwinCheckedTotal.WithLabelValues("retro", "unavailable").Inc()
-		metrics.WriteTwinUnavailableTotal.WithLabelValues(twinNoModelHint).Inc()
+		metrics.WriteTwinUnavailableTotal.WithLabelValues(cmp.Or(guard, twinNoModelHint)).Inc()
 		return
 	}
 
@@ -938,7 +939,7 @@ func (e *Engine) WriteTwinInline(ctx context.Context, vault, newID string, rende
 
 	thr, guard, _ := e.twinGuardStatus(ws, e.twinThreshold(vault, ws))
 	if !thr.OK {
-		return unavailable(twinNoModelHint, nil)
+		return unavailable(cmp.Or(guard, twinNoModelHint), nil)
 	}
 	base := &WriteTwinResult{Threshold: thr.Value, ThresholdSource: thr.Source}
 	t.mu.Lock()

@@ -3629,23 +3629,24 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		newConfidence = *confOverride
 	}
 	newEng := &storage.Engram{
-		DedupMode:  dedupMode(upsertKeyHash != nil),
-		ID:         newULID,
-		Concept:    concept,
-		Content:    newContent,
-		Tags:       oldEng.Tags,
-		MemoryType: oldEng.MemoryType,
-		TypeLabel:  oldEng.TypeLabel,
-		Importance: newImportance,
-		Confidence: newConfidence, // 1.0 or the caller's value; never the predecessor's (#872, #901)
-		Stability:  30.0,
-		State:      storage.StateActive,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-		LastAccess: now,
-		Embedding:  embedding,
-		Trust:      newTrust,
-		ValidFrom:  effectiveAt,
+		DedupMode:    dedupMode(upsertKeyHash != nil),
+		ID:           newULID,
+		Concept:      concept,
+		Content:      newContent,
+		Tags:         oldEng.Tags,
+		MemoryType:   oldEng.MemoryType,
+		TypeLabel:    oldEng.TypeLabel,
+		Importance:   newImportance,
+		Confidence:   newConfidence, // 1.0 or the caller's value; never the predecessor's (#872, #901)
+		Stability:    30.0,
+		State:        storage.StateActive,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		LastAccess:   now,
+		Embedding:    embedding,
+		CallerVector: e.semantic != nil && len(embedding) > 0,
+		Trust:        newTrust,
+		ValidFrom:    effectiveAt,
 	}
 
 	// Carry the predecessor's entity links and relationship records forward
@@ -3842,9 +3843,6 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		slog.Warn("engine: failed to persist vault name", "vault", vault, "err", err)
 	}
 
-	if len(embedding) > 0 {
-		e.markCaller(wsPrefix, vault, newULID)
-	}
 	// When the caller provided an embedding, insert into HNSW inline first and
 	// only mark DigestEmbed on success — a refused insert (#582) leaves the
 	// engram for the retroactive processor to embed server-side.

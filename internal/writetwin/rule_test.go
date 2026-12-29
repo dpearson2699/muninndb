@@ -339,3 +339,29 @@ func TestEstimatedTwinGuardUsesOnlyLaterWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestEstimateNoEarlierNeighbor(t *testing.T) {
+	for _, n := range []int{1000, 1200} {
+		scores := make([]float64, n)
+		for i := range scores {
+			scores[i] = 0.6
+		}
+		for i := range 100 {
+			scores[i] = math.NaN()
+		}
+		hits := 0
+		if n == 1200 {
+			hits = 26
+			for i := range 10 {
+				scores[600+i] = 0.98
+			}
+		}
+		for i := range hits {
+			scores[100+i] = 0.98
+		}
+		thr, status, share := Estimate(scores)
+		if !thr.OK || status != GuardOK || share != float64(hits)/float64(n/2) {
+			t.Errorf("%d writes: threshold %+v status %s share %v", n, thr, status, share)
+		}
+	}
+}

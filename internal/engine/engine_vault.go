@@ -201,6 +201,11 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	e.evictVault(vaultName, ws)
 	if remove {
 		e.vaultMu.Delete(vaultName)
+	} else if e.semantic != nil {
+		if err := e.semantic.initializeSpace(ctx, vaultName, ws); err != nil {
+			return err
+		}
+		e.semantic.wake(vaultName)
 	}
 	return nil
 }
@@ -258,6 +263,8 @@ func (e *Engine) evictVault(vaultName string, ws [8]byte) {
 	if e.semantic != nil {
 		v := e.semantic.vault(ws)
 		v.revision.Add(1)
+		v.sampleRev.Add(1)
+		v.probes.Clear()
 		v.unavailable.Store(false)
 	}
 	// The vault's recent-write vectors and guard go with its data (COG-36).
@@ -372,6 +379,9 @@ func (e *Engine) RegisterVaultName(name string) error {
 	defer release()
 	err = e.store.WriteVaultName(ws, name)
 	if err == nil && e.semantic != nil {
+		if err := e.semantic.initializeSpace(e.stopCtx, name, ws); err != nil {
+			return err
+		}
 		e.semantic.wake(name)
 	}
 	return err
@@ -443,6 +453,9 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	// Per-vault mutex: move entry from old to new name.
 	if mu, ok := e.vaultMu.LoadAndDelete(oldName); ok {
 		e.vaultMu.Store(newName, mu)
+	}
+	if e.semantic != nil {
+		e.semantic.wake(newName)
 	}
 
 	return nil

@@ -45,6 +45,7 @@ type Engram struct {
 	AccessCount    uint32
 	State          LifecycleState
 	DedupMode      DedupMode `json:"-" msgpack:"-"`
+	CallerVector   bool      `json:"-" msgpack:"-"`
 	EmbedDim       EmbedDimension
 	Concept        string // required, max 512 bytes
 	CreatedBy      string // max 64 bytes

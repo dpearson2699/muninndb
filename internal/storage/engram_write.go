@@ -59,6 +59,10 @@ func queueEngram(batch *pebble.Batch, ws [8]byte, eng *Engram, data []byte, cont
 	batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(data), nil)
 	if len(eng.Embedding) > 0 {
 		batch.Set(keys.EmbeddingKey(ws, id), erf.EncodeQuantizedEmbedding(eng.Embedding), nil)
+		if eng.CallerVector {
+			batch.Set(keys.CallerEmbeddingKey(ws, id), []byte{1}, nil)
+			batch.Set(keys.HNSWNodeKey(ws, id, 0xff), encodeHNSWVector(eng.Embedding), nil)
+		}
 	}
 	for i := range eng.Associations {
 		assoc := &eng.Associations[i]

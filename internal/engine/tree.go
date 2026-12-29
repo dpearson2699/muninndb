@@ -280,12 +280,13 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 
 	// Build the child engram struct directly (same pattern as RememberTree).
 	child := &storage.Engram{
-		DedupMode: storage.DedupIndependent,
-		Concept:   input.Concept,
-		Content:   input.Content,
-		Tags:      slices.Clone(input.Tags),
-		Embedding: slices.Clone(input.Embedding),
-		Trust:     storage.TrustInferred, // all new MCP writes default to inferred
+		DedupMode:    storage.DedupIndependent,
+		Concept:      input.Concept,
+		Content:      input.Content,
+		Tags:         slices.Clone(input.Tags),
+		Embedding:    slices.Clone(input.Embedding),
+		CallerVector: e.semantic != nil && len(input.Embedding) > 0,
+		Trust:        storage.TrustInferred, // all new MCP writes default to inferred
 	}
 	if input.Type != "" {
 		if mt, ok := storage.ParseMemoryType(input.Type); ok {
@@ -370,9 +371,6 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		vaultName = "default"
 	}
 	_ = e.store.WriteVaultName(ws, vaultName)
-	if len(input.Embedding) > 0 {
-		e.markCaller(ws, vaultName, child.ID)
-	}
 	e.activity.Record(ws)
 
 	if e.triggers != nil {

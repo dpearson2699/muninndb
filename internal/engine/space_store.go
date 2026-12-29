@@ -9,8 +9,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/engine/activation"
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
@@ -41,38 +42,19 @@ func (p pebbleSpaces) newBatch() *pebble.Batch {
 }
 
 func (p pebbleSpaces) commitVault(ws [8]byte, name string, batch *pebble.Batch) error {
-	return p.store.CommitVaultRegistration(ws, name, batch)
+	return p.store.CommitSpaceBatch(ws, name, batch)
 }
 
-type spaceManifest struct {
-	State            spaces.State
-	Specs            map[spaces.SpaceID]spaces.SpaceSpec
-	Frozen           map[spaces.SpaceID]time.Time
-	Configured       map[spaces.SpaceID]spaces.SpaceID
-	RolledBackFrom   spaces.SpaceID
-	Total, Completed int
-	SampleRev        uint64
-	Legacy           bool
-	RepairMissing    bool
-}
+type spaceManifest storage.SpaceManifest
 
 func (m spaceManifest) matches(spec spaces.SpaceSpec) bool {
 	id, err := spec.ID()
 	return err == nil && m.Configured[m.State.Active.ID] == id
 }
 
-func manifestKey(ws [8]byte) []byte { return append(keys.EmbedModelKey(ws), 's') }
-func vectorPrefix(ws [8]byte, id spaces.SpaceID) []byte {
-	return append(append(keys.EmbedModelKey(ws), 'v'), id[:]...)
-}
-
-func callerKey(ws [8]byte, id storage.ULID) []byte {
-	return append(append(keys.EmbedModelKey(ws), 'a'), id[:]...)
-}
-
 func (s *semanticEngine) manifest(ws [8]byte) (spaceManifest, error) {
 	var m spaceManifest
-	raw, err := s.persistence.get(manifestKey(ws))
+	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
 	if err != nil {
 		return m, err
 	}
@@ -208,7 +190,7 @@ func (b *spaceBatch) DeleteSpaceRange(id spaces.SpaceID) {
 
 func (s *semanticEngine) save(ctx context.Context, b *spaceBatch, batch *pebble.Batch) error {
 	for _, id := range b.deleted {
-		prefix := vectorPrefix(b.ws, id)
+		prefix := keys.SpaceVectorPrefix(b.ws, id)
 		if err := batch.DeleteRange(prefix, keys.PrefixUpperBound(prefix), nil); err != nil {
 			return err
 		}
@@ -220,7 +202,7 @@ func (s *semanticEngine) save(ctx context.Context, b *spaceBatch, batch *pebble.
 	if err != nil {
 		return err
 	}
-	if err := batch.Set(manifestKey(b.ws), raw, nil); err != nil {
+	if err := batch.Set(keys.SpaceManifestKey(b.ws), raw, nil); err != nil {
 		return err
 	}
 	if err := s.commit(ctx, b.name, b.ws, batch); err != nil {
@@ -230,25 +212,41 @@ func (s *semanticEngine) save(ctx context.Context, b *spaceBatch, batch *pebble.
 	return nil
 }
 
+func (s *semanticEngine) stageVector(ctx context.Context, b *spaceBatch, batch *pebble.Batch, space spaces.SpaceID, id string, v spaces.Vector) error {
+	raw, err := msgpack.Marshal(v)
+	if err != nil {
+		return err
+	}
+	key := append(keys.SpaceVectorPrefix(b.ws, space), id...)
+	if batch.Len()+len(key)+len(raw)+16 > storage.SpaceBatchLimit {
+		if err := s.commit(ctx, b.name, b.ws, batch); err != nil {
+			return err
+		}
+		batch.Reset()
+	}
+	return batch.Set(key, raw, nil)
+}
+
 func (s *semanticEngine) checkpoint(ctx context.Context, b *spaceBatch, ids []string) error {
 	batch := s.persistence.newBatch()
 	defer batch.Close()
 	target := b.State().Desired.ID
 	for _, id := range ids {
-		v := b.vectors[target][id]
-		raw, err := msgpack.Marshal(v)
-		if err != nil {
+		if err := s.stageVector(ctx, b, batch, target, id, b.vectors[target][id]); err != nil {
 			return err
 		}
-		if err := batch.Set(append(vectorPrefix(b.ws, target), id...), raw, nil); err != nil {
+	}
+	if !batch.Empty() {
+		if err := s.commit(ctx, b.name, b.ws, batch); err != nil {
 			return err
 		}
+		batch.Reset()
 	}
 	return s.save(ctx, b, batch)
 }
 
 func (s *semanticEngine) readVectors(b *spaceBatch, id spaces.SpaceID) error {
-	prefix := vectorPrefix(b.ws, id)
+	prefix := keys.SpaceVectorPrefix(b.ws, id)
 	it, err := s.persistence.prefix(prefix)
 	if err != nil {
 		return err
@@ -272,12 +270,16 @@ func (s *semanticEngine) readVectors(b *spaceBatch, id spaces.SpaceID) error {
 	return it.Error()
 }
 
+func spaceSearchable(eng *storage.Engram) bool {
+	return eng.State != storage.StateSoftDeleted || activation.CarriesSupersessionSignature(eng)
+}
+
 func (s *semanticEngine) scan(ctx context.Context, b *spaceBatch) error {
 	b.revision = s.vault(b.ws).revision.Load()
 	b.ids = nil
 	clear(b.rows)
 	return s.engine.store.ScanEngrams(ctx, b.ws, func(eng *storage.Engram) error {
-		if eng.State == storage.StateSoftDeleted {
+		if !spaceSearchable(eng) {
 			return nil
 		}
 		id := eng.ID.String()
@@ -304,7 +306,7 @@ func (s *semanticEngine) currentVector(b *spaceBatch, id string) (spaces.Vector,
 			v.Values[i] = math.Float32frombits(binary.BigEndian.Uint32(raw[4*i:]))
 		}
 	}
-	marker, err := s.persistence.get(callerKey(b.ws, row.ID))
+	marker, err := s.persistence.get(keys.CallerEmbeddingKey(b.ws, row.ID))
 	if marker != nil {
 		v.Origin = spaces.Caller
 	}
@@ -314,10 +316,27 @@ func (s *semanticEngine) currentVector(b *spaceBatch, id string) (spaces.Vector,
 	return v, err
 }
 
-func (s *semanticEngine) materialize(ctx context.Context, b *spaceBatch, target spaces.SpaceID, batch *pebble.Batch) error {
-	for _, prefix := range [][]byte{keys.HNSWNodeKey(b.ws, [16]byte{}, 0)[:9], keys.EmbeddingKey(b.ws, [16]byte{})[:9], callerKey(b.ws, storage.ULID{})[:10]} {
-		if err := batch.DeleteRange(prefix, keys.PrefixUpperBound(prefix), nil); err != nil {
+func (s *semanticEngine) stageSwitch(ctx context.Context, b *spaceBatch, target spaces.Space) error {
+	batch := s.persistence.newBatch()
+	defer batch.Close()
+	active := b.State().Active.ID
+	prefix := keys.SpaceVectorPrefix(b.ws, active)
+	if err := batch.DeleteRange(prefix, keys.PrefixUpperBound(prefix), nil); err != nil {
+		return err
+	}
+	for id, next := range b.vectors[target.ID] {
+		rev, ok := b.SearchableRevision(id)
+		if ok && next.InputRev == rev {
+			continue
+		}
+		if err := batch.Delete(append(keys.SpaceVectorPrefix(b.ws, target.ID), id...), nil); err != nil {
 			return err
+		}
+		if batch.Len() >= storage.SpaceBatchLimit-128 {
+			if err := s.commit(ctx, b.name, b.ws, batch); err != nil {
+				return err
+			}
+			batch.Reset()
 		}
 	}
 	for _, id := range b.ids {
@@ -329,39 +348,98 @@ func (s *semanticEngine) materialize(ctx context.Context, b *spaceBatch, target 
 			return err
 		}
 		if len(old.Values) > 0 {
-			raw, err := msgpack.Marshal(old)
-			if err != nil {
-				return err
-			}
-			if err := batch.Set(append(vectorPrefix(b.ws, b.State().Active.ID), id...), raw, nil); err != nil {
+			if err := s.stageVector(ctx, b, batch, active, id, old); err != nil {
 				return err
 			}
 		}
-		next, ok := b.Vector(target, id)
-		if !ok || next.InputRev != old.InputRev {
+		if next, ok := b.Vector(target.ID, id); ok && next.InputRev == old.InputRev && next.Origin == spaces.Caller {
+			if err := s.stageVector(ctx, b, batch, target.ID, id, next); err != nil {
+				return err
+			}
+		}
+	}
+	if batch.Empty() {
+		return nil
+	}
+	return s.commit(ctx, b.name, b.ws, batch)
+}
+
+func (e *Engine) BeginReplicatedSpaces(repr []byte) func() {
+	reader, _ := pebble.ReadBatch(repr)
+	var affected map[[8]byte]bool
+	for {
+		kind, key, _, ok, _ := reader.Next()
+		if !ok {
+			break
+		}
+		if len(key) < 9 || kind == pebble.InternalKeyKindLogData {
 			continue
 		}
-		row := b.rows[id]
-		if next.Origin == spaces.Caller {
-			if err := batch.Set(callerKey(b.ws, row.ID), []byte{1}, nil); err != nil {
-				return err
+		switch key[0] {
+		case prefix.HNSWNode, prefix.Embedding, prefix.EmbedModel:
+			if affected == nil {
+				affected = make(map[[8]byte]bool)
+			}
+			ws := [8]byte(key[1:9])
+			affected[ws] = affected[ws] || key[0] == prefix.EmbedModel && len(key) == 9
+		}
+	}
+	if len(affected) == 0 {
+		return nil
+	}
+	for ws := range affected {
+		if e.semantic != nil {
+			e.semantic.vault(ws).gate.Lock()
+		}
+		if e.hnswRegistry != nil {
+			e.hnswRegistry.BeginClear(ws)
+		}
+	}
+	return func() {
+		for ws, modelChanged := range affected {
+			if e.hnswRegistry != nil {
+				e.hnswRegistry.EndClear(ws)
+			}
+			e.resetReplicatedSpace(ws, modelChanged)
+			if e.semantic != nil {
+				e.semantic.vault(ws).gate.Unlock()
 			}
 		}
-		vec := next.Values
-		encoded := make([]byte, len(vec)*4)
-		for i, value := range vec {
-			binary.BigEndian.PutUint32(encoded[i*4:], math.Float32bits(value))
+	}
+}
+
+func (e *Engine) resetReplicatedSpace(ws [8]byte, modelChanged bool) {
+	if e.semantic != nil {
+		v := e.semantic.vault(ws)
+		v.revision.Add(1)
+		if modelChanged {
+			v.sampleRev.Add(1)
+			v.probes.Clear()
 		}
-		if err := batch.Set(keys.HNSWNodeKey(b.ws, row.ID, 0xff), encoded, nil); err != nil {
-			return err
+		v.unavailable.Store(false)
+	}
+	e.resetTwinVault(ws)
+}
+
+func (e *Engine) ResetReplicatedSpaces() {
+	vaults := make(map[[8]byte]bool)
+	if e.semantic != nil {
+		e.semantic.vaults.Range(func(ws, _ any) bool { vaults[ws.([8]byte)] = true; return true })
+	}
+	names, _ := e.store.ListVaultNames()
+	for _, name := range names {
+		vaults[e.store.ResolveVaultPrefix(name)] = true
+	}
+	for ws := range vaults {
+		if e.semantic != nil {
+			e.semantic.vault(ws).gate.Lock()
 		}
-		if err := batch.Set(keys.EmbeddingKey(b.ws, row.ID), erf.EncodeQuantizedEmbedding(vec), nil); err != nil {
-			return err
+		if e.hnswRegistry != nil {
+			e.hnswRegistry.ResetVault(ws)
+		}
+		e.resetReplicatedSpace(ws, true)
+		if e.semantic != nil {
+			e.semantic.vault(ws).gate.Unlock()
 		}
 	}
-	prefix := vectorPrefix(b.ws, target)
-	if err := batch.DeleteRange(prefix, keys.PrefixUpperBound(prefix), nil); err != nil {
-		return err
-	}
-	return batch.Set(keys.EmbedModelKey(b.ws), []byte(b.Specs[target].Model), nil)
 }
