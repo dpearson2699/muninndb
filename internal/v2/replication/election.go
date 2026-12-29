@@ -148,13 +148,20 @@ func (n *Node) elect(ctx context.Context, term uint64, h Handoff, external bool)
 			return fmt.Errorf("%w: prefer %s", ErrPosition, id)
 		}
 	}
-	if len(positions) > 0 {
+	_, leaderFrozen := positions[before.LeaderID]
+	retainPriorHead := !leaderFrozen && before.LeaderID != "" && before.LeaderID != n.cfg.ID && n.state.Head != (Position{})
+	if len(positions) > 0 || retainPriorHead {
 		retention, err := n.log.Retention()
 		if err != nil {
 			return err
 		}
 		for id, s := range positions {
 			if err := n.syncAck(retention, id, s.Head); err != nil {
+				return err
+			}
+		}
+		if retainPriorHead {
+			if err := n.syncAck(retention, before.LeaderID, n.state.Head); err != nil {
 				return err
 			}
 		}

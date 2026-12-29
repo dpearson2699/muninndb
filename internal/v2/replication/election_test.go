@@ -447,15 +447,64 @@ func TestPromotionPreservesLaggingPeerProofThroughHardPrune(t *testing.T) {
 	net.isolated["c"] = true
 	net.advance(grant)
 	must(t, a.Promote(t.Context(), 2))
+	head := hardPruneAfterPromotion(t, net)
+	requireSnapshotCatchUp(t, net, "b", head)
+	delete(net.isolated, "c")
+	requireSnapshotCatchUp(t, net, "c", head)
+}
+
+func TestPriorLeaderRejoinsAfterHardPruneWithSentinel(t *testing.T) {
+	for _, divergent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "clean", true: "unshipped write"}[divergent], func(t *testing.T) {
+			ctx := t.Context()
+			net := cluster(t, Member{"s", Sentinel})
+			net.start(t)
+			a, c := net.nodes["a"], net.nodes["c"]
+			tail := write(t, c, "shared")
+			must(t, a.CatchUp(ctx, "c"))
+			net.isolated["c"] = true
+			if divergent {
+				tail = write(t, c, "unshipped")
+			}
+			net.advance(grant)
+			must(t, a.Promote(ctx, 2))
+			head := hardPruneAfterPromotion(t, net)
+			if floor := net.disks["a"].retention.Floor; floor.Seq <= tail.Seq {
+				t.Fatalf("prune floor %d did not pass prior leader head %d", floor.Seq, tail.Seq)
+			}
+			delete(net.isolated, "c")
+			if !divergent {
+				requireSnapshotCatchUp(t, net, "c", head)
+				return
+			}
+			want(t, c.CatchUp(ctx, "a"), ErrHalted)
+			s, code := c.Status()
+			if !s.Halted || code != http.StatusServiceUnavailable || s.Head != tail || net.disks["c"].installed != 0 {
+				t.Fatal(s, code)
+			}
+		})
+	}
+}
+
+func hardPruneAfterPromotion(t *testing.T, net *network) Position {
+	t.Helper()
+	a := net.nodes["a"]
 	var head Position
-	for range 65 {
+	for range HardLimit/MaxFrame + 2 {
 		head = write(t, a, "large")
 		net.disks["a"].sizes[head.Seq] = MaxFrame
 	}
 	must(t, a.Prune(t.Context()))
-	must(t, b.CatchUp(t.Context(), "a"))
-	if s, code := b.Status(); code != 200 || s.Head != head || net.disks["b"].installed != 1 {
-		t.Fatal(s, code)
+	return head
+}
+
+func requireSnapshotCatchUp(t *testing.T, net *network, id string, head Position) {
+	t.Helper()
+	peer := net.nodes[id]
+	must(t, peer.CatchUp(t.Context(), "a"))
+	s, code := peer.Status()
+	if installed := net.disks[id].installed; code != http.StatusOK || s.Head != head || installed != 1 {
+		t.Fatalf("%s after catch-up: status %d, head %v, want %v, snapshots %d", id, code, s.Head, head, installed)
 	}
 }
 
