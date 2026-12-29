@@ -18,6 +18,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
+	"github.com/scrypster/muninndb/internal/v2/replication"
 	"github.com/scrypster/muninndb/internal/v2/work"
 )
 
@@ -224,6 +225,7 @@ func Open(opts Options) (*Store, error) {
 			datasetID:         rootRec.ActiveDataset,
 			physicalDataset:   physDataset,
 			seq:               rootRec.ActiveSeq,
+			spaceRev:          rootRec.ActiveSeq,
 			role:              rootRole,
 			term:              rootTerm,
 			leaderID:          rootLeader,
@@ -401,6 +403,10 @@ func (s *Store) Pin(ctx context.Context, g policy.Grant) (View, error) {
 }
 
 func (s *Store) Submit(ctx context.Context, g policy.Grant, req Prepared) (Commit, error) {
+	return s.submit(ctx, g, req, nil)
+}
+
+func (s *Store) submit(ctx context.Context, g policy.Grant, req Prepared, cluster *clusterWrite) (Commit, error) {
 	if req == nil || !req.isPrepared() {
 		return Commit{}, ErrInvalidRequest
 	}
@@ -436,6 +442,7 @@ func (s *Store) Submit(ctx context.Context, g policy.Grant, req Prepared) (Commi
 	ticket := s.tracker.Admit()
 	env := &writeEnvelope{
 		kind:         envClientCommand,
+		cluster:      cluster,
 		vaultID:      g.VaultID(),
 		priority:     owned.priority(),
 		bytes:        owned.estimatedBytes(),
@@ -624,6 +631,10 @@ func (s *Store) AnchorStandaloneBaseline(ctx context.Context, fence RoleFence) (
 }
 
 func (s *Store) Apply(ctx context.Context, peer policy.PeerGrant, entry codec.ReplicationEntry) (ReplicationPosition, error) {
+	return s.apply(ctx, peer, entry, nil)
+}
+
+func (s *Store) apply(ctx context.Context, peer policy.PeerGrant, entry codec.ReplicationEntry, cluster *clusterWrite) (ReplicationPosition, error) {
 	if !peer.Valid() {
 		return ReplicationPosition{}, policy.ErrInvalidPeerGrant
 	}
@@ -642,6 +653,7 @@ func (s *Store) Apply(ctx context.Context, peer policy.PeerGrant, entry codec.Re
 	frameBytes := replicationEntryFrameBytes(ownedEntry)
 	env := &writeEnvelope{
 		kind:         envReplicaApply,
+		cluster:      cluster,
 		peerGrant:    peer,
 		replEntry:    ownedEntry,
 		bytes:        frameBytes,
@@ -660,11 +672,11 @@ func (s *Store) Apply(ctx context.Context, peer policy.PeerGrant, entry codec.Re
 }
 
 func (s *Store) InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap *VerifiedSnapshot) error {
-	return s.installSnapshotCommon(ctx, peer, policy.RecoveryGrant{}, false, snap)
+	return s.installSnapshotCommon(ctx, peer, policy.RecoveryGrant{}, false, snap, nil)
 }
 
 func (s *Store) InstallRecoverySnapshot(ctx context.Context, peer policy.PeerGrant, recovery policy.RecoveryGrant, snap *VerifiedSnapshot) error {
-	return s.installSnapshotCommon(ctx, peer, recovery, true, snap)
+	return s.installSnapshotCommon(ctx, peer, recovery, true, snap, nil)
 }
 
 func (s *Store) enqueueEndSnapshotInstall(token uint64) *writeEnvelope {
@@ -693,6 +705,7 @@ func (s *Store) installSnapshotCommon(
 	recovery policy.RecoveryGrant,
 	hasRecovery bool,
 	snap *VerifiedSnapshot,
+	cluster *clusterData,
 ) error {
 	if !peer.Valid() {
 		return policy.ErrInvalidPeerGrant
@@ -855,6 +868,7 @@ func (s *Store) installSnapshotCommon(
 		s.onStageAfterProofs()
 	}
 
+	staged.cluster = cluster
 	staged.installToken = token
 	staged.pinnedActiveSeq = pinned.pinnedRoot.seq
 	staged.pinnedDatasetID = pinned.pinnedRoot.datasetID
@@ -989,7 +1003,7 @@ func (s *Store) ExportSnapshot(ctx context.Context) (*VerifiedSnapshot, error) {
 				return nil, err
 			}
 			k := it.Key()
-			if !prefix.ReplicatedKey(k) {
+			if !prefix.SnapshotIncludesKey(k) {
 				continue
 			}
 			outKey := k
@@ -1348,6 +1362,8 @@ func (s *Store) writerLoop(ctx context.Context) {
 
 func (s *Store) handleSystemEnvelope(env *writeEnvelope) {
 	switch env.kind {
+	case envClusterState:
+		env.done <- envelopeResult{err: s.syncClusterState(env.cluster.data)}
 	case envUpdateRole:
 		err := s.updateRole(env.roleFence)
 		env.done <- envelopeResult{err: err}
@@ -1355,7 +1371,11 @@ func (s *Store) handleSystemEnvelope(env *writeEnvelope) {
 		pos, err := s.anchorStandaloneBaseline(env.roleFence, env.stagedAnchor)
 		env.done <- envelopeResult{pos: pos, err: err}
 	case envReplicaApply:
-		pos, err := s.applyReplicaEntry(env.peerGrant, env.replEntry)
+		if env.cluster != nil {
+			p := env.peerGrant
+			s.roleFence = RoleFence{Role: RoleFollower, Term: p.Term(), LeaderID: p.PeerID(), HistoryID: p.HistoryID(), LeaseValidUntilNs: p.ValidUntilMonoNs(), LeaseCheck: p.LiveAt}
+		}
+		pos, err := s.applyReplicaEntry(env.peerGrant, env.replEntry, env.cluster)
 		env.done <- envelopeResult{pos: pos, err: err}
 	case envBeginSnapshotInstall:
 		res, err := s.beginSnapshotInstall(env)
@@ -1433,6 +1453,41 @@ func (s *Store) endSnapshotInstall(token uint64) {
 		s.installingSnapshot = false
 		s.activeInstallToken = 0
 	}
+}
+
+func (s *Store) syncClusterState(data clusterData) error {
+	st := data.State
+	m := s.replMeta
+	if st.Term < m.Term || st.Head.Seq != m.HeadSeq || st.Head.Digest != m.HeadDigest || data.Retention.Floor.Seq < m.PruneFloor {
+		return replication.ErrPosition
+	}
+	b := s.db.NewBatch()
+	defer b.Close()
+	if data.Retention.Floor.Seq > m.PruneFloor {
+		rng := prefix.ReplicationPruneRange(m.PruneFloor+1, data.Retention.Floor.Seq)
+		if err := b.DeleteRange(rng.Lower, rng.Upper, nil); err != nil {
+			return err
+		}
+	}
+	if st.Halted {
+		halt, err := codec.EncodeReplHalt(codec.ReplHalt{Reason: "unproven_replication_history", PositionKind: "head", LocalSeq: st.Head.Seq, LocalDigest: st.Head.Digest, LeaderID: st.LeaderID, LeaderTerm: st.LeaderTerm, RecordedAtNs: s.clock.NowUnixNano()})
+		if err != nil {
+			return err
+		}
+		if err := b.Set(prefix.ReplicationHaltKey(), halt, nil); err != nil {
+			return err
+		}
+	}
+	if err := writeClusterData(b, &m, data); err != nil {
+		return err
+	}
+	if err := b.Commit(pebble.Sync); err != nil || s.fenced.Load() {
+		s.recordFatal(err)
+		return s.fencedError()
+	}
+	s.replMeta = m
+	s.publishRefreshedRoot()
+	return nil
 }
 
 func (s *Store) persistReplicationHalt(halt codec.ReplHalt) error {
@@ -1578,6 +1633,9 @@ func applyRoleTransition(
 		nextMeta.LeaderID = fence.LeaderID
 		nextMeta.HeadSeq = localHeadSeq
 		nextMeta.HeadDigest = localHeadDigest
+		if nextMeta == replMeta {
+			return fence, replMeta, false, nil
+		}
 		encMeta, err := codec.EncodeReplicationMeta(nextMeta)
 		if err != nil {
 			return RoleFence{}, replMeta, false, err
@@ -1968,6 +2026,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 
 	nextSeq := baseRoot.seq + 1
 	nextReplMeta := s.replMeta
+	cluster := chunk[0].cluster
 
 	if auth.Role == RoleLeader {
 		if !s.leaderAuthorityValid(auth) {
@@ -2031,12 +2090,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		nextReplMeta.LeaderID = auth.LeaderID
 		nextReplMeta.HeadSeq = entrySeq
 		nextReplMeta.HeadDigest = entry.EntryDigest
-		encMeta, err := codec.EncodeReplicationMeta(nextReplMeta)
-		if err != nil {
-			s.failBatch(chunk, err)
-			return consumed
-		}
-		if err := indexedBatch.Set(prefix.ReplicationMetaKey(), encMeta, nil); err != nil {
+		if err := writeEntryMeta(indexedBatch, &nextReplMeta, cluster, entry, len(encEntry)); err != nil {
 			s.failBatch(chunk, err)
 			return consumed
 		}
@@ -2066,6 +2120,10 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		return consumed
 	}
 
+	if err := cluster.check(); err != nil {
+		s.failBatch(chunk, err)
+		return consumed
+	}
 	if err := indexedBatch.Commit(pebble.Sync); err != nil || s.fenced.Load() {
 		s.recordFatal(err)
 		s.failBatch(envelopes, s.fencedError())
@@ -2073,8 +2131,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 	}
 
 	if auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
-		s.fenced.Store(true)
-		s.failBatch(envelopes, errors.Join(ErrNotLeader, ErrStoreFenced))
+		s.failBatch(envelopes, s.fenceAfterSync(cluster))
 		return len(envelopes)
 	}
 
@@ -2107,7 +2164,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		physicalDataset:   baseRoot.physicalDataset,
 		seq:               nextSeq,
 		policyRev:         baseRoot.policyRev,
-		spaceRev:          baseRoot.spaceRev,
+		spaceRev:          nextSpaceRev(baseRoot.spaceRev, replOps),
 		vaultIncarnations: workingIncarnations,
 		vaultNames:        workingNames,
 		retiredPages:      newRetiredPages,
@@ -2125,7 +2182,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 	return consumed
 }
 
-func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.ReplicationEntry) (ReplicationPosition, error) {
+func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.ReplicationEntry, cluster *clusterWrite) (ReplicationPosition, error) {
 	if !s.followerAuthorized(peer) {
 		return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 	}
@@ -2270,7 +2327,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			if len(op.Key)+len(op.Value) > codec.MaxSingleRowBytes {
 				return ReplicationPosition{}, ErrTooLarge
 			}
-			if err := codec.ValidateReplicatedKeyAndEnvelope(op.Key, op.Value); err != nil {
+			if err := validateSpaceRow(op.Key, op.Value, codec.ValidateReplicatedKeyAndEnvelope); err != nil {
 				return ReplicationPosition{}, err
 			}
 			dsID, ok := prefix.KeyDatasetID(op.Key)
@@ -2361,14 +2418,9 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	nextMeta.AppliedDigest = entry.EntryDigest
 	nextMeta.HeadSeq = entry.Seq
 	nextMeta.HeadDigest = entry.EntryDigest
-	encMeta, err := codec.EncodeReplicationMeta(nextMeta)
-	if err != nil {
+	if err := writeEntryMeta(batch, &nextMeta, cluster, entry, len(encEntry)); err != nil {
 		return ReplicationPosition{}, err
 	}
-	if err := batch.Set(prefix.ReplicationMetaKey(), encMeta, nil); err != nil {
-		return ReplicationPosition{}, err
-	}
-
 	nextSeq := max(baseRoot.seq+1, entry.Seq)
 	encRoot, err := codec.EncodeNodeRoot(codec.NodeRoot{
 		Format:          2,
@@ -2390,14 +2442,16 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 	}
 
+	if err := cluster.check(); err != nil {
+		return ReplicationPosition{}, err
+	}
 	if err := batch.Commit(pebble.Sync); err != nil || s.fenced.Load() {
 		s.recordFatal(err)
 		return ReplicationPosition{}, s.fencedError()
 	}
 
 	if !s.followerAuthorized(peer) {
-		s.fenced.Store(true)
-		return ReplicationPosition{}, errors.Join(ErrNotLeader, ErrStoreFenced)
+		return ReplicationPosition{}, s.fenceAfterSync(cluster)
 	}
 
 	s.replMeta = nextMeta
@@ -2417,7 +2471,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		physicalDataset:   baseRoot.physicalDataset,
 		seq:               nextSeq,
 		policyRev:         baseRoot.policyRev,
-		spaceRev:          baseRoot.spaceRev,
+		spaceRev:          nextSpaceRev(baseRoot.spaceRev, entry.Ops),
 		vaultIncarnations: workingIncarnations,
 		vaultNames:        workingNames,
 		retiredPages:      nextRetired,
@@ -2575,7 +2629,7 @@ func (s *Store) commitStagedSnapshot(
 			return err
 		}
 	}
-	if allowRollback {
+	if allowRollback || staged.cluster != nil {
 		if err := batch.DeleteRange([]byte{prefix.Replication, prefix.KindReplEntry}, []byte{prefix.Replication, prefix.KindReplChainProof}, nil); err != nil {
 			cleanupStaged()
 			return err
@@ -2592,16 +2646,15 @@ func (s *Store) commitStagedSnapshot(
 	nextMeta.HeadSeq = manifest.Position.Seq
 	nextMeta.HeadDigest = manifest.Position.Digest
 	nextMeta.ProofGen = staged.stagedProofGen
-	encMeta, err := codec.EncodeReplicationMeta(nextMeta)
-	if err != nil {
+	if staged.cluster != nil {
+		if err := writeClusterData(batch, &nextMeta, *staged.cluster); err != nil {
+			cleanupStaged()
+			return err
+		}
+	} else if err := writeMeta(batch, nextMeta); err != nil {
 		cleanupStaged()
 		return err
 	}
-	if err := batch.Set(prefix.ReplicationMetaKey(), encMeta, nil); err != nil {
-		cleanupStaged()
-		return err
-	}
-
 	encRoot, err := codec.EncodeNodeRoot(codec.NodeRoot{
 		Format:          2,
 		MinReader:       2,
@@ -2682,6 +2735,7 @@ func (s *Store) commitStagedSnapshot(
 		datasetID:         manifest.DatasetID,
 		physicalDataset:   staged.stagedPhysDataset,
 		seq:               manifest.Position.Seq,
+		spaceRev:          baseRoot.spaceRev + 1,
 		vaultIncarnations: incarnations,
 		vaultNames:        names,
 		retiredPages:      retiredPages,

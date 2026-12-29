@@ -530,6 +530,29 @@ func TestCalibrationRevisionsAcrossVaultsAndRestart(t *testing.T) {
 	saved := calibrate(alpha)
 	require.Greater(t, saved, first)
 	require.Equal(t, first, calibrate(beta))
+	snapshot := func(g policy.Grant) calibration.Snapshot {
+		t.Helper()
+		v, err := r.Pin(ctx, g)
+		require.NoError(t, err)
+		defer v.Close()
+		value, ok, err := v.CalibrationSnapshot(space)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return value
+	}
+	established := snapshot(alpha)
+	stale := established
+	stale.Target.SampleRev = first
+	demotion := snapshot(beta)
+	demotion.Target = established.Target
+	demotion.Target.SampleRev = saved + 1
+	for _, value := range []calibration.Snapshot{stale, demotion} {
+		cmd, err := storage.PrepareSaveCalibrationSnapshot(space, value)
+		require.NoError(t, err)
+		_, err = r.Submit(ctx, alpha, cmd)
+		require.ErrorIs(t, err, storage.ErrConflict)
+		require.Equal(t, established, snapshot(alpha))
+	}
 	prior, err := r.Calibration.Floor(ctx, beta, s, p)
 	require.NoError(t, err)
 	require.Equal(t, calibration.ModelCorpusPrior, prior.Basis)

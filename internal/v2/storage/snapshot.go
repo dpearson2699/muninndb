@@ -961,7 +961,7 @@ func StageSnapshot(
 			cleanupFile()
 			return nil, ErrReplicationDigest
 		}
-		if err := codec.ValidateKeyAndEnvelope(kv.Key, kv.Value); err != nil {
+		if err := validateSpaceRow(kv.Key, kv.Value, codec.ValidateKeyAndEnvelope); err != nil {
 			cleanupFile()
 			return nil, err
 		}
@@ -1740,7 +1740,7 @@ func (s *Store) stageSnapshotIntoPebble(
 			cleanupStaged()
 			return nil, ErrReplicationDigest
 		}
-		if err := codec.ValidateKeyAndEnvelope(kv.Key, kv.Value); err != nil {
+		if err := validateSpaceRow(kv.Key, kv.Value, codec.ValidateKeyAndEnvelope); err != nil {
 			cleanupStaged()
 			return nil, err
 		}

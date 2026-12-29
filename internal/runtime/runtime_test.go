@@ -19,7 +19,7 @@ import (
 )
 
 func config() rt.Config {
-	return rt.Config{Storage: storage.Options{Clock: policy.NewManualClock(1700000000000000000), DatasetID: [16]byte{1}, HistoryID: [16]byte{2}, FS: vfs.NewMem(), Path: "primary", InMemoryStaging: true, GroupCommitDelay: time.Nanosecond}, MetadataPath: "metadata", GraphBudget: hnsw.NewMemoryBudget(64 << 20)}
+	return rt.Config{Storage: storage.Options{Clock: policy.NewManualClock(1700000000000000000), DatasetID: [16]byte{1}, HistoryID: [16]byte{2}, FS: vfs.NewMem(), Path: "primary", InMemoryStaging: true, GroupCommitDelay: time.Nanosecond}, GraphBudget: hnsw.NewMemoryBudget(64 << 20)}
 }
 func openRuntime(t *testing.T, c rt.Config) *rt.Runtime {
 	t.Helper()
@@ -212,7 +212,14 @@ func TestShadowBackfillRollbackAndReopen(t *testing.T) {
 	ok, err := r.Spaces.Complete(ctx, g, jobs[0], vec)
 	require.NoError(t, err)
 	require.False(t, ok)
+	remember(t, r, c, g, [32]byte{}, 34, nil)
 	require.NoError(t, r.Spaces.RollbackSpace(ctx, g))
+	view, err := r.Pin(ctx, g)
+	require.NoError(t, err)
+	defer view.Close()
+	obsolete, err := view.ListSpaceObligations(spec.SpaceID())
+	require.NoError(t, err)
+	require.Empty(t, obsolete)
 	state, err = r.Spaces.State(ctx, g)
 	require.NoError(t, err)
 	require.Equal(t, 384, state.Active.Dim)
