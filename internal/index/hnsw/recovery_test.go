@@ -353,6 +353,133 @@ func TestRestoreGraphAfterSiblingRebuild(t *testing.T) {
 	}
 }
 
+func TestColdLoadDuringSiblingRebuild(t *testing.T) {
+	for _, blocked := range []string{"flat", "graph"} {
+		t.Run(blocked, func(t *testing.T) {
+			reg, db, _, gate := repairAt(t, "built", [8]byte{33})
+			defer reg.Close()
+			publish := sync.OnceFunc(func() { close(gate.release) })
+			defer publish()
+			ws := [8]byte{34}
+			c := makeCorpus("uniform", 16, 120, 23)
+			persistCorpus(t, c, db, ws, false).Close()
+			limit := reg.ResidentBytes()
+			if blocked == "graph" {
+				limit += flatBytes(len(c.ids), c.dim)
+			}
+			reg.SetMaxBytes(limit)
+			if n := reg.VaultVectors(ws); n != len(c.ids) {
+				t.Fatalf("loaded %d vectors, want %d", n, len(c.ids))
+			}
+			publish()
+			reg.WaitRepairs()
+			got, _, stats, err := reg.SearchLive(t.Context(), ws, c.vecs[0], 1, nil, 0)
+			if limit >= stagingBytes(len(c.ids), c.dim) || reg.ResidentBytes() > limit || stats.ExactScan || err != nil || len(got) != 1 || got[0].ID != c.ids[0] {
+				t.Fatalf("limit=%d status=%+v stats=%+v hits=%v error=%v", limit, reg.RebuildStatus(ws), stats, got, err)
+			}
+		})
+	}
+}
+
+func TestLoadFromPebbleWaitsForSiblingRebuild(t *testing.T) {
+	reg, db, _, gate := repairAt(t, "built", [8]byte{38})
+	defer reg.Close()
+	publish := sync.OnceFunc(func() { close(gate.release) })
+	defer publish()
+	ws := [8]byte{39}
+	c := makeCorpus("uniform", 16, 120, 23)
+	persistCorpus(t, c, db, ws, false).Close()
+	idx := graphIndex(db, ws)
+	defer idx.Close()
+	idx.budget = reg.budget
+	idx.hook = func(stage string) {
+		if stage == "reload" {
+			publish()
+		}
+	}
+	reg.SetMaxBytes(reg.ResidentBytes())
+	if err := idx.LoadFromPebble(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, stats, err := idx.SearchLive(t.Context(), c.vecs[0], 1, nil, 0)
+	if stats.ExactScan || err != nil || len(got) != 1 || got[0].ID != c.ids[0] {
+		t.Fatalf("status=%+v stats=%+v hits=%v error=%v", idx.RebuildStatus(), stats, got, err)
+	}
+}
+
+func TestInsertDuringGraphRestore(t *testing.T) {
+	db := memPebble(t)
+	defer db.Close()
+	ws, sibling := [8]byte{35}, [8]byte{36}
+	c := makeCorpus("uniform", 16, 120, 23)
+	persistCorpus(t, c, db, ws, false).Close()
+	reg := graphRegistry(db)
+	defer reg.Close()
+	other := NewRegistryWithBudget(db, 0, 0, reg.budget)
+	defer other.Close()
+	if err := other.Insert(t.Context(), sibling, c.ids[0], c.vecs[0]); err != nil {
+		t.Fatal(err)
+	}
+	reg.repairHook = func(_ [8]byte, stage string) {
+		if stage == "restore" {
+			reg.SetMaxBytes(reg.ResidentBytes())
+			if err := other.Insert(t.Context(), sibling, c.ids[1], c.vecs[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	reg.VaultVectors(ws)
+	other.WaitRepairs()
+	checkFlat(t, other.get(sibling), 2)
+	got, err := other.Search(t.Context(), sibling, c.vecs[1], 1)
+	if err != nil || len(got) != 1 || got[0].ID != c.ids[1] {
+		t.Fatalf("hits=%v error=%v", got, err)
+	}
+}
+
+func TestUpdateWhenSearchUnpinsAtBudget(t *testing.T) {
+	db := memPebble(t)
+	defer db.Close()
+	reg := NewRegistry(db)
+	defer reg.Close()
+	ws, id := [8]byte{37}, [16]byte{1}
+	gate := newStageGate("growth-blocked")
+	reg.repairHook = gate.hook
+	if err := reg.Insert(t.Context(), ws, id, []float32{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	reg.SetMaxBytes(reg.ResidentBytes())
+	q := []float32{0, 1}
+	var writer sync.WaitGroup
+	got, _, _, err := reg.SearchLive(t.Context(), ws, q, 1, func([16]byte) bool {
+		writer.Go(func() {
+			if err := reg.Insert(t.Context(), ws, id, q); err != nil {
+				t.Error(err)
+			}
+		})
+		select {
+		case <-gate.reached:
+		case <-time.After(watchdog):
+			t.Error("update never reached budget limit")
+		}
+		return false
+	}, 0)
+	close(gate.release)
+	writer.Wait()
+	reg.WaitRepairs()
+	if err != nil || len(got) != 1 || got[0].Score != 0 {
+		t.Fatalf("pinned search hits=%v error=%v", got, err)
+	}
+	if s := reg.RebuildStatus(ws); s != nil {
+		t.Fatalf("expected in-place replacement, got %+v", s)
+	}
+	checkFlat(t, reg.get(ws), 1)
+	got, err = reg.Search(t.Context(), ws, q, 1)
+	if err != nil || len(got) != 1 || got[0].ID != id || got[0].Score != 1 {
+		t.Fatalf("updated hits=%v error=%v", got, err)
+	}
+}
+
 func TestPersistedGraphLoadBudget(t *testing.T) {
 	db := memPebble(t)
 	defer db.Close()

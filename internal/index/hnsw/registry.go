@@ -105,7 +105,8 @@ func (r *Registry) getOrCreate(ws [8]byte) *Index {
 		}
 		r.mu.Unlock()
 
-		idx.loadErr = idx.load()
+		repair, err := idx.load()
+		idx.loadErr = err
 		r.mu.Lock()
 		if idx.loadErr != nil {
 			slog.Error("hnsw: failed to load graph; retrying on next access", "error", idx.loadErr)
@@ -113,7 +114,7 @@ func (r *Registry) getOrCreate(ws [8]byte) *Index {
 			idx.Close()
 		} else {
 			r.indexes[ws] = idx
-			if idx.needsBuild() {
+			if repair {
 				idx.startRepair()
 			}
 		}

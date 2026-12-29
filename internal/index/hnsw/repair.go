@@ -160,7 +160,7 @@ func (idx *Index) rebuild(ctx context.Context) {
 	if idx.exact() {
 		size = flatBytes(idx.count, idx.dim)
 	}
-	staging := idx.budget.reserveBuild(size)
+	staging, _ := idx.budget.tryReserveBuild(size)
 	if staging == nil {
 		idx.deferred()
 		idx.mu.Unlock()

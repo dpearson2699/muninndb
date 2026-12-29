@@ -409,7 +409,7 @@ func buildCorpus(t testing.TB, c *corpus, db *pebble.DB, ws [8]byte, configure f
 				t.Fatal(err)
 			}
 		}
-		if err := idx.load(); err != nil {
+		if _, err := idx.load(); err != nil {
 			t.Fatal(err)
 		}
 	} else {

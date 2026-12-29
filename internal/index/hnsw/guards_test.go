@@ -21,7 +21,7 @@ func persistGuardVault(t *testing.T, db *pebble.DB, ws [8]byte) *corpus {
 	c := guardFixture()
 	persistCorpus(t, c, db, ws, true)
 	probe := graphIndex(db, ws)
-	if err := probe.load(); err != nil {
+	if _, err := probe.load(); err != nil {
 		t.Fatal(err)
 	}
 	if !probe.needsBuild() {

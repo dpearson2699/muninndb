@@ -184,7 +184,7 @@ func TestMigration_ExactUntilGenerationPublishedOnce(t *testing.T) {
 			before := graphKeys(t, db, ws)
 
 			probe := graphIndex(db, ws)
-			err := probe.load()
+			_, err := probe.load()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -459,7 +459,7 @@ func TestMigration_OrphansRelinkedInBackground(t *testing.T) {
 	copy(ws[:], "ORPHANBG")
 	persistCorpus(t, c, db, ws, false)
 	probe := graphIndex(db, ws)
-	if err := probe.load(); err != nil {
+	if _, err := probe.load(); err != nil {
 		t.Fatal(err)
 	}
 	victims := map[[16]byte]bool{}
@@ -531,7 +531,7 @@ func TestMeasure_MigrationCost(t *testing.T) {
 
 		h0 := heap()
 		probe := graphIndex(db, ws)
-		err = probe.load()
+		_, err = probe.load()
 		if err != nil {
 			t.Fatal(err)
 		}

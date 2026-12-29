@@ -11,10 +11,11 @@ import (
 )
 
 func (idx *Index) LoadFromPebble() error {
-	if err := idx.load(); err != nil {
+	repair, err := idx.load()
+	if err != nil {
 		return err
 	}
-	if idx.needsBuild() {
+	if repair {
 		if err := idx.startRepair(); err != nil {
 			return err
 		}
@@ -26,9 +27,9 @@ func (idx *Index) LoadFromPebble() error {
 	return nil
 }
 
-func (idx *Index) load() error {
+func (idx *Index) load() (repair bool, err error) {
 	if idx.loadErrHook != nil {
-		return idx.loadErrHook()
+		return false, idx.loadErrHook()
 	}
 	idx.persist = true
 	snap := idx.db.NewSnapshot()
@@ -36,7 +37,7 @@ func (idx *Index) load() error {
 	lo := append([]byte{7}, idx.ws[:]...)
 	it, err := snap.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: keys.PrefixUpperBound(lo)})
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer it.Close()
 	obsolete := idx.db.NewBatch()
@@ -49,11 +50,11 @@ func (idx *Index) load() error {
 		}
 		if key[25] != 0xff {
 			if err := obsolete.Delete(key, nil); err != nil {
-				return err
+				return false, err
 			}
 			if obsolete.Count() >= 1024 {
 				if err := obsolete.Commit(pebble.NoSync); err != nil {
-					return err
+					return false, err
 				}
 				obsolete.Reset()
 			}
@@ -61,33 +62,33 @@ func (idx *Index) load() error {
 		}
 		raw, err := it.ValueAndErr()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if len(raw) == 0 || len(raw)%4 != 0 || len(raw)/4 > 65535 {
-			return errors.New("hnsw: malformed stored vector")
+			return false, errors.New("hnsw: malformed stored vector")
 		}
 		if err := types.CheckDim(d, len(raw)/4); err != nil {
-			return fmt.Errorf("hnsw: inconsistent stored vector dimensions: %w", err)
+			return false, fmt.Errorf("hnsw: inconsistent stored vector dimensions: %w", err)
 		}
 		d = len(raw) / 4
 		n++
 	}
 	if err := it.Error(); err != nil {
-		return err
+		return false, err
 	}
 	if obsolete.Count() > 0 {
 		if err := obsolete.Commit(pebble.NoSync); err != nil {
-			return err
+			return false, err
 		}
 	}
 	idx.dim = d
 	idx.count = n
 	idx.sequence = uint64(n)
-	hold := idx.budget.reserve(flatBytes(n, d))
+	hold, transient := idx.budget.tryReserve(flatBytes(n, d))
 	if hold == nil {
 		idx.diskOnly = true
 		idx.deferred()
-		return nil
+		return transient, nil
 	}
 	src := &GraphImage{dim: d, ids: make([][16]byte, 0, n), slots: make(map[[16]byte]uint32, n), slab: make([]float32, n*d)}
 	for it.First(); it.Valid(); it.Next() {
@@ -102,18 +103,23 @@ func (idx *Index) load() error {
 		raw, err := it.ValueAndErr()
 		if err != nil {
 			hold.release()
-			return err
+			return false, err
 		}
 		decodeInto(src.vector(slot), raw)
 	}
 	if err := it.Error(); err != nil {
 		hold.release()
-		return err
+		return false, err
 	}
 	v := view{graph: src, hold: hold, sequence: idx.sequence}
-	idx.restoreGraph(snap, &v)
+	if idx.restoreGraph(snap, &v) > 0 {
+		v.release()
+		idx.diskOnly = true
+		idx.deferred()
+		return true, nil
+	}
 	idx.install(v)
-	return nil
+	return idx.needsBuild(), nil
 }
 
 func (idx *Index) install(v view) {
@@ -141,13 +147,15 @@ func (idx *Index) restoreGraph(snap *pebble.Snapshot, v *view) (waitBytes int64)
 		edgeCount += int(levelFor(p, id)) * (M + 1)
 	}
 	size := loadGraphBytes(int(m.Count), n, d, edgeCount)
-	staging, transient := idx.budget.tryReserve(size)
+	staging, transient := idx.budget.tryReserveBuild(size)
 	if staging == nil {
 		if transient {
 			return v.hold.bytes + size
 		}
 		return 0
 	}
+	defer idx.budget.finishBuild()
+	idx.stage("restore")
 	g, delta, err := idx.readGraph(snap, src, m, edgeCount)
 	if err != nil || !staging.grow(g.bytes()+delta.bytes-staging.bytes) {
 		staging.release()

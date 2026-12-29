@@ -282,6 +282,7 @@ func (idx *Index) put(id [16]byte, vec []float32, present bool) error {
 		return nil
 	}
 	for {
+		pinned := idx.hold.refs.Load() > 1
 		if present && idx.replaceExact(id, v) {
 			return nil
 		}
@@ -303,6 +304,10 @@ func (idx *Index) put(id [16]byte, vec []float32, present bool) error {
 		if ok {
 			break
 		}
+		idx.stage("growth-blocked")
+		if pinned && idx.hold.refs.Load() == 1 {
+			continue
+		}
 		if idx.pending != nil {
 			done := idx.cancelRepair()
 			idx.mu.Unlock()
@@ -318,7 +323,6 @@ func (idx *Index) put(id [16]byte, vec []float32, present bool) error {
 		}
 		idx.sequence++
 		idx.diskOnly = true
-		pinned := idx.hold.refs.Load() > 1
 		idx.releaseImage()
 		idx.deferred()
 		if !idx.running && (transient || pinned) {

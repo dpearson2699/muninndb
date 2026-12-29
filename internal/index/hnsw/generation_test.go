@@ -338,7 +338,7 @@ func TestChunkBoundariesAndRestart(t *testing.T) {
 		}
 	}
 	reader := New(db, ws)
-	if err := reader.load(); err != nil {
+	if _, err := reader.load(); err != nil {
 		t.Fatal(err)
 	}
 	if reader.needsBuild() || !slices.Equal(reader.base.Load().edges, g.edges) {

@@ -38,14 +38,15 @@ type MemoryBudget struct {
 	released  chan struct{}
 }
 
-func (b *MemoryBudget) reserveBuild(n int64) *reservation {
+func (b *MemoryBudget) tryReserveBuild(n int64) (*reservation, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r := b.reserve(n)
-	if r != nil {
-		b.transient++
+	if r == nil {
+		return nil, b.transient > 0
 	}
-	return r
+	b.transient++
+	return r, false
 }
 
 func (b *MemoryBudget) finishBuild() {

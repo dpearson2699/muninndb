@@ -178,7 +178,7 @@ func Build(ctx context.Context, s VectorSnapshot, p Params) (*GraphImage, error)
 		if small(n, d) && !p.ForceGraphForTest && !legacySelectArm() {
 			size = flatBytes(n, d)
 		}
-		hold = p.Budget.reserveBuild(size)
+		hold, _ = p.Budget.tryReserveBuild(size)
 		if hold == nil {
 			return nil, ErrMemoryBudget
 		}
