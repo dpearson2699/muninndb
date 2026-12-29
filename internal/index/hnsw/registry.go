@@ -204,7 +204,7 @@ func (r *Registry) snapshotIndexes() []*Index {
 // every node (issue #582); callers already degrade to FTS on search errors.
 func (r *Registry) Search(ctx context.Context, ws [8]byte, vec []float32, topK int) ([]ScoredID, error) {
 	if r.v2 != nil {
-		hits, _, _, err := r.searchV2(ctx, ws, vec, topK, nil, 0)
+		hits, _, _, err := r.searchV2(ctx, ws, vec, topK, false, nil, 0)
 		return hits, err
 	}
 	idx := r.getOrCreate(ws)
@@ -218,7 +218,7 @@ func (r *Registry) Search(ctx context.Context, ws [8]byte, vec []float32, topK i
 // results; see Index.SearchLive. Same dimension guard as Search.
 func (r *Registry) SearchLive(ctx context.Context, ws [8]byte, vec []float32, topK int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
 	if r.v2 != nil {
-		return r.searchV2(ctx, ws, vec, topK, retired, shadowBudget)
+		return r.searchV2(ctx, ws, vec, topK, true, retired, shadowBudget)
 	}
 	idx := r.getOrCreate(ws)
 	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {

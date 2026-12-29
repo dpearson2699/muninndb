@@ -67,7 +67,7 @@ func (b *StoreBatch) submit() (v2.Commit, error) {
 		return v2.Commit{}, err
 	}
 	if b.grant.Valid() {
-		return b.s.backend.Submit(b.ctx, b.grant, p)
+		return b.s.commit(b.ctx, b.grant, p)
 	}
 	return b.s.Submit(b.ctx, b.ws, p)
 }
@@ -114,7 +114,7 @@ func (b *StoreBatch) SupersedeEngram(ctx context.Context, ws [8]byte, key id, un
 }
 
 func (b *StoreBatch) StampValidUntil(ctx context.Context, ws [8]byte, key id, until time.Time, onlyIfOpen bool) error {
-	p, err := v2.PrepareStampValidUntil(key, until.UnixNano(), onlyIfOpen)
+	p, err := v2.PrepareStampValidUntil(key, nanos(until), onlyIfOpen)
 	return b.add(ctx, ws, p, err)
 }
 

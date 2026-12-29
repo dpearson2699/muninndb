@@ -578,3 +578,39 @@ func TestSessionPaging(t *testing.T) {
 	require.Equal(t, ids[1], next[0].ID)
 	require.Equal(t, ids[0], next[1].ID)
 }
+
+type changingFork struct {
+	v2bridge.Backend
+	before func()
+}
+
+func (b changingFork) Submit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {
+	b.before()
+	return b.Backend.Submit(ctx, g, p)
+}
+
+func TestRetireForkWithDescendants(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	root, keep, rival, child := f.write(t, "fork"), f.write(t, "keep"), f.write(t, "rival"), f.write(t, "child")
+	decls := []codec.SupersedeDecl{{PredID: root, SuccID: keep, Kind: codec.SupersedeKindEvolve}, {PredID: root, SuccID: rival, Kind: codec.SupersedeKindEvolve}, {PredID: rival, SuccID: child, Kind: codec.SupersedeKindEvolve}}
+	seed, err := v2.PrepareSeedLegacyConflict(v2.NewULIDAt(f.clock.NowUnixNano()), codec.LineageConflict{Kind: codec.ConflictMultiSuccessorFork, ForkPointID: root, BranchIDs: [][16]byte{keep, rival}}, decls, [][16]byte{root, keep, rival, child})
+	require.NoError(t, err)
+	vid, inc, _ := f.db.LookupVault("sample")
+	grant, err := policy.IssueGrant(policy.GrantSpec{DatasetID: f.db.DatasetID(), VaultID: vid, Incarnation: inc, Mode: policy.ModeAdmin, OpClass: policy.OpAdmin})
+	require.NoError(t, err)
+	_, err = f.db.Submit(ctx, grant, seed)
+	require.NoError(t, err)
+	req := storage.ForkResolution{Root: root, Keep: keep, Rivals: []storage.ULID{rival}, Retire: true}
+	require.ErrorIs(t, f.ResolveFork(ctx, ws, req), storage.ErrForkChanged)
+	req.Rivals = append(req.Rivals, child)
+	stale := v2bridge.New(changingFork{f.db, func() { require.NoError(t, f.ResolveFork(ctx, ws, req)) }}, f.clock)
+	stale.VaultPrefix("sample")
+	require.ErrorIs(t, stale.ResolveFork(ctx, ws, req), storage.ErrForkChanged)
+	for _, key := range req.Rivals {
+		e, err := f.GetEngram(ctx, ws, key)
+		require.NoError(t, err)
+		require.Equal(t, storage.StateSoftDeleted, e.State)
+	}
+	f.check(t)
+}

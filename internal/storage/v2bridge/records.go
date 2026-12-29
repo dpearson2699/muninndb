@@ -3,6 +3,7 @@ package v2bridge
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -21,6 +22,9 @@ func (s *Store) GetEmbedding(ctx context.Context, ws [8]byte, key id) ([]float32
 
 func (s *Store) GetEmbeddings(ctx context.Context, ws [8]byte, keys []id) ([][]float32, error) {
 	v, err := s.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return make([][]float32, len(keys)), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +66,9 @@ func (s *Store) GetLease(ctx context.Context, ws [8]byte, key id) (storage.Lease
 
 func (s *Store) GetLeases(ctx context.Context, ws [8]byte, keys []id) ([]storage.Lease, error) {
 	v, err := s.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return make([]storage.Lease, len(keys)), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +92,7 @@ func (s *Store) WriteCoherence(ws [8]byte, data [7]int64) error {
 func (s *Store) ReadCoherence(ws [8]byte) ([7]int64, bool, error) {
 	v, err := s.Pin(context.Background(), ws)
 	if err != nil {
-		return [7]int64{}, false, err
+		return [7]int64{}, false, emptyVaultError(err)
 	}
 	defer v.Close()
 	c, ok, err := v.GetCoherence()
@@ -95,7 +102,7 @@ func (s *Store) ReadCoherence(ws [8]byte) ([7]int64, bool, error) {
 func (s *Store) ListChildOrdinals(ctx context.Context, ws [8]byte, parent id) ([]storage.OrdinalEntry, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.ListOrdinals(parent)
@@ -129,7 +136,7 @@ func (s *Store) DeleteEngramOrdinal(ctx context.Context, ws [8]byte, parent, chi
 func (s *Store) GetContradictionRecords(ctx context.Context, ws [8]byte) ([]storage.ContradictionRecord, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.ListContradictions(0)
@@ -158,7 +165,7 @@ func (s *Store) GetContradictions(ctx context.Context, ws [8]byte) ([][2]id, err
 func (s *Store) GetTopTransitions(ctx context.Context, ws [8]byte, src [16]byte, k int) ([]storage.TransitionTarget, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.ListPASTransitions(0)
@@ -210,7 +217,7 @@ func (s *Store) TransitionCache() *storage.TransitionCache {
 func (s *Store) GetUpsertKey(ctx context.Context, ws [8]byte, hash [32]byte) (id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return id{}, err
+		return id{}, emptyVaultError(err)
 	}
 	defer v.Close()
 	return v2.LookupUpsertKey(v, hash)
@@ -222,7 +229,7 @@ func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, co
 	}
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := v.ListByCreatedDesc(0, [16]byte{})

@@ -1119,16 +1119,17 @@ type LinkInput struct {
 }
 
 type PreparedLink struct {
-	frozen       bool
-	sourceID     [16]byte
-	targetID     [16]byte
-	relType      codec.RelType
-	weight       float32
-	confidence   float32
-	reason       string
-	viewPolicy   frozenViewPolicy
-	newLineageID [16]byte
-	estBytes     int64
+	effectiveAtNs *int64
+	frozen        bool
+	sourceID      [16]byte
+	targetID      [16]byte
+	relType       codec.RelType
+	weight        float32
+	confidence    float32
+	reason        string
+	viewPolicy    frozenViewPolicy
+	newLineageID  [16]byte
+	estBytes      int64
 }
 
 func (p *PreparedLink) isPrepared() bool                { return p != nil && p.frozen }

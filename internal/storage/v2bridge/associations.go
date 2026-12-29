@@ -2,6 +2,7 @@ package v2bridge
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -51,7 +52,7 @@ func (s *Store) GetAssociations(ctx context.Context, ws [8]byte, keys []id, limi
 func (s *Store) GetAssociationsFiltered(ctx context.Context, ws [8]byte, keys []id, limit int, allowed map[storage.RelType]struct{}) (map[id][]storage.Association, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	out := make(map[id][]storage.Association, len(keys))
@@ -78,7 +79,7 @@ func (s *Store) GetAssociationsFiltered(ctx context.Context, ws [8]byte, keys []
 func (s *Store) GetReverseAssociations(ctx context.Context, ws [8]byte, key id, limit int) ([]storage.Association, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.GetReverseAssociations(key, limit)
@@ -88,7 +89,7 @@ func (s *Store) GetReverseAssociations(ctx context.Context, ws [8]byte, key id, 
 func (s *Store) GetRankingNeighbors(ctx context.Context, ws [8]byte, keys []id, limit int) (map[id][]storage.Association, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	out := make(map[id][]storage.Association, len(keys))
@@ -131,7 +132,7 @@ func incoming(v v2.View, key id, rel codec.RelType) ([]id, error) {
 func (s *Store) GetChildrenByParent(ctx context.Context, ws [8]byte, key id) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return incoming(v, key, codec.RelIsPartOf)
@@ -140,7 +141,7 @@ func (s *Store) GetChildrenByParent(ctx context.Context, ws [8]byte, key id) ([]
 func (s *Store) SupersedersOf(ctx context.Context, ws [8]byte, key id) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return incoming(v, key, codec.RelSupersedes)
@@ -149,7 +150,7 @@ func (s *Store) SupersedersOf(ctx context.Context, ws [8]byte, key id) ([]id, er
 func (s *Store) InSupersessionChain(ctx context.Context, ws [8]byte, key id) (bool, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return false, err
+		return false, emptyVaultError(err)
 	}
 	defer v.Close()
 	_, ok, err := v.Lineage().GetMember(key)
@@ -159,7 +160,7 @@ func (s *Store) InSupersessionChain(ctx context.Context, ws [8]byte, key id) (bo
 func (s *Store) ForkKeepDescendants(ctx context.Context, ws [8]byte, root, keep id) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return descendants(ctx, v, root, keep)
@@ -208,7 +209,7 @@ func (s *Store) ResolveFork(ctx context.Context, ws [8]byte, req storage.ForkRes
 	if err != nil {
 		return err
 	}
-	if !ok || conflict.ForkPointID != req.Root || len(conflict.BranchIDs) != len(req.Rivals)+1 {
+	if !ok || conflict.ForkPointID != req.Root || !slices.Contains(conflict.BranchIDs, [16]byte(req.Keep)) {
 		return storage.ErrForkChanged
 	}
 	keep, err := descendants(ctx, v, req.Root, req.Keep)
@@ -229,35 +230,60 @@ func (s *Store) ResolveFork(ctx context.Context, ws [8]byte, req storage.ForkRes
 	if req.Retire {
 		r.Action = lineage.ResolveForkRetireOther
 	}
-	seen := map[id]bool{req.Keep: true}
-	for _, k := range req.Rivals {
-		if seen[k] {
-			return storage.ErrForkChanged
+	expected := make(map[id]bool)
+	for _, branch := range conflict.BranchIDs {
+		if branch == req.Keep {
+			continue
 		}
-		seen[k] = true
-		if req.Retire {
-			r.RetireBranchIDs = append(r.RetireBranchIDs, k)
-		} else {
-			r.WithdrawDecls = append(r.WithdrawDecls, lineage.DeclKey{PredID: req.Root, SuccID: k})
+		expected[branch] = true
+		if !req.Retire {
+			r.WithdrawDecls = append(r.WithdrawDecls, lineage.DeclKey{PredID: req.Root, SuccID: branch})
+			continue
+		}
+		r.RetireBranchIDs = append(r.RetireBranchIDs, branch)
+		children, err := descendants(ctx, v, req.Root, branch)
+		if err != nil {
+			return err
+		}
+		for _, child := range children {
+			expected[child] = true
 		}
 	}
-	for _, branch := range conflict.BranchIDs {
-		if !seen[branch] {
+	if expected[req.Keep] || len(expected) != len(req.Rivals) {
+		return storage.ErrForkChanged
+	}
+	for _, child := range keep {
+		if expected[child] {
 			return storage.ErrForkChanged
 		}
+	}
+	for _, key := range req.Rivals {
+		if !expected[key] {
+			return storage.ErrForkChanged
+		}
+		delete(expected, key)
 	}
 	p, err := v2.PrepareResolveFork(r, s.clock)
 	if err != nil {
 		return err
 	}
 	_, err = s.SubmitPinned(ctx, v.Stamp(), p)
+	for _, changed := range []error{
+		lineage.ErrRevisionMismatch, lineage.ErrInvalidRequest, lineage.ErrTargetNotFound,
+		lineage.ErrLineageConflicted, lineage.ErrMissingRetireConsent, lineage.ErrCycleDetected,
+		lineage.ErrIdentityConflict, v2.ErrConflict, v2.ErrIncarnationMismatch, v2.ErrVaultNotFound,
+	} {
+		if errors.Is(err, changed) {
+			return errors.Join(storage.ErrForkChanged, err)
+		}
+	}
 	return err
 }
 
 func (s *Store) GetAssocWeight(ctx context.Context, ws [8]byte, a, b id) (float32, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return 0, err
+		return 0, emptyVaultError(err)
 	}
 	defer v.Close()
 	edge, found, err := v.Relations().GetEdge(a, codec.RelCoActivated, b)
@@ -308,7 +334,7 @@ func (s *Store) UpdateAssocWeightBatch(ctx context.Context, updates []storage.As
 		}
 		for _, j := range r.MissingEndpoints {
 			skipped.Skipped = append(skipped.Skipped, indices[j])
-			skipped.Errs = append(skipped.Errs, v2.ErrDanglingEndpoint)
+			skipped.Errs = append(skipped.Errs, storage.ErrDanglingEndpoint)
 		}
 	}
 	if len(skipped.Skipped) > 0 {

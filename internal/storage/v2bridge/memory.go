@@ -2,6 +2,7 @@ package v2bridge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
@@ -45,6 +46,9 @@ func readEngram(v v2.View, key id) (*storage.Engram, error) {
 
 func (s *Store) GetEngram(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {
 	v, err := s.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return nil, storage.ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +71,9 @@ func (s *Store) RequireEngram(ws [8]byte, key id) error {
 
 func (s *Store) GetEngrams(ctx context.Context, ws [8]byte, ids []id) ([]*storage.Engram, error) {
 	v, err := s.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return make([]*storage.Engram, len(ids)), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -91,6 +98,9 @@ func readMany(ctx context.Context, v v2.View, ids []id) ([]*storage.Engram, erro
 
 func (s *Store) GetMetadata(ctx context.Context, ws [8]byte, ids []id) ([]*storage.EngramMeta, error) {
 	v, err := s.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return make([]*storage.EngramMeta, len(ids)), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +137,14 @@ func (s *Store) UpdateMetadata(ctx context.Context, ws [8]byte, key id, m *stora
 		return v2.ErrInvalidRequest
 	}
 	trust, state := codec.TrustLevel(m.Trust), codec.LifecycleState(m.State)
-	return s.update(ctx, ws, v2.MetaUpdate{ID: key, Trust: &trust, State: &state, Confidence: &m.Confidence, Stability: &m.Stability, Relevance: &m.Relevance})
+	u := v2.MetaUpdate{
+		ID: key, State: &state, Confidence: &m.Confidence, Stability: &m.Stability, Relevance: &m.Relevance,
+		AccessCount: &m.AccessCount, LastAccessNs: nanos(m.LastAccess), UpdatedAtNs: nanos(m.UpdatedAt),
+	}
+	if m.Trust != storage.TrustUnset {
+		u.Trust = &trust
+	}
+	return s.update(ctx, ws, u)
 }
 
 func (s *Store) update(ctx context.Context, ws [8]byte, u v2.MetaUpdate) error {
@@ -196,11 +213,10 @@ func (s *Store) UpdateTagsLocked(ctx context.Context, ws [8]byte, key id, tags [
 }
 
 func (s *Store) SoftDeleteLocked(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {
-	e, err := s.GetEngram(ctx, ws, key)
-	if err != nil {
+	if err := s.SoftDelete(ctx, ws, key); err != nil {
 		return nil, err
 	}
-	return e, s.SoftDelete(ctx, ws, key)
+	return s.GetEngram(ctx, ws, key)
 }
 
 func (s *Store) RestoreLocked(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {

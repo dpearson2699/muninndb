@@ -11,6 +11,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/replication"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
@@ -157,7 +158,7 @@ func (s *Store) CreateVault(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.backend.Submit(ctx, g, p)
+	_, err = s.commit(ctx, g, p)
 	if err == nil {
 		s.VaultPrefix(name)
 	}
@@ -204,7 +205,7 @@ func (s *Store) Submit(ctx context.Context, ws [8]byte, p v2.Prepared) (v2.Commi
 	if err != nil {
 		return v2.Commit{}, err
 	}
-	return s.backend.Submit(ctx, g, p)
+	return s.commit(ctx, g, p)
 }
 
 func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared) (v2.Commit, error) {
@@ -215,7 +216,37 @@ func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared)
 	if err != nil {
 		return v2.Commit{}, err
 	}
-	return s.backend.Submit(ctx, g, p)
+	return s.commit(ctx, g, p)
+}
+
+func (s *Store) commit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {
+	c, err := s.backend.Submit(ctx, g, p)
+	return c, writeError(err)
+}
+
+func writeError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, v2.ErrNotFound):
+		return errors.Join(err, storage.ErrNotFound)
+	case errors.Is(err, v2.ErrRestoreRequired):
+		return errors.Join(err, storage.ErrRestoreRequired)
+	case errors.Is(err, v2.ErrDanglingEndpoint):
+		return errors.Join(err, storage.ErrDanglingEndpoint)
+	case errors.Is(err, v2.ErrConflict):
+		return errors.Join(err, storage.ErrConflict)
+	case errors.Is(err, v2.ErrNotLeader), errors.Is(err, replication.ErrFenced):
+		return errors.Join(err, storage.ErrNotLeader)
+	}
+	return err
+}
+
+func emptyVaultError(err error) error {
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return nil
+	}
+	return err
 }
 
 func (s *Store) admin(ctx context.Context, ws [8]byte, p v2.Prepared) (int64, error) {
@@ -245,7 +276,7 @@ func (s *Store) admin(ctx context.Context, ws [8]byte, p v2.Prepared) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	if _, err = s.backend.Submit(ctx, g, p); err != nil {
+	if _, err = s.commit(ctx, g, p); err != nil {
 		return 0, err
 	}
 	if cache != nil {
@@ -292,7 +323,7 @@ func (s *Store) DeleteVault(ctx context.Context, name string) (int64, error) {
 func (s *Store) VaultStats(ctx context.Context, ws [8]byte) (codec.VaultStats, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return codec.VaultStats{}, err
+		return codec.VaultStats{}, emptyVaultError(err)
 	}
 	defer v.Close()
 	return v.Stats()
@@ -324,12 +355,6 @@ func (s *Store) write(ctx context.Context, ws [8]byte, p v2.Prepared, err error)
 		return err
 	}
 	_, err = s.Submit(ctx, ws, p)
-	if errors.Is(err, v2.ErrNotFound) {
-		return errors.Join(err, storage.ErrNotFound)
-	}
-	if errors.Is(err, v2.ErrRestoreRequired) {
-		return errors.Join(err, storage.ErrRestoreRequired)
-	}
 	return err
 }
 

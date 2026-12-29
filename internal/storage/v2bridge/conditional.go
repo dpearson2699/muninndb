@@ -2,7 +2,6 @@ package v2bridge
 
 import (
 	"context"
-	"errors"
 	"math"
 	"time"
 
@@ -36,12 +35,6 @@ func (s *Store) CompareAndSet(ctx context.Context, ws [8]byte, key id, cond stor
 	}
 	p, err := v2.PrepareConditionalUpdate(v2.ConditionalUpdate{ID: key, ExpectedState: (*codec.LifecycleState)(cond.State), State: (*codec.LifecycleState)(mut.State), ExpectedLease: prev, Lease: next})
 	result, err := submit[v2.ConditionalResult](s, ctx, ws, p, err)
-	if errors.Is(err, v2.ErrRestoreRequired) {
-		err = storage.ErrRestoreRequired
-	}
-	if errors.Is(err, v2.ErrNotFound) {
-		err = storage.ErrNotFound
-	}
 	l := result.Lease
 	return storage.CASOutcome{Applied: result.Applied, State: storage.LifecycleState(result.State), Lease: storage.Lease{Owner: l.Owner, Heartbeat: l.HeartbeatNs, TTLSeconds: l.TTLNs / int64(time.Second)}}, err
 }

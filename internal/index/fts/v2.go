@@ -2,6 +2,7 @@ package fts
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -23,6 +24,9 @@ func keywordHits(rows []v2.ScoredID) []ScoredID {
 
 func (idx *Index) searchV2(ctx context.Context, ws [8]byte, query string, k, shadowBudget int, liveOnly bool, retired func([16]byte) bool) ([]ScoredID, []ScoredID, error) {
 	v, err := idx.v2.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return nil, nil, nil
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -37,6 +41,9 @@ func (idx *Index) searchV2(ctx context.Context, ws [8]byte, query string, k, sha
 
 func (idx *Index) hasV2Postings(ws [8]byte, id [16]byte, doc Document) (bool, error) {
 	v, err := idx.v2.Pin(context.Background(), ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -54,6 +61,9 @@ func (idx *Index) V2Stats(ctx context.Context, ws [8]byte) (codec.FTSStats, erro
 		return codec.FTSStats{}, v2.ErrInvalidRequest
 	}
 	v, err := idx.v2.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return codec.FTSStats{}, nil
+	}
 	if err != nil {
 		return codec.FTSStats{}, err
 	}

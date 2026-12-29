@@ -20,6 +20,8 @@ import (
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 )
 
 type vaultArchive struct {
@@ -332,6 +334,24 @@ func (s archiveRecords) advanceEmbedding(id ULID) ([]byte, error) {
 	return nil, nil
 }
 
+func ArchiveSpaceSpec(spec spaces.SpaceSpec) codec.SpaceSpec {
+	return codec.SpaceSpec{Provider: spec.Provider, EndpointID: spec.EndpointID, Model: spec.Model, ModelRev: spec.Revision, Dim: uint16(spec.Dim), Pooling: spec.Pooling, QueryPrefix: spec.QueryPrefix, PassagePrefix: spec.PassagePrefix, Truncation: spec.Truncation, Normalization: spec.Normalization, Quantization: spec.Quantization}
+}
+
+func ArchiveSpaceID(spec spaces.SpaceSpec) (spaces.SpaceID, error) {
+	validated := spec
+	for _, field := range []*string{&validated.EndpointID, &validated.Revision, &validated.Pooling, &validated.Truncation, &validated.Normalization, &validated.Quantization} {
+		if *field == "" {
+			*field = "unspecified"
+		}
+	}
+	id, err := validated.ID()
+	if err != nil || spec == validated {
+		return id, err
+	}
+	return ArchiveSpaceSpec(spec).SpaceID(), nil
+}
+
 func ReadVaultArchive(ctx context.Context, ws [8]byte, opts ImportOpts, r io.Reader, visit func([]byte, []byte) error) (MuninnManifest, *SpaceManifest, error) {
 	var a vaultArchive
 	defer a.close()
@@ -341,7 +361,7 @@ func ReadVaultArchive(ctx context.Context, ws [8]byte, opts ImportOpts, r io.Rea
 	if err := a.validate(ctx, ws, opts); err != nil {
 		return a.manifest, nil, err
 	}
-	space, err := portableManifest(a.active, a.manifest.EmbedderModel, a.width)
+	space, err := readManifest(a.active, a.manifest.EmbedderModel, a.width, ArchiveSpaceID)
 	if err != nil {
 		return a.manifest, nil, err
 	}

@@ -35,7 +35,7 @@ func (s *Store) RecallEventEntries(ctx context.Context, ws [8]byte, keys []id, p
 	}
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	out := make(map[id]*storage.RecallEvent, len(keys))

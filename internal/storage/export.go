@@ -201,6 +201,10 @@ func observeArchiveDimension(width *int, p byte, value []byte) error {
 }
 
 func EncodeArchiveEngram(e *Engram) ([]byte, error) { return encodeRecordV2(e) }
-func EncodeArchiveAssociation(a Association) [26]byte {
-	return encodeAssocValue(a.RelType, a.Confidence, a.CreatedAt, a.LastActivated, a.PeakWeight, a.CoActivationCount)
+func EncodeArchiveAssociation(a Association) [30]byte {
+	base := encodeAssocValue(a.RelType, a.Confidence, a.CreatedAt, a.LastActivated, a.PeakWeight, a.CoActivationCount)
+	var raw [30]byte
+	copy(raw[:], base[:])
+	binary.BigEndian.PutUint32(raw[26:], uint32(a.RestoredAt))
+	return raw
 }

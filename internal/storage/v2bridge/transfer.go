@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -21,7 +22,7 @@ import (
 type transferRecord struct {
 	memory        *storage.Engram
 	upsert        *[32]byte
-	edges         []storage.Association
+	edges         []v2.AssocRecord
 	ordinals      []storage.OrdinalEntry
 	entities      []v2.InlineEntityInput
 	relationships []v2.InlineRelationshipInput
@@ -90,7 +91,7 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.edges = edges(rows, false)
+		r.edges = rows
 		ord, err := v.ListOrdinals(key)
 		if err != nil {
 			return nil, err
@@ -191,6 +192,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	copied := make(map[id]bool)
+	parents := make(map[id][]id)
 	now := s.now()
 	for _, key := range t.ids {
 		if err := ctx.Err(); err != nil {
@@ -244,30 +246,48 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			continue
 		}
 		copied[key] = true
+		for _, a := range r.edges {
+			if a.Edge.RelType == codec.RelSupersedes {
+				parents[key] = append(parents[key], a.TargetID)
+			}
+		}
 		result.EngramCount++
 		result.TotalKeys += int64(len(b.commands))
 		if onCopy != nil {
 			onCopy(result.EngramCount)
 		}
 	}
-	for _, key := range t.ids {
-		if !copied[key] {
-			continue
+	order, err := transferOrder(t.ids, copied, parents)
+	if err != nil {
+		return result, err
+	}
+	present := func(key id) (bool, error) {
+		if copied[key] {
+			return true, nil
 		}
+		_, ok, err := target.Memories().GetHeader(key)
+		return ok, err
+	}
+	for _, key := range order {
 		r, err := t.read(key)
 		if err != nil {
 			return result, err
 		}
 		b := batch()
 		for _, a := range r.edges {
-			if copied[a.TargetID] {
-				if err := b.WriteAssociation(ctx, ws, key, a.TargetID, &a); err != nil {
+			if ok, err := present(a.TargetID); err != nil {
+				return result, err
+			} else if ok {
+				p, err := v2.PrepareImportAssociation(a, s.clock)
+				if err := b.add(ctx, ws, p, err); err != nil {
 					return result, err
 				}
 			}
 		}
 		for _, o := range r.ordinals {
-			if copied[o.ChildID] {
+			if ok, err := present(o.ChildID); err != nil {
+				return result, err
+			} else if ok {
 				if err := b.WriteOrdinal(ctx, ws, key, o.ChildID, o.Ordinal); err != nil {
 					return result, err
 				}
@@ -294,7 +314,7 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 	var manifest []byte
 	if spec := t.space; spec.Dim != 0 {
 		full := spaces.SpaceSpec{Provider: spec.Provider, EndpointID: spec.EndpointID, Model: spec.Model, Revision: spec.ModelRev, Dim: int(spec.Dim), Pooling: spec.Pooling, QueryPrefix: spec.QueryPrefix, PassagePrefix: spec.PassagePrefix, Truncation: spec.Truncation, Normalization: spec.Normalization, Quantization: spec.Quantization}
-		space, err := full.ID()
+		space, err := storage.ArchiveSpaceID(full)
 		if err != nil {
 			return nil, err
 		}
@@ -462,7 +482,7 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 			a.TargetID = id(k[29:])
 			a.Weight = keys.WeightFromComplement([4]byte(k[25:29]))
 			rec := get(id(k[9:25]))
-			rec.edges = append(rec.edges, a)
+			rec.edges = append(rec.edges, v2.AssocRecord{SourceID: id(k[9:25]), TargetID: a.TargetID, Edge: archiveEdge(a)})
 		case prefix.Ordinal:
 			if len(k) != 41 || len(raw) != 4 {
 				return v2.ErrInvalidRequest
@@ -483,11 +503,60 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 	}
 	if space != nil {
 		spec := space.Specs[space.State.Active.ID]
-		t.space = codec.SpaceSpec{Provider: spec.Provider, EndpointID: spec.EndpointID, Model: spec.Model, ModelRev: spec.Revision, Dim: uint16(spec.Dim), Pooling: spec.Pooling, QueryPrefix: spec.QueryPrefix, PassagePrefix: spec.PassagePrefix, Truncation: spec.Truncation, Normalization: spec.Normalization, Quantization: spec.Quantization}
+		t.space = storage.ArchiveSpaceSpec(spec)
 	} else if vectors {
 		return nil, errors.New("missing embedding space manifest")
 	}
 	t.read = func(key id) (*transferRecord, error) { return records[key], nil }
 	s.VaultPrefix(name)
 	return s.receive(ctx, ws, t, true, opts.ResetMetadata || m.ResetMetadata, nil)
+}
+
+func transferOrder(keys []id, copied map[id]bool, parents map[id][]id) ([]id, error) {
+	order := make([]id, 0, len(copied))
+	pending := make(map[id]int)
+	children := make(map[id][]id)
+	for _, key := range keys {
+		if !copied[key] {
+			continue
+		}
+		for _, parent := range parents[key] {
+			if copied[parent] {
+				pending[key]++
+				children[parent] = append(children[parent], key)
+			}
+		}
+		if pending[key] == 0 {
+			order = append(order, key)
+		}
+	}
+	for i := 0; i < len(order); i++ {
+		for _, child := range children[order[i]] {
+			pending[child]--
+			if pending[child] == 0 {
+				order = append(order, child)
+			}
+		}
+	}
+	if len(order) != len(copied) {
+		return nil, v2.ErrInvalidRequest
+	}
+	return order, nil
+}
+
+func archiveEdge(a storage.Association) codec.AssocEdge {
+	e := codec.AssocEdge{RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence, PeakWeight: a.PeakWeight, CoActivationCount: a.CoActivationCount}
+	if !a.CreatedAt.IsZero() {
+		e.TimePresenceMask |= codec.AssocTimeCreated
+		e.CreatedAtNs = a.CreatedAt.UnixNano()
+	}
+	if a.LastActivated != 0 {
+		e.TimePresenceMask |= codec.AssocTimeLastActivated
+		e.LastActivatedAtNs = int64(a.LastActivated) * int64(time.Second)
+	}
+	if a.RestoredAt != 0 {
+		e.TimePresenceMask |= codec.AssocTimeRestored
+		e.RestoredAtNs = int64(a.RestoredAt) * int64(time.Second)
+	}
+	return e
 }

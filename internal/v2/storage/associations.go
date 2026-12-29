@@ -74,14 +74,21 @@ type weightSlot struct {
 	complement uint32
 }
 
-type weightMoves map[weightSlot]codec.RelType
+type weightMoves map[weightSlot]map[codec.RelType]bool
+
+func (moves weightMoves) add(slot weightSlot, rel codec.RelType) {
+	if moves[slot] == nil {
+		moves[slot] = make(map[codec.RelType]bool)
+	}
+	moves[slot][rel] = true
+}
 
 func stagedWeights(w *cmdScratch, scope prefix.Scope) weightMoves {
 	moves := make(weightMoves)
 	for k := range w.sets {
 		s, src, weight, rel, dst, err := prefix.ParseAssocFwdSortedKey([]byte(k))
 		if err == nil && s == scope {
-			moves[weightSlot{src, dst, weight}] = codec.RelType(rel)
+			moves.add(weightSlot{src, dst, weight}, codec.RelType(rel))
 		}
 	}
 	return moves
@@ -89,8 +96,10 @@ func stagedWeights(w *cmdScratch, scope prefix.Scope) weightMoves {
 
 func (moves weightMoves) collides(w *cmdScratch, s prefix.Scope, k AssociationKey, weight float32) (bool, error) {
 	slot := weightSlot{k.Src, k.Dst, prefix.WeightComplement(weight)}
-	if rel, ok := moves[slot]; ok && rel != k.RelType {
-		return true, nil
+	for rel := range moves[slot] {
+		if rel != k.RelType {
+			return true, nil
+		}
 	}
 	key := prefix.AssocFwdSortedKey(s, k.Src, weight, 0, k.Dst)
 	lo := key[:len(key)-2-prefix.ID16Len]
@@ -115,10 +124,8 @@ func (moves weightMoves) collides(w *cmdScratch, s prefix.Scope, k AssociationKe
 
 func (moves weightMoves) write(w *cmdScratch, s prefix.Scope, k AssociationKey, old float32, e codec.AssocEdge) error {
 	previous := weightSlot{k.Src, k.Dst, prefix.WeightComplement(old)}
-	if moves[previous] == k.RelType {
-		delete(moves, previous)
-	}
-	moves[weightSlot{k.Src, k.Dst, prefix.WeightComplement(e.Weight)}] = k.RelType
+	delete(moves[previous], k.RelType)
+	moves.add(weightSlot{k.Src, k.Dst, prefix.WeightComplement(e.Weight)}, k.RelType)
 	return writeAssocScratch(w, s, k.Src, k.Dst, e)
 }
 

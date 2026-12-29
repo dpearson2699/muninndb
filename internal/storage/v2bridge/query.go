@@ -39,7 +39,7 @@ func (s *Store) ListByState(ctx context.Context, ws [8]byte, state storage.Lifec
 func (s *Store) ListByStateFrom(ctx context.Context, ws [8]byte, state storage.LifecycleState, after id, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return ids(v.ListByState(codec.LifecycleState(state), limit, after))
@@ -48,7 +48,7 @@ func (s *Store) ListByStateFrom(ctx context.Context, ws [8]byte, state storage.L
 func (s *Store) ListByTag(ctx context.Context, ws [8]byte, tag string, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return ids(v.ListByTag(tag, limit))
@@ -57,7 +57,7 @@ func (s *Store) ListByTag(ctx context.Context, ws [8]byte, tag string, limit int
 func (s *Store) ListByCreator(ctx context.Context, ws [8]byte, creator string, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return ids(v.ListByCreator(creator, limit))
@@ -66,7 +66,7 @@ func (s *Store) ListByCreator(ctx context.Context, ws [8]byte, creator string, l
 func (s *Store) ListByRawTagRange(ctx context.Context, ws [8]byte, raw string, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return ids(v.ListByRawTagRange(raw, limit))
@@ -75,7 +75,7 @@ func (s *Store) ListByRawTagRange(ctx context.Context, ws [8]byte, raw string, l
 func (s *Store) RecentActive(ctx context.Context, ws [8]byte, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return ids(v.RecentActive(limit))
@@ -84,7 +84,7 @@ func (s *Store) RecentActive(ctx context.Context, ws [8]byte, limit int) ([]id, 
 func (s *Store) ListByCreatedDesc(ctx context.Context, ws [8]byte, limit int, before id) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return ids(v.ListByCreatedDesc(limit, before))
@@ -93,7 +93,7 @@ func (s *Store) ListByCreatedDesc(ctx context.Context, ws [8]byte, limit int, be
 func (s *Store) ScanRawTagRange(ctx context.Context, ws [8]byte, tag string, lower, upper []byte, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	raw, err := v.ListByRawTagRange(tag+":", 0)
@@ -182,7 +182,7 @@ func created(ctx context.Context, v v2.View, since, until time.Time, newest bool
 func (s *Store) EngramIDsByCreatedRangeNewestFirst(ctx context.Context, ws [8]byte, since, until time.Time, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return created(ctx, v, since, until, true, pageSize(limit))
@@ -191,7 +191,7 @@ func (s *Store) EngramIDsByCreatedRangeNewestFirst(ctx context.Context, ws [8]by
 func (s *Store) EngramIDsByCreatedRange(ctx context.Context, ws [8]byte, since, until time.Time, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	return created(ctx, v, since, until, false, pageSize(limit))
@@ -200,7 +200,7 @@ func (s *Store) EngramIDsByCreatedRange(ctx context.Context, ws [8]byte, since, 
 func (s *Store) EngramsByCreatedSince(ctx context.Context, ws [8]byte, since time.Time, offset, limit int) ([]*storage.Engram, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := created(ctx, v, since, time.Time{}, false, 0)
@@ -213,7 +213,7 @@ func (s *Store) EngramsByCreatedSince(ctx context.Context, ws [8]byte, since tim
 func (s *Store) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, ws [8]byte, since time.Time, before *id, offset, limit int) ([]*storage.Engram, int, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, emptyVaultError(err)
 	}
 	defer v.Close()
 	var cursor id
@@ -235,7 +235,7 @@ func (s *Store) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, ws [8]by
 func (s *Store) CountEngramsByDay(ctx context.Context, ws [8]byte, since, until time.Time) (map[string]int64, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := allIDs(v)
@@ -259,7 +259,7 @@ func (s *Store) CountEngramsByDay(ctx context.Context, ws [8]byte, since, until 
 func (s *Store) ListByStateInRange(ctx context.Context, ws [8]byte, state storage.LifecycleState, since, until time.Time, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	candidates, err := ids(v.Memories().ListByState(codec.LifecycleState(state)))
@@ -272,7 +272,7 @@ func (s *Store) ListByStateInRange(ctx context.Context, ws [8]byte, state storag
 func (s *Store) ListByCreatorInRange(ctx context.Context, ws [8]byte, creator string, since, until time.Time, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	candidates, err := ids(v.ListByCreator(creator, 0))
@@ -289,7 +289,7 @@ func (s *Store) ListByTagInRange(ctx context.Context, ws [8]byte, tag string, si
 func (s *Store) ListByTagsAllInRange(ctx context.Context, ws [8]byte, tags []string, since, until time.Time, limit int) ([]id, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	var candidates []id
@@ -314,7 +314,7 @@ func (s *Store) ListByTagsAllInRange(ctx context.Context, ws [8]byte, tags []str
 func (s *Store) ScanLastAccessDesc(ctx context.Context, ws [8]byte, fn func(id, int64) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return err
+		return emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := allIDs(v)
@@ -355,7 +355,7 @@ func (s *Store) ScanLastAccessDesc(ctx context.Context, ws [8]byte, fn func(id, 
 func (s *Store) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*storage.Engram) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return err
+		return emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := allIDs(v)
@@ -382,7 +382,7 @@ func (s *Store) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*storage.En
 func (s *Store) RetiredIDs(ctx context.Context, ws [8]byte) (storage.RetiredView, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return storage.RetiredView{}, err
+		return storage.RetiredView{}, emptyVaultError(err)
 	}
 	defer v.Close()
 	deleted, err := v.Memories().ListByState(codec.StateSoftDeleted)

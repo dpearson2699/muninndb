@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
@@ -24,14 +25,14 @@ type vectorRegistry struct {
 }
 
 type vectorVault struct {
-	mu     sync.Mutex
-	graph  *GraphImage
-	stamp  v2.Stamp
-	space  [32]byte
-	dim    int
-	closed bool
-	loaded bool
-	trash  [][16]byte
+	mu       sync.Mutex
+	graph    *GraphImage
+	stamp    v2.Stamp
+	space    [32]byte
+	dim      int
+	closed   bool
+	loaded   bool
+	excluded [][16]byte
 }
 
 func NewV2Registry(backend V2VectorBackend, budget *MemoryBudget) *Registry {
@@ -61,7 +62,7 @@ func (v *vectorVault) release() {
 	}
 	v.dim = 0
 	v.loaded = false
-	v.trash = nil
+	v.excluded = nil
 }
 
 func (v *vectorVault) close() {
@@ -108,10 +109,10 @@ func (r *Registry) sizeV2(ws [8]byte) (int, int) {
 	return r.cachedV2(ws)
 }
 
-func (r *Registry) searchV2(ctx context.Context, ws [8]byte, q []float32, k int, retired func([16]byte) bool, shadows int) (live, shadow []ScoredID, stats LiveSearchStats, err error) {
+func (r *Registry) searchV2(ctx context.Context, ws [8]byte, q []float32, k int, liveOnly bool, retired func([16]byte) bool, shadows int) (live, shadow []ScoredID, stats LiveSearchStats, err error) {
 	err = r.withGraph(ctx, ws, false, func(g *GraphImage, v v2.View) error {
 		var readErr error
-		if retired != nil {
+		if liveOnly {
 			external := retired
 			retired = func(key [16]byte) bool {
 				if readErr != nil {
@@ -119,7 +120,7 @@ func (r *Registry) searchV2(ctx context.Context, ws [8]byte, q []float32, k int,
 				}
 				var hidden bool
 				hidden, readErr = v.Memories().IsRetired(key)
-				return hidden || external(key)
+				return hidden || external != nil && external(key)
 			}
 		}
 		var searchErr error
@@ -143,6 +144,10 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 		return v2.ErrStoreClosed
 	}
 	v, err := r.v2.backend.Pin(ctx, ws)
+	if !rebuild && errors.Is(err, v2.ErrVaultNotFound) {
+		vault.release()
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -162,9 +167,25 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 		if err != nil {
 			return err
 		}
+		var history [][16]byte
+		excluded := trash[:0]
+		for _, key := range trash {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			h, ok, err := v.Memories().GetHeader(key)
+			if err != nil {
+				return err
+			}
+			if ok && h.CarriesSupersessionSignature() {
+				history = append(history, key)
+			} else {
+				excluded = append(excluded, key)
+			}
+		}
 		prior := vault.stamp
 		prior.Seq = stamp.Seq
-		if !rebuild && vault.graph != nil && vault.space == space && prior == stamp && stamp.Seq >= vault.stamp.Seq && slices.Equal(trash, vault.trash) {
+		if !rebuild && vault.graph != nil && vault.space == space && prior == stamp && stamp.Seq >= vault.stamp.Seq && slices.Equal(excluded, vault.excluded) {
 			changes, err := v.Vectors().ScanOrderedDeltas(space, vault.graph.sequence)
 			if err != nil {
 				return err
@@ -184,7 +205,7 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 		if !ok || spec.IsDimensionStub() {
 			return v2.ErrNotFound
 		}
-		snap, err := vectorSnapshot(ctx, v, space, trash)
+		snap, err := vectorSnapshot(ctx, v, space, history)
 		if err != nil {
 			return err
 		}
@@ -209,7 +230,7 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 			}
 		}
 		if rebuild {
-			if err = r.saveV2(ctx, stamp, space, g, m.Generation+1); err != nil {
+			if err = r.saveV2(ctx, stamp, space, g, m.Generation+1); err != nil && !errors.Is(err, v2.ErrTooLarge) {
 				g.Close()
 				return err
 			}
@@ -218,7 +239,7 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 		vault.stamp = stamp
 		vault.space = space
 		vault.dim = int(spec.Dim)
-		vault.trash = trash
+		vault.excluded = excluded
 	}
 	if visit != nil {
 		return visit(vault.graph, v)
@@ -226,7 +247,7 @@ func (r *Registry) withGraph(ctx context.Context, ws [8]byte, rebuild bool, visi
 	return nil
 }
 
-func vectorSnapshot(ctx context.Context, v v2.View, space [32]byte, trash [][16]byte) (VectorSnapshot, error) {
+func vectorSnapshot(ctx context.Context, v v2.View, space [32]byte, history [][16]byte) (VectorSnapshot, error) {
 	snap := VectorSnapshot{Vectors: make(map[[16]byte][]float32)}
 	deltas, err := v.Vectors().ListChangedDeltas(space)
 	if err != nil {
@@ -239,7 +260,7 @@ func vectorSnapshot(ctx context.Context, v v2.View, space [32]byte, trash [][16]
 	if err != nil {
 		return snap, err
 	}
-	for _, key := range append(ids, trash...) {
+	for _, key := range append(ids, history...) {
 		if err := ctx.Err(); err != nil {
 			return snap, err
 		}
@@ -387,6 +408,16 @@ func (r *Registry) insertV2(ctx context.Context, ws [8]byte, key [16]byte, value
 	}
 	if !ok || !ptr.HasServing {
 		return v2.ErrNotFound
+	}
+	spec, ok, err := v.Vectors().GetSpaceSpec(ptr.ServingSpaceID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return v2.ErrNotFound
+	}
+	if err := types.CheckDim(int(spec.Dim), len(values)); err != nil {
+		return err
 	}
 	h, ok, err := v.Memories().GetHeader(key)
 	if err != nil {

@@ -3,6 +3,7 @@ package storage
 import (
 	"unsafe"
 
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 )
 
@@ -30,6 +31,7 @@ func (b *PreparedBatch) cloneOwned() Prepared {
 
 func PrepareBatch(commands ...Prepared) (*PreparedBatch, error) {
 	b := &PreparedBatch{size: int64(unsafe.Sizeof(PreparedBatch{}))}
+	var supersedes map[[16]byte]*PreparedLink
 	for _, c := range commands {
 		if c == nil || !c.isPrepared() {
 			return nil, ErrInvalidRequest
@@ -52,7 +54,27 @@ func PrepareBatch(commands ...Prepared) (*PreparedBatch, error) {
 		if b.size > DefaultMaxSingleCommandBytes {
 			return nil, ErrTooLarge
 		}
-		b.commands = append(b.commands, c.cloneOwned())
+		owned := c.cloneOwned()
+		switch cmd := owned.(type) {
+		case *PreparedLink:
+			if cmd.relType == codec.RelSupersedes {
+				if supersedes == nil {
+					supersedes = make(map[[16]byte]*PreparedLink)
+				}
+				if supersedes[cmd.targetID] == nil {
+					supersedes[cmd.targetID] = cmd
+				}
+			}
+		case *PreparedStampValidUntil:
+			stamp := cmd.input
+			if link := supersedes[stamp.id]; link != nil {
+				if stamp.onlyIfOpen {
+					link.effectiveAtNs = stamp.until
+				}
+				delete(supersedes, stamp.id)
+			}
+		}
+		b.commands = append(b.commands, owned)
 	}
 	if !b.isPrepared() {
 		return nil, ErrInvalidRequest

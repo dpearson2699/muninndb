@@ -72,7 +72,7 @@ func (s *Store) ListDeleted(ctx context.Context, ws [8]byte, limit int) ([]stora
 	}
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := v.Memories().ListByState(codec.StateSoftDeleted)
@@ -129,7 +129,7 @@ func (s *Store) ScanEngramRelationshipsStrict(ctx context.Context, ws [8]byte, k
 func (s *Store) HasContradictionMarkers(ctx context.Context, ws [8]byte) (bool, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return false, err
+		return false, emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.ListContradictions(1)

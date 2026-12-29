@@ -802,6 +802,7 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		}, nil
 	}
 
+	hdr.SetUpdatedAt(nowNs)
 	return softDeleteHeader(scratch, scope, hdr, nowNs)
 }
 
@@ -811,7 +812,6 @@ func softDeleteHeader(scratch *cmdScratch, scope prefix.Scope, hdr *codec.Header
 	hdr.State = codec.StateSoftDeleted
 	hdr.SetDeletedAt(nowNs)
 	hdr.RecordRev++
-	hdr.SetUpdatedAt(nowNs)
 
 	if err := writeHeaderScratch(scratch, scope, hdr); err != nil {
 		return SoftDeleteResult{}, err
@@ -1265,11 +1265,15 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		}
 		lr := &scratchLineageReader{scratch: scratch, scope: scope}
 		gate := buildGate(cmd.viewPolicy, lr, nowNs)
+		declaredAt := nowNs
+		if cmd.effectiveAtNs != nil {
+			declaredAt = *cmd.effectiveAtNs
+		}
 		plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
 			Kind:           codec.SupersedeKindLink,
 			SuccessorID:    cmd.sourceID,
 			PredecessorIDs: [][16]byte{cmd.targetID},
-			DeclaredAtNs:   nowNs,
+			DeclaredAtNs:   declaredAt,
 			Reason:         cmd.reason,
 			NewLineageID:   cmd.newLineageID,
 		})

@@ -3,7 +3,6 @@ package v2bridge
 import (
 	"context"
 	"math"
-	"strings"
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -23,7 +22,7 @@ func (s *Store) UpsertEntityRecord(ctx context.Context, ws [8]byte, r storage.En
 func (s *Store) GetEntityRecord(ctx context.Context, ws [8]byte, name string) (*storage.EntityRecord, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
 	r, ok, err := v.Entities().GetEntity(name)
@@ -34,7 +33,7 @@ func (s *Store) GetEntityRecord(ctx context.Context, ws [8]byte, name string) (*
 }
 
 func (s *Store) RelinkEntityEngramLink(ctx context.Context, ws [8]byte, key id, from, to string) error {
-	if strings.EqualFold(strings.TrimSpace(from), strings.TrimSpace(to)) {
+	if prefix.EntityNameHash(from) == prefix.EntityNameHash(to) {
 		return nil
 	}
 	del, err := v2.PrepareUnlinkEntity(key, from)
@@ -72,7 +71,7 @@ func (s *Store) ScanEntityEngrams(ctx context.Context, name string, fn func([8]b
 func (s *Store) ScanEngramEntities(ctx context.Context, ws [8]byte, key id, fn func(string) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return err
+		return emptyVaultError(err)
 	}
 	defer v.Close()
 	names, err := v.Entities().ListMentions(key)
@@ -90,7 +89,7 @@ func (s *Store) ScanEngramEntities(ctx context.Context, ws [8]byte, key id, fn f
 func (s *Store) ScanVaultEntityNames(ctx context.Context, ws [8]byte, fn func(string) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return err
+		return emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.ListEntities(0)
@@ -119,7 +118,7 @@ func visitRelationships(rows []codec.RelationshipRecord, fn func(storage.Relatio
 func (s *Store) ScanEngramRelationships(ctx context.Context, ws [8]byte, key id, fn func(storage.RelationshipRecord) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return err
+		return emptyVaultError(err)
 	}
 	defer v.Close()
 	rows, err := v.Entities().ListRelationships(key)
@@ -140,7 +139,7 @@ func (s *Store) ScanEntityRelationships(ctx context.Context, ws [8]byte, name st
 func (s *Store) ScanRelationships(ctx context.Context, ws [8]byte, fn func(storage.RelationshipRecord) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return err
+		return emptyVaultError(err)
 	}
 	defer v.Close()
 	keys, err := allIDs(v)

@@ -24,17 +24,17 @@ func PrepareDeleteOrdinal(parent, child [16]byte) (*PreparedDeleteOrdinal, error
 
 type validUntilStamp struct {
 	id         [16]byte
-	until      int64
+	until      *int64
 	onlyIfOpen bool
 }
 
 type PreparedStampValidUntil = mutation[validUntilStamp]
 
-func PrepareStampValidUntil(id [16]byte, untilNs int64, onlyIfOpen bool) (*PreparedStampValidUntil, error) {
+func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*PreparedStampValidUntil, error) {
 	if id == [16]byte{} {
 		return nil, ErrInvalidRequest
 	}
-	return newMutation(cmdDomain, validUntilStamp{id, untilNs, onlyIfOpen}, 0, func(w *cmdScratch, s prefix.Scope, now int64, u validUntilStamp) (any, error) {
+	return newMutation(cmdDomain, validUntilStamp{id, copyOptional(untilNs), onlyIfOpen}, 8, func(w *cmdScratch, s prefix.Scope, now int64, u validUntilStamp) (any, error) {
 		h, ok, err := readHeaderScratch(w, s, u.id)
 		if err != nil {
 			return nil, err
@@ -42,11 +42,18 @@ func PrepareStampValidUntil(id [16]byte, untilNs int64, onlyIfOpen bool) (*Prepa
 		if !ok {
 			return nil, ErrNotFound
 		}
-		if h.HasValidUntil() && (u.onlyIfOpen || h.ValidUntilNs == u.until) {
-			return false, nil
-		}
 		eligible := eligibleForFTS(h)
-		h.SetValidUntil(u.until)
+		if u.until == nil {
+			if u.onlyIfOpen || !h.HasValidUntil() {
+				return false, nil
+			}
+			h.ClearValidUntil()
+		} else {
+			if h.HasValidUntil() && (u.onlyIfOpen || h.ValidUntilNs == *u.until) {
+				return false, nil
+			}
+			h.SetValidUntil(*u.until)
+		}
 		h.RecordRev++
 		if err := reconcileFTSScratch(w, s, h, eligible); err != nil {
 			return nil, err

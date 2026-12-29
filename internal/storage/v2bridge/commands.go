@@ -41,7 +41,7 @@ func (s *Store) ClaimEnrichment(ctx context.Context, ws [8]byte, in v2.ClaimEnri
 }
 
 func (s *Store) StampValidUntil(ctx context.Context, ws [8]byte, key id, until time.Time, onlyIfOpen bool) (bool, error) {
-	p, err := v2.PrepareStampValidUntil(key, until.UnixNano(), onlyIfOpen)
+	p, err := v2.PrepareStampValidUntil(key, nanos(until), onlyIfOpen)
 	return submit[bool](s, ctx, ws, p, err)
 }
 
