@@ -1341,17 +1341,29 @@ func TestR3_P2_4_LeaderFollowerFrameAdmissionParity(t *testing.T) {
 	full, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vcRes.VaultID, Incarnation: vcRes.IncarnationID, OpClass: policy.OpMutate})
 
 	metaBefore, _ := leader.ReplicationMeta()
-	tags100k := makeDotHyphenTags(100000)
+	tags95k := makeDotHyphenTags(95000)
+	probeHdr, err := codec.EncodeHeaderV2(&codec.HeaderV2{
+		ID:      NewULIDAt(clock.NowUnixNano()),
+		State:   codec.StateActive,
+		Concept: "huge-tags",
+		Tags:    tags95k,
+	})
+	if err != nil {
+		t.Fatalf("EncodeHeaderV2 95k tags: %v", err)
+	}
+	if len(probeHdr)+66 >= codec.MaxSingleRowBytes {
+		t.Fatalf("95k-tag header row (%d bytes) must remain below MaxSingleRowBytes (%d) to isolate single-command frame limit", len(probeHdr)+66, codec.MaxSingleRowBytes)
+	}
 	pHuge, err := PrepareRemember(RememberInput{
 		Concept: "huge-tags",
 		Content: "body",
-		Tags:    tags100k,
+		Tags:    tags95k,
 	}, clock)
 	if err != nil {
-		t.Fatalf("PrepareRemember 100k tags: %v", err)
+		t.Fatalf("PrepareRemember 95k tags: %v", err)
 	}
 	if _, err := leader.Submit(ctx, full, pHuge); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("leader must reject 100k-tag command exceeding follower Apply limit with ErrTooLarge, got %v", err)
+		t.Fatalf("leader must reject 95k-tag command exceeding follower Apply limit with ErrTooLarge, got %v", err)
 	}
 	metaAfter, _ := leader.ReplicationMeta()
 	if metaAfter.HeadSeq != metaBefore.HeadSeq {

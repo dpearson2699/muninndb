@@ -553,7 +553,10 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tamperedSnap.Close()
-	rawFile, err := tamperedFS.Open("tamper-target")
+	if _, err := tamperedFS.Stat("tamper-target"); err == nil {
+		t.Fatalf("StageSnapshot must stage in a private MemFS and never write caller path")
+	}
+	rawFile, err := tamperedSnap.fs.Open(tamperedSnap.path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +573,7 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 	}
 	_ = rawFile.Close()
 	rawBuf[len(rawBuf)-1] ^= 0xFF
-	wf, err := tamperedFS.Create("tamper-target")
+	wf, err := tamperedSnap.fs.Create(tamperedSnap.path)
 	if err != nil {
 		t.Fatal(err)
 	}

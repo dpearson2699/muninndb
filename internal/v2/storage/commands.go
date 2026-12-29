@@ -1404,19 +1404,8 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		if err != nil {
 			return ClaimEnrichmentResult{}, err
 		}
-		if prevDS.InputRev == hdr.InputRev {
-			if prevDS.ClaimToken != "" && cmd.claimToken == prevDS.ClaimToken {
-				return ClaimEnrichmentResult{}, ErrConflict
-			}
-			if cmd.providerGen < prevDS.ProviderGen {
-				return ClaimEnrichmentResult{}, ErrConflict
-			}
-			if prevDS.LeaderTerm > 0 && cmd.expectedTerm < prevDS.LeaderTerm {
-				return ClaimEnrichmentResult{}, ErrConflict
-			}
-			if prevDS.ProviderGen > 0 && cmd.providerGen == prevDS.ProviderGen && cmd.expectedTerm <= prevDS.LeaderTerm {
-				return ClaimEnrichmentResult{}, ErrConflict
-			}
+		if digestStateRejectsClaim(prevDS, hdr.InputRev, cmd.providerGen, cmd.expectedTerm, cmd.claimToken) {
+			return ClaimEnrichmentResult{}, ErrConflict
 		}
 	}
 
@@ -1532,12 +1521,22 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		if activeJob.InvalidatedFields&editedFields != 0 {
 			return ApplyEnrichmentResult{}, ErrConflict
 		}
-		if prevDSFound && prevDS.InputRev == hdr.InputRev {
-			if cmd.providerGen < prevDS.ProviderGen {
-				return ApplyEnrichmentResult{}, ErrConflict
+		if prevDSFound {
+			if prevDS.Status == digestStatusApplied && prevDS.InputRev == hdr.InputRev {
+				if cmd.providerGen < prevDS.ProviderGen {
+					return ApplyEnrichmentResult{}, ErrConflict
+				}
+				if prevDS.LeaderTerm > 0 && cmd.expectedTerm < prevDS.LeaderTerm {
+					return ApplyEnrichmentResult{}, ErrConflict
+				}
 			}
-			if prevDS.LeaderTerm > 0 && cmd.expectedTerm < prevDS.LeaderTerm {
-				return ApplyEnrichmentResult{}, ErrConflict
+			if prevDS.FencedInputRev == hdr.InputRev {
+				if cmd.providerGen < prevDS.FencedProviderGen {
+					return ApplyEnrichmentResult{}, ErrConflict
+				}
+				if prevDS.FencedLeaderTerm > 0 && cmd.expectedTerm < prevDS.FencedLeaderTerm {
+					return ApplyEnrichmentResult{}, ErrConflict
+				}
 			}
 		}
 	}
@@ -1571,12 +1570,12 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 	providerGen := cmd.providerGen
 	leaderTerm := cmd.expectedTerm
 	claimToken := cmd.claimToken
-	if !cmd.isWorker && prevDSFound && prevDS.InputRev == hdr.InputRev {
+	if !cmd.isWorker && prevDSFound && prevDS.Status == digestStatusApplied && prevDS.InputRev == hdr.InputRev {
 		providerGen = prevDS.ProviderGen
 		leaderTerm = prevDS.LeaderTerm
 		claimToken = prevDS.ClaimToken
 	}
-	encDigest, err := codec.EncodeDigestState(codec.DigestState{
+	nextDS := codec.DigestState{
 		Stage:       cmd.stage,
 		InputRev:    hdr.InputRev,
 		StageRev:    nextStageRev,
@@ -1585,7 +1584,14 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		ProviderGen: providerGen,
 		ClaimToken:  claimToken,
 		LeaderTerm:  leaderTerm,
-	})
+	}
+	if prevDSFound && prevDS.FencedInputRev >= hdr.InputRev {
+		nextDS.FencedInputRev = prevDS.FencedInputRev
+		nextDS.FencedProviderGen = prevDS.FencedProviderGen
+		nextDS.FencedLeaderTerm = prevDS.FencedLeaderTerm
+		nextDS.FencedClaimToken = prevDS.FencedClaimToken
+	}
+	encDigest, err := codec.EncodeDigestState(nextDS)
 	if err != nil {
 		return ApplyEnrichmentResult{}, err
 	}
@@ -2618,7 +2624,39 @@ func retireWorkJobsInRangeScratch(scratch *cmdScratch, scope prefix.Scope, lo, h
 	return nil
 }
 
-func recordRetiredClaimFenceScratch(scratch *cmdScratch, scope prefix.Scope, job codec.WorkJob, nowNs int64) error {
+func digestStateRejectsClaim(prevDS codec.DigestState, inputRev, providerGen, expectedTerm uint64, claimToken string) bool {
+	if prevDS.Status == digestStatusApplied && prevDS.InputRev == inputRev {
+		if prevDS.ClaimToken != "" && claimToken == prevDS.ClaimToken {
+			return true
+		}
+		if providerGen < prevDS.ProviderGen {
+			return true
+		}
+		if prevDS.LeaderTerm > 0 && expectedTerm < prevDS.LeaderTerm {
+			return true
+		}
+		if prevDS.ProviderGen > 0 && providerGen == prevDS.ProviderGen && expectedTerm <= prevDS.LeaderTerm {
+			return true
+		}
+	}
+	if prevDS.FencedInputRev == inputRev {
+		if prevDS.FencedClaimToken != "" && claimToken == prevDS.FencedClaimToken {
+			return true
+		}
+		if providerGen < prevDS.FencedProviderGen {
+			return true
+		}
+		if prevDS.FencedLeaderTerm > 0 && expectedTerm < prevDS.FencedLeaderTerm {
+			return true
+		}
+		if prevDS.FencedProviderGen > 0 && providerGen == prevDS.FencedProviderGen && expectedTerm <= prevDS.FencedLeaderTerm {
+			return true
+		}
+	}
+	return false
+}
+
+func recordRetiredClaimFenceScratch(scratch *cmdScratch, scope prefix.Scope, job codec.WorkJob, _ int64) error {
 	digestKey := prefix.DigestStateKey(scope, job.EngramID, job.Stage, job.SpaceID)
 	var ds codec.DigestState
 	var found bool
@@ -2631,35 +2669,29 @@ func recordRetiredClaimFenceScratch(scratch *cmdScratch, scope prefix.Scope, job
 		}
 		found = true
 	}
-	if !found || ds.InputRev < job.InputRev {
+	if !found {
 		ds = codec.DigestState{
-			Stage:       job.Stage,
-			InputRev:    job.InputRev,
-			StageRev:    ds.StageRev,
-			Status:      digestStatusRetired,
-			UpdatedAtNs: nowNs,
-			ProviderGen: job.ProviderGen,
-			ClaimToken:  job.ClaimToken,
-			LeaderTerm:  job.LeaderTerm,
+			Stage:             job.Stage,
+			Status:            digestStatusRetired,
+			FencedInputRev:    job.InputRev,
+			FencedProviderGen: job.ProviderGen,
+			FencedLeaderTerm:  job.LeaderTerm,
+			FencedClaimToken:  job.ClaimToken,
 		}
-		if found && ds.StageRev > 0 {
-			ds.Status = digestStatusApplied
+	} else if ds.FencedInputRev < job.InputRev {
+		ds.FencedInputRev = job.InputRev
+		ds.FencedProviderGen = job.ProviderGen
+		ds.FencedLeaderTerm = job.LeaderTerm
+		ds.FencedClaimToken = job.ClaimToken
+	} else if ds.FencedInputRev == job.InputRev {
+		if job.ProviderGen > ds.FencedProviderGen {
+			ds.FencedProviderGen = job.ProviderGen
 		}
-	} else if ds.InputRev == job.InputRev {
-		if job.ProviderGen > ds.ProviderGen {
-			ds.ProviderGen = job.ProviderGen
-		}
-		if job.LeaderTerm > ds.LeaderTerm {
-			ds.LeaderTerm = job.LeaderTerm
+		if job.LeaderTerm > ds.FencedLeaderTerm {
+			ds.FencedLeaderTerm = job.LeaderTerm
 		}
 		if job.ClaimToken != "" {
-			ds.ClaimToken = job.ClaimToken
-		}
-		if ds.Status == 0 {
-			ds.Status = digestStatusRetired
-		}
-		if ds.UpdatedAtNs == 0 {
-			ds.UpdatedAtNs = nowNs
+			ds.FencedClaimToken = job.ClaimToken
 		}
 	} else {
 		return nil

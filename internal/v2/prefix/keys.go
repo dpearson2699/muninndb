@@ -366,6 +366,10 @@ func HardDeleteFenceKey(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthHardDeleteFence), id[:]...)
 }
 
+func ParseHardDeleteFenceKey(key []byte) (Scope, ID16, error) {
+	return parseVaultIDKey(key, VaultAuthoritative, KindAuthHardDeleteFence)
+}
+
 func ContentOwnerKey(scope Scope, contentHash Hash32) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthContentOwner), contentHash[:]...)
 }
@@ -686,6 +690,19 @@ func StateIdxKey(scope Scope, state byte, id ID16) []byte {
 
 func StateIdxPrefix(scope Scope, state byte) []byte {
 	return append(vaultKindPrefix(VaultDerivedIndex, scope, KindIdxState), state)
+}
+
+func ParseStateIdxKey(key []byte) (Scope, byte, ID16, error) {
+	if len(key) != 50+1+ID16Len || key[0] != VaultDerivedIndex || key[49] != KindIdxState {
+		return Scope{}, 0, ID16{}, ErrInvalidKey
+	}
+	scope, err := DecodeScope(key[1:49])
+	if err != nil {
+		return Scope{}, 0, ID16{}, err
+	}
+	var id ID16
+	copy(id[:], key[51:67])
+	return scope, key[50], id, nil
 }
 
 func CreatedIdxKey(scope Scope, createdAtNs int64, id ID16) []byte {

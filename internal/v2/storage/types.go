@@ -254,6 +254,7 @@ type GrantVerifier func(g policy.Grant, nowNs int64) error
 type Options struct {
 	Path                  string
 	FS                    vfs.FS
+	InMemoryStaging       bool
 	Clock                 policy.Clock
 	WorkTracker           *work.Tracker
 	DatasetID             [16]byte

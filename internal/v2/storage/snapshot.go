@@ -8,9 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strings"
@@ -468,18 +469,42 @@ func (it *stagedProofIterator) Close() error {
 }
 
 type vaultRefTrack struct {
-	hasStats           bool
-	stats              codec.VaultStats
-	headerCount        uint64
-	retiredCount       uint64
-	bodyCount          uint64
-	denseOrdinalCount  uint64
-	stateIdxCount      uint64
-	hasMaxOrdinal      bool
-	maxOrdinal         uint64
-	headerIDHash       hash.Hash
-	bodyIDHash         hash.Hash
-	denseOrdinalIDHash hash.Hash
+	hasStats          bool
+	stats             codec.VaultStats
+	headerCount       uint64
+	retiredCount      uint64
+	hardDeleteCount   uint64
+	bodyCount         uint64
+	denseOrdinalCount uint64
+	stateIdxCount     uint64
+	bmpRetiredCount   uint64
+	hasMaxOrdinal     bool
+	maxOrdinal        uint64
+	hasMaxBmpOrdinal  bool
+	maxBmpOrdinal     uint64
+	headerIDHash      hash.Hash
+	bodyIDHash        hash.Hash
+	headerOrdinalHash hash.Hash
+	denseOrdinalHash  hash.Hash
+	hdrStateCount     map[byte]uint64
+	hdrStateHash      map[byte]hash.Hash
+	idxStateCount     map[byte]uint64
+	idxStateHash      map[byte]hash.Hash
+	hdrRetiredSum     [4]uint64
+	bmpRetiredSum     [4]uint64
+	hdrAllOrdSum      [4]uint64
+	seqOrdSum         [4]uint64
+}
+
+func addOrdinalToMultiset(sum *[4]uint64, ordinal uint64) {
+	var buf [32]byte
+	copy(buf[0:24], "muninn-v2-retired-ord-v1")
+	binary.BigEndian.PutUint64(buf[24:32], ordinal)
+	digest := sha256.Sum256(buf[:])
+	sum[0] += binary.BigEndian.Uint64(digest[0:8])
+	sum[1] += binary.BigEndian.Uint64(digest[8:16])
+	sum[2] += binary.BigEndian.Uint64(digest[16:24])
+	sum[3] += binary.BigEndian.Uint64(digest[24:32])
 }
 
 type snapshotRefTracker struct {
@@ -503,9 +528,14 @@ func (t *snapshotRefTracker) trackForVault(vid [16]byte) *vaultRefTrack {
 	vt := t.vaults[vid]
 	if vt == nil {
 		vt = &vaultRefTrack{
-			headerIDHash:       sha256.New(),
-			bodyIDHash:         sha256.New(),
-			denseOrdinalIDHash: sha256.New(),
+			headerIDHash:      sha256.New(),
+			bodyIDHash:        sha256.New(),
+			headerOrdinalHash: sha256.New(),
+			denseOrdinalHash:  sha256.New(),
+			hdrStateCount:     make(map[byte]uint64),
+			hdrStateHash:      make(map[byte]hash.Hash),
+			idxStateCount:     make(map[byte]uint64),
+			idxStateHash:      make(map[byte]hash.Hash),
 		}
 		t.vaults[vid] = vt
 	}
@@ -596,10 +626,25 @@ func (t *snapshotRefTracker) Observe(key, value []byte) error {
 				if err != nil {
 					return err
 				}
+				var ordBuf [8]byte
+				binary.BigEndian.PutUint64(ordBuf[:], hdr.DenseOrdinal)
 				vt.headerCount++
 				vt.headerIDHash.Write(id[:])
+				vt.headerOrdinalHash.Write(id[:])
+				vt.headerOrdinalHash.Write(ordBuf[:])
+				addOrdinalToMultiset(&vt.hdrAllOrdSum, hdr.DenseOrdinal)
+				addOrdinalToMultiset(&vt.seqOrdSum, vt.headerCount-1)
+				stByte := byte(hdr.State)
+				sh := vt.hdrStateHash[stByte]
+				if sh == nil {
+					sh = sha256.New()
+					vt.hdrStateHash[stByte] = sh
+				}
+				sh.Write(id[:])
+				vt.hdrStateCount[stByte]++
 				if hdr.State.IsRetired() {
 					vt.retiredCount++
+					addOrdinalToMultiset(&vt.hdrRetiredSum, hdr.DenseOrdinal)
 				}
 				if !vt.hasMaxOrdinal || hdr.DenseOrdinal > vt.maxOrdinal {
 					vt.hasMaxOrdinal = true
@@ -612,6 +657,11 @@ func (t *snapshotRefTracker) Observe(key, value []byte) error {
 				}
 				vt.bodyCount++
 				vt.bodyIDHash.Write(id[:])
+			case prefix.KindAuthHardDeleteFence:
+				if _, _, err := prefix.ParseHardDeleteFenceKey(key); err != nil {
+					return err
+				}
+				vt.hardDeleteCount++
 			}
 		case prefix.VaultDerivedIndex:
 			switch key[49] {
@@ -630,10 +680,57 @@ func (t *snapshotRefTracker) Observe(key, value []byte) error {
 				if err != nil {
 					return err
 				}
+				ord, err := codec.DecodeDenseOrdinal(value)
+				if err != nil {
+					return err
+				}
+				var ordBuf [8]byte
+				binary.BigEndian.PutUint64(ordBuf[:], ord)
 				vt.denseOrdinalCount++
-				vt.denseOrdinalIDHash.Write(id[:])
+				vt.denseOrdinalHash.Write(id[:])
+				vt.denseOrdinalHash.Write(ordBuf[:])
 			case prefix.KindIdxState:
+				_, stByte, id, err := prefix.ParseStateIdxKey(key)
+				if err != nil {
+					return err
+				}
 				vt.stateIdxCount++
+				sh := vt.idxStateHash[stByte]
+				if sh == nil {
+					sh = sha256.New()
+					vt.idxStateHash[stByte] = sh
+				}
+				sh.Write(id[:])
+				vt.idxStateCount[stByte]++
+			case prefix.KindIdxRetiredBitmapPage:
+				_, pageIdx, err := prefix.ParseRetiredBitmapPageKey(key)
+				if err != nil {
+					return err
+				}
+				if pageIdx > math.MaxUint64/codec.RetiredBitmapBitsPerPage {
+					return ErrReplicationDigest
+				}
+				page, err := codec.DecodeRetiredBitmapPage(value)
+				if err != nil {
+					return err
+				}
+				if page.IsEmpty() {
+					return ErrReplicationDigest
+				}
+				pageBase := pageIdx * codec.RetiredBitmapBitsPerPage
+				for wordIdx, w := range page.Words {
+					for w != 0 {
+						tz := bits.TrailingZeros64(w)
+						ord := pageBase + uint64(wordIdx*64+tz)
+						addOrdinalToMultiset(&vt.bmpRetiredSum, ord)
+						vt.bmpRetiredCount++
+						if !vt.hasMaxBmpOrdinal || ord > vt.maxBmpOrdinal {
+							vt.hasMaxBmpOrdinal = true
+							vt.maxBmpOrdinal = ord
+						}
+						w &= w - 1
+					}
+				}
 			}
 		}
 		return nil
@@ -666,15 +763,42 @@ func (t *snapshotRefTracker) Finish(posSeq uint64, dataEntryCount uint64) error 
 		if vt.headerCount != vt.bodyCount || vt.headerCount != vt.denseOrdinalCount || vt.headerCount != vt.stateIdxCount {
 			return ErrReplicationDigest
 		}
+		if vt.hardDeleteCount > vt.stats.NextOrdinal || vt.headerCount != vt.stats.NextOrdinal-vt.hardDeleteCount {
+			return ErrReplicationDigest
+		}
+		if vt.hardDeleteCount == 0 && vt.hdrAllOrdSum != vt.seqOrdSum {
+			return ErrReplicationDigest
+		}
 		if vt.hasMaxOrdinal && vt.maxOrdinal >= vt.stats.NextOrdinal {
 			return ErrReplicationDigest
 		}
-		var hSum, bSum, dSum [32]byte
+		if vt.hasMaxBmpOrdinal && vt.maxBmpOrdinal >= vt.stats.NextOrdinal {
+			return ErrReplicationDigest
+		}
+		if vt.retiredCount != vt.bmpRetiredCount || vt.hdrRetiredSum != vt.bmpRetiredSum {
+			return ErrReplicationDigest
+		}
+		var hSum, bSum, hOrdSum, dOrdSum [32]byte
 		vt.headerIDHash.Sum(hSum[:0])
 		vt.bodyIDHash.Sum(bSum[:0])
-		vt.denseOrdinalIDHash.Sum(dSum[:0])
-		if hSum != bSum || hSum != dSum {
+		vt.headerOrdinalHash.Sum(hOrdSum[:0])
+		vt.denseOrdinalHash.Sum(dOrdSum[:0])
+		if hSum != bSum || hOrdSum != dOrdSum {
 			return ErrReplicationDigest
+		}
+		if len(vt.hdrStateCount) != len(vt.idxStateCount) {
+			return ErrReplicationDigest
+		}
+		for stByte, hdrCnt := range vt.hdrStateCount {
+			if vt.idxStateCount[stByte] != hdrCnt {
+				return ErrReplicationDigest
+			}
+			var hs, is [32]byte
+			vt.hdrStateHash[stByte].Sum(hs[:0])
+			vt.idxStateHash[stByte].Sum(is[:0])
+			if hs != is {
+				return ErrReplicationDigest
+			}
 		}
 	}
 	return nil
@@ -1036,6 +1160,30 @@ func createPrivateOSStagedFile(baseDir string) (*stageFileHandle, error) {
 	}, nil
 }
 
+func isExplicitMemFS(fs vfs.FS) bool {
+	if fs == nil {
+		return false
+	}
+	_, ok := vfs.Root(fs).(*vfs.MemFS)
+	return ok
+}
+
+func createPrivateMemStagedFile() (*stageFileHandle, error) {
+	memFS := vfs.NewMem()
+	const name = "snapshot.stage"
+	f, err := memFS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	return &stageFileHandle{
+		fs:      memFS,
+		path:    name,
+		writer:  f,
+		syncFn:  f.Sync,
+		closeFn: f.Close,
+	}, nil
+}
+
 func createStagedSnapshotFile(stagingFS vfs.FS, stagingPath string) (*stageFileHandle, error) {
 	if stagingFS == nil || stagingFS == vfs.Default {
 		if stagingPath == "" {
@@ -1051,20 +1199,10 @@ func createStagedSnapshotFile(stagingFS vfs.FS, stagingPath string) (*stageFileH
 		}
 		return createPrivateOSStagedFile(cleanPath)
 	}
-	if stagingPath == "" {
-		return nil, ErrInvalidRequest
+	if _, isMem := stagingFS.(*vfs.MemFS); isMem {
+		return createPrivateMemStagedFile()
 	}
-	f, err := stagingFS.Create(stagingPath)
-	if err != nil {
-		return nil, err
-	}
-	return &stageFileHandle{
-		fs:      stagingFS,
-		path:    stagingPath,
-		writer:  f,
-		syncFn:  f.Sync,
-		closeFn: f.Close,
-	}, nil
+	return nil, ErrInvalidRequest
 }
 
 func cloneSnapshotManifest(m SnapshotManifest) SnapshotManifest {
@@ -1074,9 +1212,7 @@ func cloneSnapshotManifest(m SnapshotManifest) SnapshotManifest {
 
 func (s *Store) stageExportFile() (*stageFileHandle, error) {
 	if s.memStagingFS {
-		memFS := vfs.NewMem()
-		name := fmt.Sprintf("snap-export-%d", s.snapStageSeq.Add(1))
-		return createStagedSnapshotFile(memFS, name)
+		return createPrivateMemStagedFile()
 	}
 	return createPrivateOSStagedFile("")
 }

@@ -473,7 +473,21 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 		t.Fatalf("NodeRoot mismatch: %+v (%v)", got, err)
 	}
 
-	ds := codec.DigestState{Stage: 1, InputRev: 2, StageRev: 3, Status: 1, UpdatedAtNs: 500, ProviderGen: 4, ClaimToken: "claim-7", LeaderTerm: 9, Detail: "ok"}
+	ds := codec.DigestState{
+		Stage:             1,
+		InputRev:          2,
+		StageRev:          3,
+		Status:            1,
+		UpdatedAtNs:       500,
+		ProviderGen:       4,
+		ClaimToken:        "claim-7",
+		LeaderTerm:        9,
+		Detail:            "ok",
+		FencedInputRev:    2,
+		FencedProviderGen: 5,
+		FencedLeaderTerm:  10,
+		FencedClaimToken:  "claim-8",
+	}
 	b, err = codec.EncodeDigestState(ds)
 	if err != nil {
 		t.Fatal(err)

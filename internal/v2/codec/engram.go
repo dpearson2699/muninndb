@@ -543,19 +543,23 @@ func DecodeOwnerPointer(raw []byte) (OwnerPointer, error) {
 }
 
 type DigestState struct {
-	Stage       uint8
-	InputRev    uint64
-	StageRev    uint64
-	Status      uint8
-	UpdatedAtNs int64
-	ProviderGen uint64
-	ClaimToken  string
-	LeaderTerm  uint64
-	Detail      string
+	Stage             uint8
+	InputRev          uint64
+	StageRev          uint64
+	Status            uint8
+	UpdatedAtNs       int64
+	ProviderGen       uint64
+	ClaimToken        string
+	LeaderTerm        uint64
+	Detail            string
+	FencedInputRev    uint64
+	FencedProviderGen uint64
+	FencedLeaderTerm  uint64
+	FencedClaimToken  string
 }
 
 func EncodeDigestState(d DigestState) ([]byte, error) {
-	w := newBinWriter(72 + len(d.ClaimToken) + len(d.Detail))
+	w := newBinWriter(100 + len(d.ClaimToken) + len(d.Detail) + len(d.FencedClaimToken))
 	w.u8(d.Stage)
 	w.u64(d.InputRev)
 	w.u64(d.StageRev)
@@ -565,6 +569,10 @@ func EncodeDigestState(d DigestState) ([]byte, error) {
 	w.str(d.ClaimToken)
 	w.u64(d.LeaderTerm)
 	w.str(d.Detail)
+	w.u64(d.FencedInputRev)
+	w.u64(d.FencedProviderGen)
+	w.u64(d.FencedLeaderTerm)
+	w.str(d.FencedClaimToken)
 	return EncodeEnvelope(KindDigestState, CurrentVersion, w.buf)
 }
 
@@ -600,6 +608,18 @@ func DecodeDigestState(raw []byte) (DigestState, error) {
 		return DigestState{}, err
 	}
 	if d.Detail, err = r.str(); err != nil {
+		return DigestState{}, err
+	}
+	if d.FencedInputRev, err = r.u64(); err != nil {
+		return DigestState{}, err
+	}
+	if d.FencedProviderGen, err = r.u64(); err != nil {
+		return DigestState{}, err
+	}
+	if d.FencedLeaderTerm, err = r.u64(); err != nil {
+		return DigestState{}, err
+	}
+	if d.FencedClaimToken, err = r.str(); err != nil {
 		return DigestState{}, err
 	}
 	if err = r.finish(); err != nil {

@@ -70,6 +70,7 @@ type writeEnvelope struct {
 	peerGrant     policy.PeerGrant
 	recoveryGrant policy.RecoveryGrant
 	hasRecovery   bool
+	allowRollback bool
 	installToken  uint64
 	replEntry     codec.ReplicationEntry
 	stagedSnap    *stagedSnapshotCommit

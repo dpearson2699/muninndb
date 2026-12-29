@@ -15,7 +15,6 @@ import (
 	"unsafe"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
@@ -30,10 +29,22 @@ type snapshotRoot struct {
 	seq               uint64
 	policyRev         uint64
 	spaceRev          uint64
+	role              RoleKind
+	term              uint64
+	leaderID          string
 	vaultIncarnations map[[16]byte][16]byte
 	vaultNames        map[string][16]byte
 	retiredPages      map[retiredPageKey]codec.RetiredBitmapPage
 	refs              int64
+}
+
+func rootAuthorityFromFence(fence RoleFence) (RoleKind, uint64, string) {
+	switch fence.Role {
+	case RoleLeader, RoleFollower:
+		return fence.Role, fence.Term, strings.Clone(fence.LeaderID)
+	default:
+		return fence.Role, 0, ""
+	}
 }
 
 type Store struct {
@@ -63,7 +74,6 @@ type Store struct {
 	fatalErr atomic.Pointer[error]
 	closed   atomic.Bool
 
-	roleKind           atomic.Uint32
 	roleFence          RoleFence
 	replMeta           codec.ReplicationMeta
 	installingSnapshot bool
@@ -71,12 +81,14 @@ type Store struct {
 	nextInstallToken   atomic.Uint64
 	cacheGen           uint64
 	vecSeqCounter      atomic.Uint64
-	snapStageSeq       atomic.Uint64
 	nextProofGen       atomic.Uint64
 	snapChunksWritten  atomic.Uint64
 
-	onStageChunk       func(chunk uint64)
-	onStageAfterProofs func()
+	onStageChunk           func(chunk uint64)
+	onStageAfterProofs     func()
+	onAfterRoleRootPublish func()
+	onVerifyProofStep      func(step uint64)
+	onAnchorScanStep       func(step uint64)
 
 	writerCancel context.CancelFunc
 	writerDone   chan struct{}
@@ -192,10 +204,11 @@ func Open(opts Options) (*Store, error) {
 		tracker = work.NewTracker()
 	}
 
+	rootRole, rootTerm, rootLeader := rootAuthorityFromFence(role)
 	writerCtx, writerCancel := context.WithCancel(context.Background())
 	s := &Store{
 		db:              db,
-		memStagingFS:    opts.FS != nil && opts.FS != vfs.Default,
+		memStagingFS:    opts.InMemoryStaging || isExplicitMemFS(opts.FS),
 		clock:           opts.Clock,
 		tracker:         tracker,
 		datasetID:       rootRec.ActiveDataset,
@@ -211,6 +224,9 @@ func Open(opts Options) (*Store, error) {
 			datasetID:         rootRec.ActiveDataset,
 			physicalDataset:   physDataset,
 			seq:               rootRec.ActiveSeq,
+			role:              rootRole,
+			term:              rootTerm,
+			leaderID:          rootLeader,
 			vaultIncarnations: incarnations,
 			vaultNames:        names,
 			retiredPages:      retiredPages,
@@ -224,7 +240,6 @@ func Open(opts Options) (*Store, error) {
 		writerCancel: writerCancel,
 		writerDone:   make(chan struct{}),
 	}
-	s.roleKind.Store(uint32(role.Role))
 	s.vecSeqCounter.Store(maxVecSeq)
 	s.nextProofGen.Store(replMeta.ProofGen)
 	fenceState.attach(s)
@@ -550,6 +565,9 @@ func (s *Store) AnchorStandaloneBaseline(ctx context.Context, fence RoleFence) (
 			writeKVToHash(kvHasher, outKey, val)
 			entryCount++
 			totalBytes += uint64(len(outKey)) + uint64(len(val))
+			if s.onAnchorScanStep != nil {
+				s.onAnchorScanStep(entryCount)
+			}
 		}
 		iterErr := it.Error()
 		closeErr := it.Close()
@@ -756,13 +774,14 @@ func (s *Store) installSnapshotCommon(
 	}
 
 	token := s.nextInstallToken.Add(1)
+	beginSessionBytes := addSaturatingBytes(int64(unsafe.Sizeof(writeEnvelope{})), int64(len(peer.PeerID())))
 	beginEnv := &writeEnvelope{
 		kind:          envBeginSnapshotInstall,
 		installToken:  token,
 		peerGrant:     peer,
-		recoveryGrant: recovery,
 		hasRecovery:   hasRecovery,
-		sessionBytes:  int64(unsafe.Sizeof(writeEnvelope{})),
+		allowRollback: hasRecovery && recovery.AllowRollback(),
+		sessionBytes:  beginSessionBytes,
 		done:          make(chan envelopeResult, 1),
 	}
 	if err := s.queue.Enqueue(beginEnv); err != nil {
@@ -926,8 +945,7 @@ func (s *Store) ExportSnapshot(ctx context.Context) (*VerifiedSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	role := RoleKind(s.roleKind.Load())
-	isClustered := role != RoleStandalone || meta.Term > 0 || meta.LeaderID != ""
+	isClustered := root.role != RoleStandalone || meta.Term > 0 || meta.LeaderID != ""
 	if isClustered && s.snapshotAuth == nil {
 		return nil, ErrSnapshotUnauthenticated
 	}
@@ -1066,9 +1084,15 @@ func (s *Store) ExportSnapshot(ctx context.Context) (*VerifiedSnapshot, error) {
 		return nil, err
 	}
 
+	attestedLeader := root.role == RoleLeader &&
+		root.term > 0 &&
+		root.leaderID != "" &&
+		root.term == meta.Term &&
+		root.leaderID == meta.LeaderID
+
 	manifestTerm := meta.Term
 	manifestLeaderID := meta.LeaderID
-	if isClustered && role != RoleLeader && headSeq > 0 && lastProofTerm < meta.Term {
+	if isClustered && headSeq > 0 && lastProofTerm < meta.Term && !attestedLeader {
 		manifestTerm = lastProofTerm
 		manifestLeaderID = ""
 	}
@@ -1365,7 +1389,7 @@ func (s *Store) beginSnapshotInstall(env *writeEnvelope) (*snapshotInstallBeginR
 
 	localHeadSeq, localHeadDigest := durableHeadPosition(s.replMeta)
 	unanchoredStandalone := baseRoot.seq > 0 && localHeadSeq == 0
-	allowRollback := env.hasRecovery && env.recoveryGrant.AllowRollback()
+	allowRollback := env.hasRecovery && env.allowRollback
 
 	if unanchoredStandalone {
 		if !env.hasRecovery || !allowRollback {
@@ -1597,19 +1621,30 @@ func (s *Store) updateRole(fence RoleFence) error {
 		s.recordFatal(err)
 		return s.fencedError()
 	}
-	if metaChanged {
-		s.replMeta = nextMeta
-		s.publishRefreshedRoot()
-	}
 	if err != nil {
 		if metaChanged {
+			s.replMeta = nextMeta
 			s.roleFence = RoleFence{Role: RoleUnknown, HistoryID: s.historyID}
-			s.roleKind.Store(uint32(RoleUnknown))
+			s.publishRefreshedRoot()
+			if s.onAfterRoleRootPublish != nil {
+				s.onAfterRoleRootPublish()
+			}
 		}
 		return err
 	}
+	prevRole, prevTerm, prevLeader := rootAuthorityFromFence(s.roleFence)
+	nextRole, nextTerm, nextLeader := rootAuthorityFromFence(nextFence)
+	roleChanged := prevRole != nextRole || prevTerm != nextTerm || prevLeader != nextLeader
+	if metaChanged {
+		s.replMeta = nextMeta
+	}
 	s.roleFence = nextFence
-	s.roleKind.Store(uint32(nextFence.Role))
+	if metaChanged || roleChanged {
+		s.publishRefreshedRoot()
+		if s.onAfterRoleRootPublish != nil {
+			s.onAfterRoleRootPublish()
+		}
+	}
 	return nil
 }
 
@@ -1705,7 +1740,6 @@ func (s *Store) anchorStandaloneBaseline(fence RoleFence, staged *stagedAnchorCo
 	fence.ProvenHeadDigest = anchorDigest
 	s.replMeta = nextMeta
 	s.roleFence = fence
-	s.roleKind.Store(uint32(RoleLeader))
 	s.publishRefreshedRoot()
 	return ReplicationPosition{Seq: anchorSeq, Digest: anchorDigest}, nil
 }
@@ -2618,7 +2652,6 @@ func (s *Store) commitStagedSnapshot(
 	s.replMeta = nextMeta
 	if standaloneReplace && s.roleFence.Role == RoleStandalone {
 		s.roleFence = RoleFence{Role: RoleUnknown, HistoryID: s.historyID}
-		s.roleKind.Store(uint32(RoleUnknown))
 	}
 	if staged.maxVecSeq > 0 {
 		s.advanceVecSeqCounter(staged.maxVecSeq)
@@ -2818,6 +2851,9 @@ func (s *Store) verifyAndPreserveLocalProofsOffWriter(
 			}
 		}
 		checked++
+		if s.onVerifyProofStep != nil {
+			s.onVerifyProofStep(checked)
+		}
 
 		var lp codec.ReplicationChainProof
 		switch {
@@ -2937,6 +2973,7 @@ func (s *Store) publishRefreshedRoot() {
 }
 
 func (s *Store) publishRoot(next *snapshotRoot) {
+	next.role, next.term, next.leaderID = rootAuthorityFromFence(s.roleFence)
 	var shouldCloseSnap *pebble.Snapshot
 	s.pubMu.Lock()
 	old := s.currentRoot

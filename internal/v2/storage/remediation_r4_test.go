@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -395,11 +397,20 @@ func TestR4_B_SnapshotCompletenessCountsAndHeaderBodyParity(t *testing.T) {
 	}
 
 	for _, tc := range badCases {
-		m, err := buildTestSnapshotManifest(datasetID, historyID, m4.Term, m4.LeaderID, m4.Position, proofs4, tc.rows, auth)
+		sortedRows := append([]KV(nil), tc.rows...)
+		sort.Slice(sortedRows, func(i, j int) bool {
+			return bytes.Compare(sortedRows[i].Key, sortedRows[j].Key) < 0
+		})
+		for i := 1; i < len(sortedRows); i++ {
+			if bytes.Compare(sortedRows[i-1].Key, sortedRows[i].Key) >= 0 {
+				t.Fatalf("%s: expected strictly sorted unique keys at %d", tc.name, i)
+			}
+		}
+		m, err := buildTestSnapshotManifest(datasetID, historyID, m4.Term, m4.LeaderID, m4.Position, proofs4, sortedRows, auth)
 		if err != nil {
 			t.Fatalf("%s build manifest: %v", tc.name, err)
 		}
-		if _, err := StageSnapshot(ctx, m, NewSliceSnapshotIterator(tc.rows), NewSliceProofIterator(proofs4), auth, vfs.NewMem(), tc.name); !errors.Is(err, ErrReplicationDigest) {
+		if _, err := StageSnapshot(ctx, m, NewSliceSnapshotIterator(sortedRows), NewSliceProofIterator(proofs4), auth, vfs.NewMem(), tc.name); !errors.Is(err, ErrReplicationDigest) {
 			t.Fatalf("%s: expected ErrReplicationDigest, got %v", tc.name, err)
 		}
 	}
@@ -1375,13 +1386,14 @@ func TestR4_I_OffWriterProofVerificationAndBaselineAnchor(t *testing.T) {
 		t.Fatalf("install base 15k proofs: %v", err)
 	}
 
-	afterProofsEntered := make(chan struct{})
-	releaseAfterProofs := make(chan struct{})
-	var hookCalled atomic.Bool
-	follower.onStageAfterProofs = func() {
-		hookCalled.Store(true)
-		close(afterProofsEntered)
-		<-releaseAfterProofs
+	verifyStepEntered := make(chan struct{})
+	releaseVerifyStep := make(chan struct{})
+	var verifyHookCalled atomic.Bool
+	follower.onVerifyProofStep = func(step uint64) {
+		if step == 5000 && verifyHookCalled.CompareAndSwap(false, true) {
+			close(verifyStepEntered)
+			<-releaseVerifyStep
+		}
 	}
 
 	installErrCh := make(chan error, 1)
@@ -1390,10 +1402,10 @@ func TestR4_I_OffWriterProofVerificationAndBaselineAnchor(t *testing.T) {
 	}()
 
 	select {
-	case <-afterProofsEntered:
+	case <-verifyStepEntered:
 	case <-time.After(10 * time.Second):
-		close(releaseAfterProofs)
-		t.Fatalf("timed out waiting for off-writer proof verification")
+		close(releaseVerifyStep)
+		t.Fatalf("timed out waiting for off-writer proof scan iterator pause")
 	}
 
 	renewDone := make(chan error, 1)
@@ -1409,20 +1421,21 @@ func TestR4_I_OffWriterProofVerificationAndBaselineAnchor(t *testing.T) {
 	select {
 	case err := <-renewDone:
 		if err != nil {
-			close(releaseAfterProofs)
-			t.Fatalf("concurrent lease renewal during off-writer staging failed: %v", err)
+			close(releaseVerifyStep)
+			t.Fatalf("concurrent lease renewal during off-writer proof scan failed: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		close(releaseAfterProofs)
-		t.Fatalf("writer blocked during off-writer proof verification; UpdateRole could not complete")
+		close(releaseVerifyStep)
+		t.Fatalf("writer blocked during off-writer proof scan iterator; UpdateRole could not complete")
 	}
 
-	close(releaseAfterProofs)
+	close(releaseVerifyStep)
 	if err := <-installErrCh; err != nil {
 		t.Fatalf("InstallSnapshot N+1 failed: %v", err)
 	}
-	if !hookCalled.Load() {
-		t.Fatalf("expected off-writer proof verification hook to execute")
+	follower.onVerifyProofStep = nil
+	if !verifyHookCalled.Load() {
+		t.Fatalf("expected off-writer proof scan iterator hook to execute")
 	}
 
 	for seq, want := range map[uint64][32]byte{
@@ -1464,13 +1477,64 @@ func TestR4_I_OffWriterProofVerificationAndBaselineAnchor(t *testing.T) {
 		}
 	}
 
-	pos, err := standalone.AnchorStandaloneBaseline(ctx, RoleFence{
-		Role:              RoleLeader,
-		LeaderID:          "node-1",
-		Term:              1,
-		HistoryID:         historyID,
-		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
-	})
+	anchorStepEntered := make(chan struct{})
+	releaseAnchorStep := make(chan struct{})
+	var anchorHookCalled atomic.Bool
+	standalone.onAnchorScanStep = func(step uint64) {
+		if step == 5 && anchorHookCalled.CompareAndSwap(false, true) {
+			close(anchorStepEntered)
+			<-releaseAnchorStep
+		}
+	}
+
+	type anchorRes struct {
+		pos ReplicationPosition
+		err error
+	}
+	anchorCh := make(chan anchorRes, 1)
+	go func() {
+		pos, err := standalone.AnchorStandaloneBaseline(ctx, RoleFence{
+			Role:              RoleLeader,
+			LeaderID:          "node-1",
+			Term:              1,
+			HistoryID:         historyID,
+			LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
+		})
+		anchorCh <- anchorRes{pos: pos, err: err}
+	}()
+
+	select {
+	case <-anchorStepEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseAnchorStep)
+		t.Fatalf("timed out waiting for AnchorStandaloneBaseline scan iterator pause")
+	}
+
+	writerProbeDone := make(chan error, 1)
+	go func() {
+		writerProbeDone <- standalone.UpdateRole(ctx, RoleFence{
+			Role:      RoleStandalone,
+			HistoryID: historyID,
+		})
+	}()
+	select {
+	case err := <-writerProbeDone:
+		if err != nil {
+			close(releaseAnchorStep)
+			t.Fatalf("concurrent writer op during AnchorStandaloneBaseline scan failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseAnchorStep)
+		t.Fatalf("writer blocked during AnchorStandaloneBaseline root scan iterator")
+	}
+
+	close(releaseAnchorStep)
+	ar := <-anchorCh
+	standalone.onAnchorScanStep = nil
+	if !anchorHookCalled.Load() {
+		t.Fatalf("expected AnchorStandaloneBaseline scan iterator hook to execute")
+	}
+	pos, err := ar.pos, ar.err
 	if err != nil || pos.Seq != 1 || pos.Digest == ([32]byte{}) {
 		t.Fatalf("AnchorStandaloneBaseline off-writer failed: pos=%+v err=%v", pos, err)
 	}

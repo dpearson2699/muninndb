@@ -217,6 +217,10 @@ func (m *viewMemories) GetDigestState(id [16]byte, stage uint8, spaceID [32]byte
 	if ds.Status == digestStatusRetired {
 		return codec.DigestState{}, false, nil
 	}
+	ds.FencedInputRev = 0
+	ds.FencedProviderGen = 0
+	ds.FencedLeaderTerm = 0
+	ds.FencedClaimToken = ""
 	return ds, true, nil
 }
 
