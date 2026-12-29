@@ -56,6 +56,19 @@ func (o *overlay) put(id [16]byte, v []float32) {
 	o.buckets[i] = bucket
 }
 
+func (o *overlay) delete(id [16]byte) {
+	i := bucketFor(id)
+	v, ok := o.buckets[i][id]
+	if !ok {
+		return
+	}
+	bucket := maps.Clone(o.buckets[i])
+	delete(bucket, id)
+	o.buckets[i] = bucket
+	o.size--
+	o.bytes -= deltaBytes(v)
+}
+
 func deltaBytes(v []float32) int64 {
 	if v == nil {
 		return 0
@@ -134,7 +147,7 @@ func NewWithEfConstruction(db *pebble.DB, ws [8]byte, efC int) *Index {
 	return NewWithParams(db, ws, efC, 0)
 }
 func NewWithParams(db *pebble.DB, ws [8]byte, efC, efS int) *Index {
-	idx := &Index{db: db, ws: ws, efConstruction: efC, efSearch: efS, legacy: legacySelectArm(), budget: &MemoryBudget{}}
+	idx := &Index{db: db, ws: ws, efConstruction: constructionWidth(efC), efSearch: efS, legacy: legacySelectArm(), budget: &MemoryBudget{}}
 	idx.base.Store(&GraphImage{})
 	idx.hold = idx.budget.reserve(0)
 	return idx
@@ -171,39 +184,63 @@ func (idx *Index) present(id [16]byte) bool {
 	return ok
 }
 
+func (idx *Index) writePresence(id [16]byte) (bool, error) {
+	idx.mu.RLock()
+	if !idx.diskOnly {
+		present := idx.present(id)
+		idx.mu.RUnlock()
+		return present, nil
+	}
+	idx.mu.RUnlock()
+	if idx.IsTombstoned(id) {
+		return false, nil
+	}
+	_, closer, err := idx.db.Get(keys.HNSWNodeKey(idx.ws, id, 0xff))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, closer.Close()
+}
+
 func (idx *Index) Tombstone(id [16]byte) {
 	idx.writes.Lock()
 	defer idx.writes.Unlock()
-	idx.remove(id)
+	present, _ := idx.writePresence(id)
+	idx.deleted.Store(id, struct{}{})
+	idx.remove(id, present)
 }
 
-func (idx *Index) remove(id [16]byte) {
+func (idx *Index) remove(id [16]byte, present bool) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	idx.deleted.Store(id, struct{}{})
-	if idx.closed || idx.diskOnly {
+	if idx.closed || !present {
 		return
 	}
-	if idx.present(id) {
-		g := idx.base.Load()
-		if len(g.levels) == 0 && idx.pending == nil && idx.hold.refs.Load() == 1 && idx.delta.size == 0 {
-			slot := g.slots[id]
-			last := uint32(len(g.ids) - 1)
-			copy(g.vector(slot), g.vector(last))
-			g.ids[slot] = g.ids[last]
-			g.slots[g.ids[slot]] = slot
-			delete(g.slots, id)
-			g.ids = g.ids[:last]
-			g.slab = g.slab[:int(last)*g.dim]
-			idx.count--
-			idx.sequence++
-			g.sequence = idx.sequence
-			return
-		}
-
-		idx.count--
-		idx.change(id, nil)
+	idx.count--
+	if idx.diskOnly {
+		idx.sequence++
+		idx.deferred()
+		return
 	}
+	g := idx.base.Load()
+	if len(g.levels) == 0 && idx.pending == nil && idx.hold.refs.Load() == 1 && idx.delta.size == 0 {
+		slot := g.slots[id]
+		last := uint32(len(g.ids) - 1)
+		copy(g.vector(slot), g.vector(last))
+		g.ids[slot] = g.ids[last]
+		g.slots[g.ids[slot]] = slot
+		delete(g.slots, id)
+		g.ids = g.ids[:last]
+		g.slab = g.slab[:int(last)*g.dim]
+		idx.sequence++
+		g.sequence = idx.sequence
+		return
+	}
+
+	idx.change(id, nil)
 }
 
 func (idx *Index) IsTombstoned(id [16]byte) bool {
@@ -211,39 +248,49 @@ func (idx *Index) IsTombstoned(id [16]byte) bool {
 	return ok
 }
 
-func (idx *Index) Insert(id [16]byte, vec []float32) {
+func (idx *Index) Insert(id [16]byte, vec []float32) error {
 	idx.writes.Lock()
 	defer idx.writes.Unlock()
-	if len(vec) == 0 || len(vec) > 65535 || types.CheckDim(idx.Dim(), len(vec)) != nil {
-		return
+	if err := idx.validateVector(vec); err != nil {
+		return err
 	}
-	idx.put(id, vec)
+	idx.mu.RLock()
+	diskOnly, present := idx.diskOnly, idx.present(id)
+	idx.mu.RUnlock()
+	if diskOnly {
+		return ErrMemoryBudget
+	}
+	return idx.put(id, vec, present)
 }
 
-func (idx *Index) put(id [16]byte, vec []float32) {
+func (idx *Index) put(id [16]byte, vec []float32, present bool) error {
 	v := make([]float32, len(vec))
 	normalize(v, vec)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.closed {
-		return
+		return errors.New("hnsw: closed index")
 	}
 	idx.dim = len(vec)
 	idx.deleted.Delete(id)
 	if idx.diskOnly {
-		return
+		if !present {
+			idx.count++
+		}
+		idx.sequence++
+		idx.deferred()
+		return nil
 	}
-	fresh := !idx.present(id)
-	if !fresh && idx.replaceExact(id, v) {
-		return
+	if present && idx.replaceExact(id, v) {
+		return nil
 	}
-	if fresh && idx.appendExact(id, v) {
+	if !present && idx.appendExact(id, v) {
 		idx.count++
 		idx.sequence++
 		if idx.legacy || idx.forceGraph {
 			idx.startRepair()
 		}
-		return
+		return nil
 	}
 	old, _ := idx.delta.get(id)
 	extra := deltaBytes(v)
@@ -252,17 +299,28 @@ func (idx *Index) put(id [16]byte, vec []float32) {
 		idx.reclaim()
 	}
 	if !idx.hold.grow(extra) {
-		idx.diskOnly = idx.persist
-		if idx.diskOnly && !idx.running {
+		if !idx.persist {
+			return ErrMemoryBudget
+		}
+		if !present {
+			idx.count++
+		}
+		idx.sequence++
+		idx.diskOnly = true
+		if idx.pending == nil {
 			idx.releaseImage()
 		}
 		idx.deferred()
-		return
+		if !idx.running && idx.budget.buildsDone() != nil {
+			idx.startRepair()
+		}
+		return nil
 	}
-	if fresh {
+	if !present {
 		idx.count++
 	}
 	idx.change(id, v)
+	return nil
 }
 
 func (idx *Index) replaceExact(id [16]byte, v []float32) bool {
@@ -318,7 +376,11 @@ func (idx *Index) reclaim() {
 
 func (idx *Index) change(id [16]byte, v []float32) {
 	idx.sequence++
-	idx.delta.put(id, v)
+	if _, base := idx.base.Load().slots[id]; v == nil && !base {
+		idx.delta.delete(id)
+	} else {
+		idx.delta.put(id, v)
+	}
 	if idx.hold.refs.Load() == 1 && idx.pending == nil {
 		idx.reclaim()
 	}
@@ -330,24 +392,32 @@ func (idx *Index) change(id [16]byte, v []float32) {
 	}
 }
 
+func (idx *Index) exact() bool {
+	return idx.count == 0 || small(idx.count, idx.dim) && !idx.forceGraph && !idx.legacy
+}
+
 func (idx *Index) needsBuild() bool {
-	if idx.diskOnly || idx.count == 0 || (!idx.forceGraph && !idx.legacy && small(idx.count, idx.dim)) {
+	if idx.diskOnly {
 		return false
 	}
 	g := idx.base.Load()
+	if idx.exact() {
+		return len(g.levels) > 0 || idx.delta.size >= 64 || idx.count == 0 && idx.delta.size > 0
+	}
 	return len(g.levels) == 0 || idx.delta.size >= min(512, max(64, (len(g.ids)+19)/20))
 }
 
 func (idx *Index) Close() {
 	idx.writes.Lock()
-	defer idx.writes.Unlock()
 	idx.mu.Lock()
 	idx.closed = true
 	idx.mu.Unlock()
+	idx.writes.Unlock()
 	idx.stopRepair()
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.releaseImage()
+	idx.count = 0
 	idx.diskOnly = false
 }
 
@@ -356,7 +426,6 @@ func (idx *Index) releaseImage() {
 	idx.hold = idx.budget.reserve(0)
 	idx.base.Store(&GraphImage{})
 	idx.delta = overlay{}
-	idx.count = 0
 }
 
 func CosineSimilarity(a, b []float32) float32 {
@@ -386,7 +455,25 @@ func maxConnections(layer int) int {
 	}
 	return M
 }
+
+func (idx *Index) validateVector(vec []float32) error {
+	if len(vec) == 0 || len(vec) > 65535 {
+		return errors.New("hnsw: invalid vector width")
+	}
+	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {
+		return err
+	}
+	return validateFinite(vec)
+}
+
 func (idx *Index) StoreVector(id [16]byte, vec []float32) error {
+	if err := validateFinite(vec); err != nil {
+		return err
+	}
+	return idx.storeVector(id, vec)
+}
+
+func (idx *Index) storeVector(id [16]byte, vec []float32) error {
 	key := keys.HNSWNodeKey(idx.ws, id, 0xFF)
 	return idx.db.Set(key, encodeVector(vec), pebble.NoSync)
 }
@@ -400,12 +487,17 @@ func encodeVector(vec []float32) []byte {
 func (idx *Index) DeleteVector(id [16]byte) error {
 	idx.writes.Lock()
 	defer idx.writes.Unlock()
+	present, err := idx.writePresence(id)
+	if err != nil {
+		return err
+	}
 	if idx.db != nil {
 		if err := idx.db.Delete(keys.HNSWNodeKey(idx.ws, id, 0xff), pebble.NoSync); err != nil {
 			return err
 		}
 	}
-	idx.remove(id)
+	idx.deleted.Delete(id)
+	idx.remove(id, present)
 	return nil
 }
 
@@ -416,33 +508,23 @@ func (idx *Index) insertStored(ctx context.Context, id [16]byte, vec []float32, 
 		return err
 	}
 	idx.mu.RLock()
-	present, closed, diskOnly := idx.present(id), idx.closed, idx.diskOnly
+	closed := idx.closed
 	idx.mu.RUnlock()
 	if closed {
 		return errors.New("hnsw: closed index")
 	}
-	if diskOnly && missingOnly {
-		_, closer, err := idx.db.Get(keys.HNSWNodeKey(idx.ws, id, 0xff))
-		if err == nil {
-			closer.Close()
-			return nil
-		}
-		if !errors.Is(err, pebble.ErrNotFound) {
-			return err
-		}
+	if err := idx.validateVector(vec); err != nil {
+		return err
+	}
+	present, err := idx.writePresence(id)
+	if err != nil {
+		return err
 	}
 	if missingOnly && present {
 		return nil
 	}
-	if len(vec) == 0 || len(vec) > 65535 {
-		return errors.New("hnsw: invalid vector width")
-	}
-	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {
+	if err := idx.storeVector(id, vec); err != nil {
 		return err
 	}
-	if err := idx.StoreVector(id, vec); err != nil {
-		return err
-	}
-	idx.put(id, vec)
-	return nil
+	return idx.put(id, vec, present)
 }

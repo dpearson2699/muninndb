@@ -6,6 +6,9 @@ package hnsw
 func dotBlocks(a, b *float32, n int) float32
 
 func dot(a, b []float32) float32 {
+	if len(a) > 0 {
+		_ = b[len(a)-1]
+	}
 	n := len(a) &^ 7
 	var sum float32
 	if n != 0 {

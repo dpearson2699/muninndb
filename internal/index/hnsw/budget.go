@@ -2,6 +2,7 @@ package hnsw
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 )
 
@@ -30,6 +31,38 @@ func (r *reservation) pin() bool {
 type MemoryBudget struct {
 	maxBytes atomic.Int64
 	resident atomic.Int64
+	mu       sync.Mutex
+	builds   int
+	idle     chan struct{}
+}
+
+func (b *MemoryBudget) reserveBuild(n int64) *reservation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r := b.reserve(n)
+	if r != nil {
+		if b.builds == 0 {
+			b.idle = make(chan struct{})
+		}
+		b.builds++
+	}
+	return r
+}
+
+func (b *MemoryBudget) finishBuild() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.builds--
+	if b.builds == 0 {
+		close(b.idle)
+		b.idle = nil
+	}
+}
+
+func (b *MemoryBudget) buildsDone() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.idle
 }
 
 type reservation struct {

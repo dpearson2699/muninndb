@@ -274,7 +274,11 @@ func TestGuard_EnsureNavigableEndsIslandsAndOrphans(t *testing.T) {
 		t.Fatal("expected island and orphan")
 	}
 	b := builder{g: g}
+	before := g.escapes
 	b.ensureNavigable()
+	if added := g.escapes - before; added > 2 {
+		t.Fatalf("added %d edges to repair one island and one orphan", added)
+	}
 	if out, in := g.disconnected(); out+in != 0 {
 		t.Fatalf("unreachable %d, closed %d", out, in)
 	}

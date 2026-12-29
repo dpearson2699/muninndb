@@ -84,14 +84,10 @@ func (idx *Index) startRepair() error {
 	if idx.closed {
 		return errors.New("hnsw: index is closing")
 	}
-	if idx.diskOnly {
-		idx.deferred()
-		return nil
-	}
 	if idx.running {
 		return ErrRebuildInProgress
 	}
-	if idx.count == 0 || small(idx.count, idx.dim) && !idx.forceGraph && !idx.legacy {
+	if !idx.diskOnly && idx.count == 0 && idx.delta.size == 0 {
 		return nil
 	}
 	idx.running = true
@@ -105,19 +101,36 @@ func (idx *Index) startRepair() error {
 		defer cancel()
 		defer close(done)
 		for {
+			idx.mu.RLock()
+			disk := idx.diskOnly
+			idx.mu.RUnlock()
+			if disk {
+				if done := idx.budget.buildsDone(); done != nil {
+					select {
+					case <-done:
+					case <-ctx.Done():
+					}
+				}
+			}
+			var changedDuringReload bool
 			release, err := acquireBuilder(ctx, spaceKey{vault: idx.ws})
 			if err != nil {
 				idx.setRepairStatus(func(s *RebuildStatus) { s.State = "cancelled" })
 			} else {
-				idx.rebuild(ctx)
+				if disk {
+					changedDuringReload = idx.reload(ctx)
+				} else {
+					idx.rebuild(ctx)
+				}
 				release()
 			}
 			idx.mu.Lock()
-			if ctx.Err() != nil || idx.closed || idx.RebuildStatus().State != "done" || !idx.needsBuild() {
-				if idx.diskOnly {
-					idx.releaseImage()
-					idx.deferred()
-				}
+			retry := changedDuringReload || idx.RebuildStatus().State == "done" && (idx.needsBuild() || idx.exact() && idx.delta.size > 0)
+			if idx.diskOnly && !disk {
+				idx.releaseImage()
+				retry = true
+			}
+			if ctx.Err() != nil || idx.closed || !retry {
 				idx.running = false
 				idx.mu.Unlock()
 				return
@@ -141,12 +154,17 @@ func (idx *Index) rebuild(ctx context.Context) {
 		idx.mu.Unlock()
 		return
 	}
-	staging := idx.budget.reserve(stagingBytes(idx.count, idx.dim))
+	size := stagingBytes(idx.count, idx.dim)
+	if idx.exact() {
+		size = flatBytes(idx.count, idx.dim)
+	}
+	staging := idx.budget.reserveBuild(size)
 	if staging == nil {
 		idx.deferred()
 		idx.mu.Unlock()
 		return
 	}
+	defer idx.budget.finishBuild()
 	v := idx.current()
 	idx.pending = &overlay{}
 	idx.mu.Unlock()
@@ -157,6 +175,9 @@ func (idx *Index) rebuild(ctx context.Context) {
 	})
 	p := Params{Space: idx.ws, EfConstruction: idx.efConstruction, ForceGraphForTest: idx.forceGraph}
 	g, err := build(ctx, v.snapshot(), p, true, idx.legacy, &idx.repair.progress)
+	if err == nil && !staging.grow(g.bytes()-staging.bytes) {
+		err = ErrMemoryBudget
+	}
 	if err == nil {
 		idx.stage("built")
 		idx.stage("precommit")
@@ -182,7 +203,14 @@ func (idx *Index) rebuild(ctx context.Context) {
 		next := *idx.pending
 		idx.pending = nil
 		replayed, escapes = next.size, g.escapes
-		staging.grow(g.bytes() - staging.bytes)
+		for _, bucket := range next.buckets {
+			for id, v := range bucket {
+				if _, ok := g.slots[id]; !ok && v == nil {
+					delete(bucket, id)
+					next.size--
+				}
+			}
+		}
 		idx.hold.bytes -= next.bytes
 		staging.bytes += next.bytes
 		idx.hold.release()

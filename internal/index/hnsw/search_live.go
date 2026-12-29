@@ -20,10 +20,10 @@ type LiveSearchStats struct {
 }
 
 type hit struct {
-	id    [16]byte
-	score float32
-	slot  uint32
-	skip  bool
+	id               [16]byte
+	score            float32
+	slot             uint32
+	changed, retired bool
 }
 
 func compareHits(a, b hit) int {
@@ -189,12 +189,12 @@ func (w *walk) search(g *GraphImage, ep uint32, l, ef int, score func(uint32) fl
 		}
 		v := hit{slot: i, id: g.ids[i], score: score(i)}
 		if f != nil {
-			_, changed := f.delta.get(v.id)
-			v.skip = changed || f.skip(w, v)
+			_, v.changed = f.delta.get(v.id)
+			v.retired = !v.changed && f.skip(w, v)
 		}
-		if len(w.best.items) < ef || v.score >= w.best.items[0].score {
+		if len(w.best.items) < ef || compareHits(v, w.best.items[0]) <= 0 {
 			w.frontier.push(v)
-			if !v.skip {
+			if !v.changed && !v.retired {
 				w.best.offer(v, ef)
 			}
 		}
@@ -203,10 +203,10 @@ func (w *walk) search(g *GraphImage, ep uint32, l, ef int, score func(uint32) fl
 	spent := false
 	for len(w.frontier.items) > 0 {
 		v := w.frontier.pop()
-		if len(w.best.items) >= ef && v.score < w.best.items[0].score {
+		if len(w.best.items) >= ef && compareHits(v, w.best.items[0]) > 0 {
 			break
 		}
-		if v.skip {
+		if v.retired {
 			if f.stats.RetiredExpanded >= f.stats.RetiredBudget {
 				spent = true
 				continue
@@ -264,6 +264,9 @@ func (idx *Index) SearchLive(ctx context.Context, query []float32, k int, retire
 }
 
 func (view view) search(ctx context.Context, query []float32, k, ef int, retired func([16]byte) bool, shadowBudget int, exact, noBeamTrigger bool) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
+	if err := validateFinite(query); err != nil {
+		return nil, nil, stats, err
+	}
 	if (view.count == 0 && view.disk == nil) || k <= 0 {
 		return nil, nil, stats, nil
 	}

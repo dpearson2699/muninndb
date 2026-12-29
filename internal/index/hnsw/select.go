@@ -152,51 +152,72 @@ func (b *builder) selectNeighbors(base uint32, l int, found []hit, protect uint3
 	b.g.set(base, l, out)
 }
 
-func (g *GraphImage) disconnected() (int, int) {
-	n := len(g.ids)
-	reverse := make([][]uint32, n)
+func (g *GraphImage) reverseEdges() [][]uint32 {
+	reverse := make([][]uint32, len(g.ids))
 	for i := range g.ids {
 		for _, j := range g.neighbors(uint32(i), 0) {
 			reverse[j] = append(reverse[j], uint32(i))
 		}
 	}
-	missing := func(back bool) int {
-		seen := make([]bool, n)
-		seen[g.entry] = true
-		q := []uint32{g.entry}
-		for head := 0; head < len(q); head++ {
-			i := q[head]
-			list := g.neighbors(i, 0)
-			if back {
-				list = reverse[i]
-			}
-			for _, j := range list {
-				if !seen[j] {
-					seen[j] = true
-					q = append(q, j)
-				}
+	return reverse
+}
+
+func (g *GraphImage) flood(q []uint32, seen []bool, start uint32, reverse [][]uint32) []uint32 {
+	head := len(q)
+	seen[start] = true
+	q = append(q, start)
+	for ; head < len(q); head++ {
+		i := q[head]
+		adj := g.neighbors(i, 0)
+		if reverse != nil {
+			adj = reverse[i]
+		}
+		for _, j := range adj {
+			if !seen[j] {
+				seen[j] = true
+				q = append(q, j)
 			}
 		}
-		return n - len(q)
 	}
-	return missing(false), missing(true)
+	return q
+}
+
+func (g *GraphImage) disconnected() (int, int) {
+	n := len(g.ids)
+	seen := make([]bool, n)
+	q := g.flood(nil, seen, g.entry, nil)
+	out := n - len(q)
+	clear(seen)
+	q = g.flood(q[:0], seen, g.entry, g.reverseEdges())
+	return out, n - len(q)
+}
+
+func (g *GraphImage) bridge(from, to uint32) {
+	adj := g.neighbors(from, 0)
+	if len(adj) == M0 {
+		adj = adj[:M0-1]
+	}
+	g.set(from, 0, append(adj, to))
+	g.escapes++
 }
 
 func (b *builder) ensureNavigable() {
 	g := b.g
-	if out, in := g.disconnected(); out+in == 0 {
-		return
-	}
+	seen := make([]bool, len(g.ids))
+	order := g.flood(nil, seen, g.entry, nil)
 	for i := range g.ids {
-		j := uint32((i + 1) % len(g.ids))
-		adj := g.neighbors(uint32(i), 0)
-		if slices.Contains(adj, j) {
-			continue
+		if !seen[i] {
+			g.bridge(order[len(order)-1], uint32(i))
+			order = g.flood(order, seen, uint32(i), nil)
 		}
-		if len(adj) == M0 {
-			adj = adj[:M0-1]
+	}
+	clear(seen)
+	reverse := g.reverseEdges()
+	back := g.flood(nil, seen, g.entry, reverse)
+	for i := len(order) - 1; i >= 0; i-- {
+		if node := order[i]; !seen[node] {
+			g.bridge(node, g.entry)
+			back = g.flood(back, seen, node, reverse)
 		}
-		g.set(uint32(i), 0, append(adj, j))
-		g.escapes++
 	}
 }

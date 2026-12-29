@@ -46,6 +46,13 @@ type GraphImage struct {
 
 func (g *GraphImage) BaseSequence() uint64 { return g.sequence }
 
+func constructionWidth(ef int) int {
+	if ef <= 0 {
+		return EfConstruction
+	}
+	return ef
+}
+
 func small(n, dim int) bool { return n <= 1024 && int64(n)*int64(dim)*4 <= 32<<20 }
 
 func (g *GraphImage) vector(i uint32) []float32 {
@@ -53,12 +60,23 @@ func (g *GraphImage) vector(i uint32) []float32 {
 	return g.slab[off : off+g.dim]
 }
 
+var errNonFinite = errors.New("hnsw: vector contains NaN or infinity")
+
+func validateFinite(v []float32) error {
+	for _, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return errNonFinite
+		}
+	}
+	return nil
+}
+
 func normalize(dst, src []float32) {
 	var sum float64
 	for _, v := range src {
 		sum += float64(v) * float64(v)
 	}
-	if sum == 0 {
+	if sum == 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
 		clear(dst)
 		return
 	}
@@ -160,17 +178,21 @@ func Build(ctx context.Context, s VectorSnapshot, p Params) (*GraphImage, error)
 		if small(n, d) && !p.ForceGraphForTest && !legacySelectArm() {
 			size = flatBytes(n, d)
 		}
-		hold = p.Budget.reserve(size)
+		hold = p.Budget.reserveBuild(size)
 		if hold == nil {
 			return nil, ErrMemoryBudget
 		}
+		defer p.Budget.finishBuild()
 	}
 	g, err := build(ctx, s, p, false, legacySelectArm(), nil)
 	if hold != nil {
 		if err != nil {
 			hold.release()
 		} else {
-			hold.grow(g.bytes() - hold.bytes)
+			if !hold.grow(g.bytes() - hold.bytes) {
+				hold.release()
+				return nil, ErrMemoryBudget
+			}
 			g.owned = hold
 		}
 	}
@@ -213,6 +235,9 @@ func build(ctx context.Context, s VectorSnapshot, p Params, normalized, legacy b
 		if normalized {
 			copy(v, s.Vectors[id])
 		} else {
+			if err := validateFinite(s.Vectors[id]); err != nil {
+				return nil, err
+			}
 			normalize(v, s.Vectors[id])
 		}
 	}
@@ -220,10 +245,7 @@ func build(ctx context.Context, s VectorSnapshot, p Params, normalized, legacy b
 		return g, nil
 	}
 	g.allocateLayers(p)
-	b := builder{g: g, legacy: legacy, ef: p.EfConstruction}
-	if b.ef <= 0 {
-		b.ef = EfConstruction
-	}
+	b := builder{g: g, legacy: legacy, ef: constructionWidth(p.EfConstruction)}
 	b.initGroups()
 	if n <= maxCachedPairsN {
 		b.cache = make([]float32, n*(n-1)/2)

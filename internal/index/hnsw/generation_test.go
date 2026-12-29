@@ -344,6 +344,35 @@ func TestChunkBoundariesAndRestart(t *testing.T) {
 	if reader.needsBuild() || !slices.Equal(reader.base.Load().edges, g.edges) {
 		t.Fatal("multi-chunk image did not round-trip")
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	idx.hook = func(stage string) {
+		if stage == "chunks" {
+			cancel()
+		}
+	}
+	if err := idx.persistGraph(ctx, g); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled persist: %v", err)
+	}
+	idx.hook = nil
+	for _, id := range g.ids[100:] {
+		if err := idx.DeleteVector(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	small := graphIndex(db, ws)
+	defer small.Close()
+	if err := small.LoadFromPebble(); err != nil {
+		t.Fatal(err)
+	}
+	next := small.manifest(db)
+	if next.Chunks != 1 || next.Generation != m.Generation+1 {
+		t.Fatalf("replacement manifest %+v", next)
+	}
+	for k := range graphKeys(t, db, ws) {
+		if k != string(idx.cacheKey(2)) && k != string(idx.chunkKey(next.Generation, 0)) {
+			t.Fatalf("orphan key %x", k)
+		}
+	}
 }
 
 func TestDotBlockTails(t *testing.T) {

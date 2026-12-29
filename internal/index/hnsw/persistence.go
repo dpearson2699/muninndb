@@ -105,12 +105,23 @@ func (idx *Index) persistGraph(ctx context.Context, g *GraphImage) error {
 	if err := batch.Set(idx.cacheKey(2), checksum(encoded), nil); err != nil {
 		return err
 	}
-	if old.Chunks <= old.Count && uint64(old.Chunks) <= 1+uint64(old.Count)*1200/(chunkLimit-1200) {
-		for i := uint32(0); i < old.Chunks; i++ {
-			if err := batch.Delete(idx.chunkKey(old.Generation, i), nil); err != nil {
+	prefix := idx.cacheKey(1)
+	it, err := idx.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keys.PrefixUpperBound(prefix)})
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	first, end := idx.chunkKey(m.Generation, 0), idx.chunkKey(m.Generation, m.Chunks)
+	for it.First(); it.Valid(); it.Next() {
+		k := it.Key()
+		if len(k) == len(first) && (bytes.Compare(k, first) < 0 || bytes.Compare(k, end) >= 0) {
+			if err := batch.Delete(k, nil); err != nil {
 				return err
 			}
 		}
+	}
+	if err := it.Error(); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -118,15 +129,22 @@ func (idx *Index) persistGraph(ctx context.Context, g *GraphImage) error {
 	return batch.Commit(pebble.Sync)
 }
 
-func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest) (*GraphImage, overlay, error) {
+func loadGraphBytes(count, n, d, edges int) int64 {
+	return flatBytes(n, d) + int64(count)*9 + int64(edges)*4
+}
+
+func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest, edgeCount int) (*GraphImage, overlay, error) {
 	var delta overlay
 	invalid := errors.New("hnsw: invalid generation")
-	if m.Count == 0 || m.Chunks == 0 || uint64(m.Count) > uint64(len(src.ids)) || m.Entry >= m.Count || m.Dim != uint32(src.dim) || m.Chunks > m.Count || m.Construction != uint32(idx.efConstruction) || m.Legacy != idx.legacy {
+	if m.Count == 0 || m.Chunks == 0 || uint64(m.Count) > uint64(len(src.ids)) || m.Entry >= m.Count || m.Dim != uint32(src.dim) || m.Chunks > m.Count || constructionWidth(int(m.Construction)) != idx.efConstruction || m.Legacy != idx.legacy {
 		return nil, delta, invalid
 	}
 	g := &GraphImage{sequence: m.Sequence, dim: src.dim, entry: m.Entry, ids: make([][16]byte, m.Count), slots: make(map[[16]byte]uint32, m.Count), slab: make([]float32, int(m.Count)*src.dim)}
 	p := Params{Space: idx.ws}
-	var edges []uint32
+	g.levels = make([]uint8, m.Count)
+	g.offsets = make([]int, m.Count)
+	g.edges = make([]uint32, edgeCount)
+	offset := 0
 	var row uint32
 	for chunk := uint32(0); chunk < m.Chunks; chunk++ {
 		raw, closer, err := r.Get(idx.chunkKey(m.Generation, chunk))
@@ -152,23 +170,23 @@ func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest) (*Grap
 			copy(g.vector(row), src.vector(slot))
 			buf = buf[24:]
 			level := levelFor(p, id)
-			g.levels = append(g.levels, level)
-			g.offsets = append(g.offsets, len(edges))
+			g.levels[row] = level
+			g.offsets[row] = offset
 			for l := 0; l <= int(level); l++ {
 				if len(buf) == 0 || int(buf[0]) > maxConnections(l) || len(buf) < 1+4*int(buf[0]) {
 					return nil, delta, invalid
 				}
 				n := int(buf[0])
 				buf = buf[1:]
-				off := len(edges)
-				edges = append(edges, make([]uint32, 1+maxConnections(l))...)
-				edges[off] = uint32(n)
+				block := g.layer(row, l)
+				offset += len(block)
+				block[0] = uint32(n)
 				for j := 0; j < n; j++ {
 					v := binary.BigEndian.Uint32(buf)
 					if v >= m.Count || v == row {
 						return nil, delta, invalid
 					}
-					edges[off+j+1] = v
+					block[j+1] = v
 					buf = buf[4:]
 				}
 			}
@@ -178,7 +196,7 @@ func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest) (*Grap
 	if row != m.Count {
 		return nil, delta, invalid
 	}
-	g.edges = edges
+	g.edges = g.edges[:offset]
 	for i, l := range g.levels {
 		if l > g.levels[g.entry] {
 			return nil, delta, invalid

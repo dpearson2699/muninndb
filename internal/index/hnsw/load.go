@@ -39,6 +39,8 @@ func (idx *Index) load() error {
 		return err
 	}
 	defer it.Close()
+	obsolete := idx.db.NewBatch()
+	defer obsolete.Close()
 	n, d := 0, 0
 	for it.First(); it.Valid(); it.Next() {
 		key := it.Key()
@@ -46,12 +48,14 @@ func (idx *Index) load() error {
 			continue
 		}
 		if key[25] != 0xff {
-			if _, c, err := snap.Get(keys.HNSWNodeKey(idx.ws, [16]byte(key[9:]), 0xff)); err == nil {
-				c.Close()
-			} else if errors.Is(err, pebble.ErrNotFound) {
-				if err := idx.db.Delete(key, pebble.NoSync); err != nil {
+			if err := obsolete.Delete(key, nil); err != nil {
+				return err
+			}
+			if obsolete.Count() >= 1024 {
+				if err := obsolete.Commit(pebble.NoSync); err != nil {
 					return err
 				}
+				obsolete.Reset()
 			}
 			continue
 		}
@@ -71,7 +75,14 @@ func (idx *Index) load() error {
 	if err := it.Error(); err != nil {
 		return err
 	}
+	if obsolete.Count() > 0 {
+		if err := obsolete.Commit(pebble.NoSync); err != nil {
+			return err
+		}
+	}
 	idx.dim = d
+	idx.count = n
+	idx.sequence = uint64(n)
 	hold := idx.budget.reserve(flatBytes(n, d))
 	if hold == nil {
 		idx.diskOnly = true
@@ -99,8 +110,6 @@ func (idx *Index) load() error {
 		hold.release()
 		return err
 	}
-	idx.count = n
-	idx.sequence = uint64(n)
 	idx.hold.release()
 	idx.hold = hold
 	idx.base.Store(src)
@@ -108,20 +117,24 @@ func (idx *Index) load() error {
 		return nil
 	}
 	m := idx.manifest(snap)
-	if m.Count == 0 {
+	if m.Count == 0 || int(m.Count) > n {
 		return nil
 	}
 	idx.sequence = max(idx.sequence, m.Sequence+1)
-	staging := idx.budget.reserve(stagingBytes(n, d))
+	edgeCount := int(m.Count) * (M0 + 1)
+	p := Params{Space: idx.ws}
+	for _, id := range src.ids {
+		edgeCount += int(levelFor(p, id)) * (M + 1)
+	}
+	staging := idx.budget.reserve(loadGraphBytes(int(m.Count), n, d, edgeCount))
 	if staging == nil {
 		return nil
 	}
-	g, delta, err := idx.readGraph(snap, src, m)
-	if err != nil {
+	g, delta, err := idx.readGraph(snap, src, m, edgeCount)
+	if err != nil || !staging.grow(g.bytes()+delta.bytes-staging.bytes) {
 		staging.release()
 		return nil
 	}
-	staging.grow(g.bytes() + delta.bytes - staging.bytes)
 	hold.release()
 	idx.hold = staging
 	idx.delta = delta
@@ -160,4 +173,55 @@ func (idx *Index) scanDisk(ctx context.Context, dim int, offer func([16]byte, []
 		offer(id, v)
 	}
 	return it.Error()
+}
+
+func (idx *Index) reload(ctx context.Context) (retry bool) {
+	idx.mu.Lock()
+	n, d, seq := idx.count, idx.dim, idx.sequence
+	hold := idx.budget.reserve(flatBytes(n, d))
+	if hold == nil {
+		idx.deferred()
+		idx.mu.Unlock()
+		return false
+	}
+	idx.mu.Unlock()
+	g := &GraphImage{sequence: seq, dim: d, ids: make([][16]byte, 0, n), slots: make(map[[16]byte]uint32, n), slab: make([]float32, n*d)}
+	overflow := false
+	err := idx.scanDisk(ctx, d, func(id [16]byte, v []float32) {
+		if len(g.ids) == n {
+			overflow = true
+			return
+		}
+		slot := uint32(len(g.ids))
+		g.slots[id] = slot
+		g.ids = append(g.ids, id)
+		copy(g.vector(slot), v)
+	})
+	idx.writes.Lock()
+	defer idx.writes.Unlock()
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && seq != idx.sequence {
+		hold.release()
+		return true
+	}
+	if err == nil && (overflow || len(g.ids) != n) {
+		err = errors.New("hnsw: vectors changed during reload")
+	}
+	if err != nil {
+		hold.release()
+		idx.setRepairStatus(func(s *RebuildStatus) { s.State = "failed"; s.Error = err.Error() })
+		return false
+	}
+	idx.hold.release()
+	idx.hold = hold
+	idx.base.Store(g)
+	idx.diskOnly = false
+	idx.setRepairStatus(func(s *RebuildStatus) {
+		*s = RebuildStatus{State: "done", Kind: "full", Vectors: n, Done: n, Total: n}
+	})
+	return false
 }
