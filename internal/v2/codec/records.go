@@ -1357,6 +1357,9 @@ func (l AdvisoryLease) Live(nowNs int64) bool {
 }
 
 func EncodeAdvisoryLease(l AdvisoryLease) ([]byte, error) {
+	if len(l.Owner) > MaxLeaseOwnerBytes {
+		return nil, ErrPayloadTooLarge
+	}
 	w := newBinWriter(24 + len(l.Owner))
 	w.str(l.Owner)
 	w.i64(l.HeartbeatNs)
@@ -1373,6 +1376,9 @@ func DecodeAdvisoryLease(raw []byte) (AdvisoryLease, error) {
 	var l AdvisoryLease
 	if l.Owner, err = r.str(); err != nil {
 		return AdvisoryLease{}, err
+	}
+	if len(l.Owner) > MaxLeaseOwnerBytes {
+		return AdvisoryLease{}, ErrPayloadTooLarge
 	}
 	if l.HeartbeatNs, err = r.i64(); err != nil {
 		return AdvisoryLease{}, err

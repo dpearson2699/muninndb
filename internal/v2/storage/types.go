@@ -41,6 +41,7 @@ var (
 	ErrCallerVectorProtected    = errors.New("storage: caller-supplied vector cannot be overwritten by generated vector")
 	ErrInvalidTagValue          = errors.New("storage: invalid tag value")
 	ErrDimensionMismatch        = errors.New("storage: vector dimension mismatch")
+	ErrInstallInProgress        = errors.New("storage: snapshot installation in progress")
 )
 
 const (
@@ -282,6 +283,18 @@ type Prepared interface {
 	requiredOpClass() policy.OpClass
 	priority() PriorityClass
 	estimatedBytes() int64
+	cloneOwned() Prepared
+}
+
+type frozenViewPolicy struct {
+	present          bool
+	nowNs            int64
+	hasAsOf          bool
+	asOfNs           int64
+	includeInvalid   bool
+	excludeUntrusted bool
+	includeLeased    bool
+	callerOwner      string
 }
 
 type commandKind uint8
@@ -398,7 +411,7 @@ type PreparedRemember struct {
 	hasVector      bool
 	spaceID        [32]byte
 	vector         codec.Vector
-	viewPolicy     *lineage.ViewPolicy
+	viewPolicy     frozenViewPolicy
 	newLineageID   [16]byte
 	estBytes       int64
 	prio           PriorityClass
@@ -422,6 +435,27 @@ func (p *PreparedRemember) requiredOpClass() policy.OpClass {
 }
 func (p *PreparedRemember) priority() PriorityClass { return p.prio }
 func (p *PreparedRemember) estimatedBytes() int64   { return p.estBytes }
+func (p *PreparedRemember) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.concept = strings.Clone(p.concept)
+	cp.content = strings.Clone(p.content)
+	cp.encodedBody = cloneBytesExact(p.encodedBody)
+	cp.createdBy = strings.Clone(p.createdBy)
+	cp.tags = cloneStrings(p.tags)
+	cp.summary = strings.Clone(p.summary)
+	cp.keyPoints = cloneStrings(p.keyPoints)
+	cp.typeLabel = strings.Clone(p.typeLabel)
+	cp.entities = cloneInlineEntities(p.entities)
+	cp.relationships = cloneInlineRelationships(p.relationships)
+	cp.associations = cloneAssocs(p.associations)
+	cp.ftsLedger = cloneFTSLedger(p.ftsLedger)
+	cp.vector = cloneCodecVector(p.vector)
+	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
+	return &cp
+}
 
 func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, error) {
 	if uint64(len(in.Content)) > uint64(codec.MaxBodyRawLen) {
@@ -431,6 +465,10 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 		return nil, ErrInvalidRequest
 	}
 	if err := validateTags(in.Tags); err != nil {
+		return nil, err
+	}
+	vp, err := freezeViewPolicy(in.ViewPolicy)
+	if err != nil {
 		return nil, err
 	}
 	id := in.ID
@@ -490,7 +528,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 		relationships:  relationships,
 		associations:   associations,
 		ftsLedger:      ledger,
-		viewPolicy:     cloneViewPolicy(in.ViewPolicy),
+		viewPolicy:     vp,
 		newLineageID:   in.NewLineageID,
 	}
 	if in.CreatedAtNs != nil {
@@ -557,7 +595,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 	est = addSaturatingBytes(est, assocSliceBytes(p.associations))
 	est = addSaturatingBytes(est, mulSaturatingBytes(int64(cap(p.vector.Float32)), 4))
 	est = addSaturatingBytes(est, ftsLedgerBytes(p.ftsLedger))
-	est = addSaturatingBytes(est, viewPolicyBytes(p.viewPolicy))
+	est = addSaturatingBytes(est, frozenViewPolicyBytes(p.viewPolicy))
 	p.estBytes = est
 	return p, nil
 }
@@ -575,6 +613,14 @@ func (p *PreparedCreateVault) preparedKind() commandKind       { return cmdCreat
 func (p *PreparedCreateVault) requiredOpClass() policy.OpClass { return policy.OpAdmin }
 func (p *PreparedCreateVault) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedCreateVault) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedCreateVault) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.name = strings.Clone(p.name)
+	return &cp
+}
 
 func PrepareCreateVault(name string, clock policy.Clock) (*PreparedCreateVault, error) {
 	if !isValidVaultName(name) {
@@ -622,6 +668,14 @@ func (p *PreparedUpdateTags) preparedKind() commandKind       { return cmdUpdate
 func (p *PreparedUpdateTags) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedUpdateTags) priority() PriorityClass         { return p.prio }
 func (p *PreparedUpdateTags) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedUpdateTags) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.tags = cloneStrings(p.tags)
+	return &cp
+}
 
 func PrepareUpdateTags(id [16]byte, tags []string) (*PreparedUpdateTags, error) {
 	var zeroID [16]byte
@@ -654,6 +708,13 @@ func (p *PreparedSoftDelete) preparedKind() commandKind       { return cmdSoftDe
 func (p *PreparedSoftDelete) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedSoftDelete) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedSoftDelete) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedSoftDelete) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
 
 func PrepareSoftDelete(id [16]byte, notTrueSince *int64) (*PreparedSoftDelete, error) {
 	var zeroID [16]byte
@@ -683,6 +744,13 @@ func (p *PreparedRestore) preparedKind() commandKind       { return cmdRestore }
 func (p *PreparedRestore) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedRestore) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedRestore) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedRestore) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
 
 func PrepareRestore(id [16]byte) (*PreparedRestore, error) {
 	var zeroID [16]byte
@@ -704,6 +772,13 @@ func (p *PreparedHardDelete) preparedKind() commandKind       { return cmdHardDe
 func (p *PreparedHardDelete) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedHardDelete) priority() PriorityClass         { return p.prio }
 func (p *PreparedHardDelete) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedHardDelete) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
 
 func PrepareHardDelete(id [16]byte) (*PreparedHardDelete, error) {
 	var zeroID [16]byte
@@ -747,7 +822,7 @@ type PreparedEvolve struct {
 	expectedHeadID  [16]byte
 	hasExpectedRev  bool
 	expectedRev     uint64
-	viewPolicy      *lineage.ViewPolicy
+	viewPolicy      frozenViewPolicy
 	newLineageID    [16]byte
 	hasCreatedAt    bool
 	createdAtNs     int64
@@ -759,6 +834,20 @@ func (p *PreparedEvolve) preparedKind() commandKind       { return cmdEvolve }
 func (p *PreparedEvolve) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedEvolve) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedEvolve) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedEvolve) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.newConcept = strings.Clone(p.newConcept)
+	cp.newContent = strings.Clone(p.newContent)
+	cp.encodedBody = cloneBytesExact(p.encodedBody)
+	cp.newTags = cloneStrings(p.newTags)
+	cp.newEntities = cloneInlineEntities(p.newEntities)
+	cp.reason = strings.Clone(p.reason)
+	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
+	return &cp
+}
 
 func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) {
 	var zeroID [16]byte
@@ -796,7 +885,10 @@ func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) 
 	}
 	tags := cloneStrings(in.NewTags)
 	entities := normalizeEntities(in.NewEntities)
-	vp := cloneViewPolicy(in.ViewPolicy)
+	vp, err := freezeViewPolicy(in.ViewPolicy)
+	if err != nil {
+		return nil, err
+	}
 	est := int64(unsafe.Sizeof(PreparedEvolve{}))
 	est = addSaturatingBytes(est, int64(cap(encodedBody)))
 	est = addSaturatingBytes(est, int64(len(newConcept)))
@@ -804,7 +896,7 @@ func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) 
 	est = addSaturatingBytes(est, int64(len(reason)))
 	est = addSaturatingBytes(est, stringSliceBytes(tags))
 	est = addSaturatingBytes(est, entitySliceBytes(entities))
-	est = addSaturatingBytes(est, viewPolicyBytes(vp))
+	est = addSaturatingBytes(est, frozenViewPolicyBytes(vp))
 	p := &PreparedEvolve{
 		frozen:          true,
 		targetID:        in.TargetID,
@@ -859,7 +951,7 @@ type PreparedConsolidate struct {
 	tags         []string
 	ftsLedger    codec.FTSDocLedger
 	reason       string
-	viewPolicy   *lineage.ViewPolicy
+	viewPolicy   frozenViewPolicy
 	newLineageID [16]byte
 	estBytes     int64
 }
@@ -869,6 +961,21 @@ func (p *PreparedConsolidate) preparedKind() commandKind       { return cmdConso
 func (p *PreparedConsolidate) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedConsolidate) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedConsolidate) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedConsolidate) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.sourceIDs = append([][16]byte(nil), p.sourceIDs...)
+	cp.concept = strings.Clone(p.concept)
+	cp.content = strings.Clone(p.content)
+	cp.encodedBody = cloneBytesExact(p.encodedBody)
+	cp.tags = cloneStrings(p.tags)
+	cp.ftsLedger = cloneFTSLedger(p.ftsLedger)
+	cp.reason = strings.Clone(p.reason)
+	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
+	return &cp
+}
 
 func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConsolidate, error) {
 	if len(in.SourceIDs) == 0 {
@@ -907,7 +1014,10 @@ func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConso
 		Tags:    tags,
 	})
 	srcIDs := append([][16]byte(nil), in.SourceIDs...)
-	vp := cloneViewPolicy(in.ViewPolicy)
+	vp, err := freezeViewPolicy(in.ViewPolicy)
+	if err != nil {
+		return nil, err
+	}
 	est := int64(unsafe.Sizeof(PreparedConsolidate{}))
 	est = addSaturatingBytes(est, int64(cap(encodedBody)))
 	est = addSaturatingBytes(est, int64(len(concept)))
@@ -916,7 +1026,7 @@ func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConso
 	est = addSaturatingBytes(est, mulSaturatingBytes(int64(cap(srcIDs)), 16))
 	est = addSaturatingBytes(est, stringSliceBytes(tags))
 	est = addSaturatingBytes(est, ftsLedgerBytes(ledger))
-	est = addSaturatingBytes(est, viewPolicyBytes(vp))
+	est = addSaturatingBytes(est, frozenViewPolicyBytes(vp))
 	return &PreparedConsolidate{
 		frozen:       true,
 		sourceIDs:    srcIDs,
@@ -953,7 +1063,7 @@ type PreparedLink struct {
 	weight       float32
 	confidence   float32
 	reason       string
-	viewPolicy   *lineage.ViewPolicy
+	viewPolicy   frozenViewPolicy
 	newLineageID [16]byte
 	estBytes     int64
 }
@@ -963,6 +1073,15 @@ func (p *PreparedLink) preparedKind() commandKind       { return cmdLink }
 func (p *PreparedLink) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedLink) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedLink) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedLink) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.reason = strings.Clone(p.reason)
+	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
+	return &cp
+}
 
 func PrepareLink(in LinkInput, clock policy.Clock) (*PreparedLink, error) {
 	var zeroID [16]byte
@@ -986,10 +1105,13 @@ func PrepareLink(in LinkInput, clock policy.Clock) (*PreparedLink, error) {
 		c = 1.0
 	}
 	reason := strings.Clone(in.Reason)
-	vp := cloneViewPolicy(in.ViewPolicy)
+	vp, err := freezeViewPolicy(in.ViewPolicy)
+	if err != nil {
+		return nil, err
+	}
 	est := int64(unsafe.Sizeof(PreparedLink{}))
 	est = addSaturatingBytes(est, int64(len(reason)))
-	est = addSaturatingBytes(est, viewPolicyBytes(vp))
+	est = addSaturatingBytes(est, frozenViewPolicyBytes(vp))
 	return &PreparedLink{
 		frozen:       true,
 		sourceID:     in.SourceID,
@@ -1015,6 +1137,23 @@ func (p *PreparedResolveFork) preparedKind() commandKind       { return cmdResol
 func (p *PreparedResolveFork) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedResolveFork) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedResolveFork) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedResolveFork) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.request.Action = lineage.ResolveForkAction(strings.Clone(string(p.request.Action)))
+	if len(p.request.WithdrawDecls) > 0 {
+		cp.request.WithdrawDecls = append([]lineage.DeclKey(nil), p.request.WithdrawDecls...)
+	}
+	if len(p.request.RetireBranchIDs) > 0 {
+		cp.request.RetireBranchIDs = append([][16]byte(nil), p.request.RetireBranchIDs...)
+	}
+	if len(p.request.NewLineageIDs) > 0 {
+		cp.request.NewLineageIDs = append([][16]byte(nil), p.request.NewLineageIDs...)
+	}
+	return &cp
+}
 
 func PrepareResolveFork(req lineage.ResolveForkRequest, clock policy.Clock) (*PreparedResolveFork, error) {
 	var zeroID [16]byte
@@ -1116,6 +1255,20 @@ func (p *PreparedApplyEnrichment) preparedKind() commandKind       { return cmdA
 func (p *PreparedApplyEnrichment) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedApplyEnrichment) priority() PriorityClass         { return p.prio }
 func (p *PreparedApplyEnrichment) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedApplyEnrichment) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.claimToken = strings.Clone(p.claimToken)
+	cp.summary = strings.Clone(p.summary)
+	cp.keyPoints = cloneStrings(p.keyPoints)
+	cp.tags = cloneStrings(p.tags)
+	cp.typeLabel = strings.Clone(p.typeLabel)
+	cp.entities = cloneInlineEntities(p.entities)
+	cp.relationships = cloneInlineRelationships(p.relationships)
+	return &cp
+}
 
 func (p *PreparedApplyEnrichment) editedFieldMask() uint16 {
 	var mask uint16
@@ -1238,6 +1391,14 @@ func (p *PreparedClaimEnrichment) preparedKind() commandKind       { return cmdC
 func (p *PreparedClaimEnrichment) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedClaimEnrichment) priority() PriorityClass         { return p.prio }
 func (p *PreparedClaimEnrichment) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedClaimEnrichment) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.claimToken = strings.Clone(p.claimToken)
+	return &cp
+}
 
 func PrepareClaimEnrichment(in ClaimEnrichmentInput) (*PreparedClaimEnrichment, error) {
 	var zeroID [16]byte
@@ -1276,6 +1437,26 @@ func (p *PreparedRegisterSpace) preparedKind() commandKind       { return cmdReg
 func (p *PreparedRegisterSpace) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedRegisterSpace) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedRegisterSpace) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedRegisterSpace) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.spec = codec.SpaceSpec{
+		Provider:      strings.Clone(p.spec.Provider),
+		EndpointID:    strings.Clone(p.spec.EndpointID),
+		Model:         strings.Clone(p.spec.Model),
+		ModelRev:      strings.Clone(p.spec.ModelRev),
+		Dim:           p.spec.Dim,
+		Pooling:       strings.Clone(p.spec.Pooling),
+		QueryPrefix:   strings.Clone(p.spec.QueryPrefix),
+		PassagePrefix: strings.Clone(p.spec.PassagePrefix),
+		Truncation:    strings.Clone(p.spec.Truncation),
+		Normalization: strings.Clone(p.spec.Normalization),
+		Quantization:  strings.Clone(p.spec.Quantization),
+	}
+	return &cp
+}
 
 func PrepareRegisterSpace(spec codec.SpaceSpec) (*PreparedRegisterSpace, error) {
 	if spec.Dim == 0 {
@@ -1320,6 +1501,14 @@ func (p *PreparedPutVector) preparedKind() commandKind       { return cmdPutVect
 func (p *PreparedPutVector) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedPutVector) priority() PriorityClass         { return p.prio }
 func (p *PreparedPutVector) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedPutVector) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.vector = cloneCodecVector(p.vector)
+	return &cp
+}
 
 func PreparePutVector(id [16]byte, spaceID [32]byte, vec codec.Vector, prio PriorityClass) (*PreparedPutVector, error) {
 	var zeroID [16]byte
@@ -1360,6 +1549,13 @@ func (p *PreparedClearVault) preparedKind() commandKind       { return cmdClearV
 func (p *PreparedClearVault) requiredOpClass() policy.OpClass { return policy.OpAdmin }
 func (p *PreparedClearVault) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedClearVault) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedClearVault) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
 
 func PrepareClearVault(clock policy.Clock) *PreparedClearVault {
 	ts := int64(0)
@@ -1385,11 +1581,22 @@ func (p *PreparedSetLease) preparedKind() commandKind       { return cmdSetLease
 func (p *PreparedSetLease) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedSetLease) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedSetLease) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedSetLease) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.lease.Owner = strings.Clone(p.lease.Owner)
+	return &cp
+}
 
 func PrepareSetLease(id [16]byte, lease codec.AdvisoryLease) (*PreparedSetLease, error) {
 	var zeroID [16]byte
 	if id == zeroID || lease.Owner == "" || lease.TTLNs <= 0 {
 		return nil, ErrInvalidRequest
+	}
+	if len(lease.Owner) > codec.MaxLeaseOwnerBytes {
+		return nil, ErrTooLarge
 	}
 	frozenLease := lease
 	frozenLease.Owner = strings.Clone(lease.Owner)
@@ -1412,6 +1619,13 @@ func (p *PreparedClearLease) preparedKind() commandKind       { return cmdClearL
 func (p *PreparedClearLease) requiredOpClass() policy.OpClass { return policy.OpMutate }
 func (p *PreparedClearLease) priority() PriorityClass         { return PriorityInteractive }
 func (p *PreparedClearLease) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedClearLease) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
 
 func PrepareClearLease(id [16]byte) (*PreparedClearLease, error) {
 	var zeroID [16]byte
@@ -1435,6 +1649,20 @@ func (p *PreparedSeedLegacyConflict) preparedKind() commandKind       { return c
 func (p *PreparedSeedLegacyConflict) requiredOpClass() policy.OpClass { return policy.OpAdmin }
 func (p *PreparedSeedLegacyConflict) priority() PriorityClass         { return PriorityMaintenance }
 func (p *PreparedSeedLegacyConflict) estimatedBytes() int64           { return p.estBytes }
+func (p *PreparedSeedLegacyConflict) cloneOwned() Prepared {
+	if p == nil || !p.frozen {
+		return nil
+	}
+	cp := *p
+	cp.conflict.BranchIDs = append([][16]byte(nil), p.conflict.BranchIDs...)
+	cp.decls = make([]codec.SupersedeDecl, len(p.decls))
+	for i, d := range p.decls {
+		d.Reason = strings.Clone(d.Reason)
+		cp.decls[i] = d
+	}
+	cp.memberOrder = append([][16]byte(nil), p.memberOrder...)
+	return &cp
+}
 
 func PrepareSeedLegacyConflict(lineageID [16]byte, conflict codec.LineageConflict, decls []codec.SupersedeDecl, memberOrder [][16]byte) (*PreparedSeedLegacyConflict, error) {
 	var zeroID [16]byte
@@ -1627,20 +1855,93 @@ func ftsLedgerBytes(l codec.FTSDocLedger) int64 {
 	return total
 }
 
-func viewPolicyBytes(vp *lineage.ViewPolicy) int64 {
-	if vp == nil {
+func frozenViewPolicyBytes(vp frozenViewPolicy) int64 {
+	if !vp.present {
 		return 0
 	}
-	return addSaturatingBytes(int64(unsafe.Sizeof(lineage.ViewPolicy{})), int64(len(vp.CallerOwner)))
+	return addSaturatingBytes(int64(unsafe.Sizeof(lineage.ViewPolicy{})), int64(len(vp.callerOwner)))
 }
 
-func cloneViewPolicy(vp *lineage.ViewPolicy) *lineage.ViewPolicy {
+func freezeViewPolicy(vp *lineage.ViewPolicy) (frozenViewPolicy, error) {
 	if vp == nil {
+		return frozenViewPolicy{}, nil
+	}
+	if vp.MetaFilter != nil || vp.StructuredFilter != nil {
+		return frozenViewPolicy{}, ErrInvalidRequest
+	}
+	out := frozenViewPolicy{
+		present:          true,
+		nowNs:            vp.NowNs,
+		includeInvalid:   vp.IncludeInvalid,
+		excludeUntrusted: vp.ExcludeUntrusted,
+		includeLeased:    vp.IncludeLeased,
+		callerOwner:      strings.Clone(vp.CallerOwner),
+	}
+	if vp.AsOfNs != nil {
+		out.hasAsOf = true
+		out.asOfNs = *vp.AsOfNs
+	}
+	return out, nil
+}
+
+func cloneFrozenViewPolicy(vp frozenViewPolicy) frozenViewPolicy {
+	if !vp.present {
+		return frozenViewPolicy{}
+	}
+	vp.callerOwner = strings.Clone(vp.callerOwner)
+	return vp
+}
+
+func cloneInlineEntities(in []InlineEntityInput) []InlineEntityInput {
+	if len(in) == 0 {
 		return nil
 	}
-	cp := *vp
-	cp.CallerOwner = strings.Clone(vp.CallerOwner)
-	return &cp
+	out := make([]InlineEntityInput, len(in))
+	for i, e := range in {
+		e.Name = strings.Clone(e.Name)
+		e.EntityType = strings.Clone(e.EntityType)
+		out[i] = e
+	}
+	return out
+}
+
+func cloneInlineRelationships(in []InlineRelationshipInput) []InlineRelationshipInput {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]InlineRelationshipInput, len(in))
+	for i, r := range in {
+		r.From = strings.Clone(r.From)
+		r.Predicate = strings.Clone(r.Predicate)
+		r.To = strings.Clone(r.To)
+		out[i] = r
+	}
+	return out
+}
+
+func cloneFTSLedger(l codec.FTSDocLedger) codec.FTSDocLedger {
+	if len(l.Terms) == 0 {
+		return codec.FTSDocLedger{DocLen: l.DocLen}
+	}
+	terms := make([]codec.FTSTermEntry, len(l.Terms))
+	for i, t := range l.Terms {
+		t.Term = strings.Clone(t.Term)
+		terms[i] = t
+	}
+	return codec.FTSDocLedger{DocLen: l.DocLen, Terms: terms}
+}
+
+func cloneCodecVector(v codec.Vector) codec.Vector {
+	cp := v
+	cp.Float32 = nil
+	cp.Int8 = nil
+	if len(v.Float32) > 0 {
+		cp.Float32 = append([]float32(nil), v.Float32...)
+	}
+	if len(v.Int8) > 0 {
+		cp.Int8 = append([]int8(nil), v.Int8...)
+	}
+	return cp
 }
 
 func cloneAssocs(in []InlineAssocInput) []InlineAssocInput {

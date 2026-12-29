@@ -358,6 +358,10 @@ func BodyV2Key(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthBodyV2), id[:]...)
 }
 
+func ParseBodyV2Key(key []byte) (Scope, ID16, error) {
+	return parseVaultIDKey(key, VaultAuthoritative, KindAuthBodyV2)
+}
+
 func HardDeleteFenceKey(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthHardDeleteFence), id[:]...)
 }
@@ -726,6 +730,10 @@ func LastAccessIdxKey(scope Scope, lastAccessNs int64, id ID16) []byte {
 
 func DenseOrdinalKey(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultDerivedIndex, scope, KindIdxDenseOrdinal), id[:]...)
+}
+
+func ParseDenseOrdinalKey(key []byte) (Scope, ID16, error) {
+	return parseVaultIDKey(key, VaultDerivedIndex, KindIdxDenseOrdinal)
 }
 
 func RetiredBitmapPageKey(scope Scope, page uint64) []byte {

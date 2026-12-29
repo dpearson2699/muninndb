@@ -1,12 +1,15 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +30,69 @@ func testSnapshotAuth(t *testing.T) SnapshotAuthenticator {
 		t.Fatal(err)
 	}
 	return auth
+}
+
+func buildTestSnapshotManifest(
+	datasetID, historyID [16]byte,
+	term uint64,
+	leaderID string,
+	pos ReplicationPosition,
+	proofs []codec.ReplicationChainProof,
+	entries []KV,
+	auth SnapshotAuthenticator,
+) (SnapshotManifest, error) {
+	sorted := make([]KV, len(entries))
+	copy(sorted, entries)
+	sort.Slice(sorted, func(i, j int) bool {
+		return bytes.Compare(sorted[i].Key, sorted[j].Key) < 0
+	})
+	kvHasher := sha256.New()
+	var totalBytes uint64
+	for _, kv := range sorted {
+		writeKVToHash(kvHasher, kv.Key, kv.Value)
+		totalBytes += uint64(len(kv.Key)) + uint64(len(kv.Value))
+	}
+	var kvSum [32]byte
+	kvHasher.Sum(kvSum[:0])
+
+	sortedProofs := make([]codec.ReplicationChainProof, len(proofs))
+	copy(sortedProofs, proofs)
+	sort.Slice(sortedProofs, func(i, j int) bool {
+		if sortedProofs[i].Seq != sortedProofs[j].Seq {
+			return sortedProofs[i].Seq < sortedProofs[j].Seq
+		}
+		return sortedProofs[i].Term < sortedProofs[j].Term
+	})
+	proofHasher := sha256.New()
+	var pBuf [snapshotProofFixedBytes]byte
+	for _, p := range sortedProofs {
+		encodeFixedProof(&pBuf, p)
+		proofHasher.Write(pBuf[:])
+	}
+	var proofsSum [32]byte
+	proofHasher.Sum(proofsSum[:0])
+
+	m := SnapshotManifest{
+		DatasetID:     datasetID,
+		HistoryID:     historyID,
+		Term:          term,
+		LeaderID:      strings.Clone(leaderID),
+		Position:      pos,
+		EntryCount:    uint64(len(sorted)),
+		TotalBytes:    totalBytes,
+		ProofCount:    uint64(len(sortedProofs)),
+		ContentDigest: computeSnapshotContentDigest(datasetID, historyID, pos, uint64(len(sorted)), totalBytes, kvSum),
+		ProofsDigest:  computeSnapshotProofsDigest(datasetID, historyID, pos, uint64(len(sortedProofs)), proofsSum),
+	}
+	m.ManifestDigest = m.ComputeManifestDigest()
+	if auth != nil {
+		mac, err := auth.SignManifest(m)
+		if err != nil {
+			return SnapshotManifest{}, err
+		}
+		m.ManifestMAC = mac
+	}
+	return m, nil
 }
 
 func readSnapshotProofs(t *testing.T, snap *VerifiedSnapshot) []codec.ReplicationChainProof {
@@ -1159,7 +1225,7 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		}
 		wrongDSEntries = append(wrongDSEntries, KV{Key: kCopy, Value: kv.Value})
 	}
-	wrongDSManifest, err := BuildSnapshotManifest(wrongDS, historyID, snapManifest.Term, snapManifest.LeaderID, snapManifest.Position, snapProofs, wrongDSEntries, auth)
+	wrongDSManifest, err := buildTestSnapshotManifest(wrongDS, historyID, snapManifest.Term, snapManifest.LeaderID, snapManifest.Position, snapProofs, wrongDSEntries, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1172,7 +1238,7 @@ func TestLeaderReplicationFencingReplicaSinkAndUncertainCommitFence(t *testing.T
 		t.Fatalf("P1-4: wrong dataset snapshot without RecoveryGrant must fail ErrReplicationDigest, got %v", err)
 	}
 
-	unprovenManifest, err := BuildSnapshotManifest(datasetID, historyID, snapManifest.Term, snapManifest.LeaderID, snapManifest.Position, nil, snapEntries, auth)
+	unprovenManifest, err := buildTestSnapshotManifest(datasetID, historyID, snapManifest.Term, snapManifest.LeaderID, snapManifest.Position, nil, snapEntries, auth)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -527,7 +527,7 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 	auth := testSnapshotAuth(t)
 	proof1 := []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: historyID, EntryDigest: [32]byte{1}}}
 	badEntries := []KV{{Key: validKey, Value: []byte("not-an-m2-envelope")}}
-	badManifest, err := BuildSnapshotManifest(datasetID, historyID, 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, proof1, badEntries, auth)
+	badManifest, err := buildTestSnapshotManifest(datasetID, historyID, 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, proof1, badEntries, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +552,7 @@ func TestP1_5_ReplicaRangeAndEnvelopeValidation(t *testing.T) {
 	}
 
 	markerSnapEntries := []KV{{Key: validKey, Value: codec.EncodeMarker()}}
-	markerSnapManifest, err := BuildSnapshotManifest(datasetID, historyID, 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, proof1, markerSnapEntries, auth)
+	markerSnapManifest, err := buildTestSnapshotManifest(datasetID, historyID, 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, proof1, markerSnapEntries, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1142,7 +1142,7 @@ func TestP2_3_StrictAdmissionByteBoundsAllQueues(t *testing.T) {
 	auth := testSnapshotAuth(t)
 	bigProof := []codec.ReplicationChainProof{{Seq: 1, Term: 1, HistoryID: env.store.HistoryID(), EntryDigest: [32]byte{1}}}
 	oversizedRow := []KV{{Key: prefix.BodyV2Key(prefix.Scope{DatasetID: env.store.DatasetID(), VaultID: env.vaultID, IncarnationID: env.incID}, [16]byte{1}), Value: make([]byte, 17*1024*1024)}}
-	bigManifest, err := BuildSnapshotManifest(env.store.DatasetID(), env.store.HistoryID(), 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, bigProof, oversizedRow, auth)
+	bigManifest, err := buildTestSnapshotManifest(env.store.DatasetID(), env.store.HistoryID(), 1, "cortex-1", ReplicationPosition{Seq: 1, Digest: [32]byte{1}}, bigProof, oversizedRow, auth)
 	if err != nil {
 		t.Fatal(err)
 	}

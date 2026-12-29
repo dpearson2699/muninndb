@@ -13,6 +13,8 @@ const (
 	EnvelopeHeaderLen  int    = 8
 	EnvelopeTrailerLen int    = 4
 	MaxPayloadLen      uint32 = 16 * 1024 * 1024
+	MaxSingleRowBytes  int    = 2 * 1024 * 1024
+	MaxLeaseOwnerBytes int    = 4096
 	CurrentVersion     byte   = 1
 )
 

@@ -211,7 +211,13 @@ func (m *viewMemories) GetDigestState(id [16]byte, stage uint8, spaceID [32]byte
 	}
 	ds, decErr := codec.DecodeDigestState(raw)
 	closer.Close()
-	return ds, decErr == nil, decErr
+	if decErr != nil {
+		return codec.DigestState{}, false, decErr
+	}
+	if ds.Status == digestStatusRetired {
+		return codec.DigestState{}, false, nil
+	}
+	return ds, true, nil
 }
 
 func (m *viewMemories) ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error) {

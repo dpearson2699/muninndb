@@ -3,6 +3,9 @@ package codec
 import "github.com/scrypster/muninndb/internal/v2/prefix"
 
 func ValidateKeyAndEnvelope(key, value []byte) error {
+	if len(key)+len(value) > MaxSingleRowBytes {
+		return ErrPayloadTooLarge
+	}
 	if err := prefix.ValidateSnapshotKey(key); err != nil {
 		return err
 	}
@@ -10,6 +13,9 @@ func ValidateKeyAndEnvelope(key, value []byte) error {
 }
 
 func ValidateReplicatedKeyAndEnvelope(key, value []byte) error {
+	if len(key)+len(value) > MaxSingleRowBytes {
+		return ErrPayloadTooLarge
+	}
 	if err := prefix.ValidateReplicatedKey(key); err != nil {
 		return err
 	}

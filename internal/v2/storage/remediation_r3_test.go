@@ -213,7 +213,7 @@ func TestR3_P1_1_AuthenticatedCompleteManifestAndRecoveryBinding(t *testing.T) {
 		t.Fatalf("expected VaultStats row in snapshot")
 	}
 
-	unsignedManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, rows3, nil)
+	unsignedManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, rows3, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestR3_P1_1_AuthenticatedCompleteManifestAndRecoveryBinding(t *testing.T) {
 		t.Fatalf("unsigned snapshot must fail ErrSnapshotUnauthenticated, got %v", err)
 	}
 
-	wrongSignedManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, rows3, wrongAuth)
+	wrongSignedManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, rows3, wrongAuth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestR3_P1_1_AuthenticatedCompleteManifestAndRecoveryBinding(t *testing.T) {
 		t.Fatalf("wrong MAC at InstallSnapshot must fail ErrSnapshotUnauthenticated, got %v", err)
 	}
 
-	subsetManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, singleStatsRow, auth)
+	subsetManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, singleStatsRow, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestR3_P1_1_AuthenticatedCompleteManifestAndRecoveryBinding(t *testing.T) {
 	}
 
 	suffixProofs := proofs3[1:]
-	suffixManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, suffixProofs, rows3, auth)
+	suffixManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, suffixProofs, rows3, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +538,7 @@ func TestR3_P1_2_PopulatedStandaloneGuardAndBaselineAnchor(t *testing.T) {
 	}
 	defer stReplace.Close()
 
-	emptyManifest, err := BuildSnapshotManifest(datasetID, historyID, 1, "node-1", ReplicationPosition{}, nil, nil, auth)
+	emptyManifest, err := buildTestSnapshotManifest(datasetID, historyID, 1, "node-1", ReplicationPosition{}, nil, nil, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1374,6 +1374,9 @@ func TestR3_P2_4_LeaderFollowerFrameAdmissionParity(t *testing.T) {
 		}
 	}
 
+	gateEntered := make(chan struct{})
+	gateRelease := make(chan struct{})
+	var gateOnce sync.Once
 	groupLeader, err := Open(Options{
 		Path:                "r3-p24-group-leader",
 		FS:                  vfs.NewMem(),
@@ -1384,6 +1387,13 @@ func TestR3_P2_4_LeaderFollowerFrameAdmissionParity(t *testing.T) {
 		GroupCommitDelay:    5 * time.Millisecond,
 		GroupCommitMaxReqs:  16,
 		GroupCommitMaxBytes: 16 * 1024 * 1024,
+		GrantVerifier: func(g policy.Grant, nowNs int64) error {
+			if g.Principal() == "split-gate" {
+				gateOnce.Do(func() { close(gateEntered) })
+				<-gateRelease
+			}
+			return nil
+		},
 		InitialRole: RoleFence{
 			Role:              RoleLeader,
 			LeaderID:          "node-1",
@@ -1423,10 +1433,10 @@ func TestR3_P2_4_LeaderFollowerFrameAdmissionParity(t *testing.T) {
 	}
 	vcGRes := vcG.Result.(CreateVaultResult)
 	fullG, _ := policy.IssueGrant(policy.GrantSpec{Principal: "u", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vcGRes.VaultID, Incarnation: vcGRes.IncarnationID, OpClass: policy.OpMutate})
+	gateGrant, _ := policy.IssueGrant(policy.GrantSpec{Principal: "split-gate", Mode: policy.ModeFull, DatasetID: datasetID, VaultID: vcGRes.VaultID, Incarnation: vcGRes.IncarnationID, OpClass: policy.OpMutate})
 
 	tags40k := makeDotHyphenTags(40000)
-	var wg sync.WaitGroup
-	errs := make([]error, 3)
+	preps := make([]*PreparedRemember, 3)
 	for i := 0; i < 3; i++ {
 		p, err := PrepareRemember(RememberInput{
 			Concept: fmt.Sprintf("split-%d", i),
@@ -1436,11 +1446,53 @@ func TestR3_P2_4_LeaderFollowerFrameAdmissionParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		preps[i] = p
+	}
+	pGate, err := PrepareRemember(RememberInput{Concept: "gate", Content: "hold writer"}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateDone := make(chan error, 1)
+	go func() {
+		_, err := groupLeader.Submit(ctx, gateGrant, pGate)
+		gateDone <- err
+	}()
+	select {
+	case <-gateEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for writer gate")
+	}
+
+	var wg sync.WaitGroup
+	commits := make([]Commit, 3)
+	errs := make([]error, 3)
+	for i := 0; i < 3; i++ {
 		wg.Add(1)
 		go func(idx int, cmd *PreparedRemember) {
 			defer wg.Done()
-			_, errs[idx] = groupLeader.Submit(ctx, fullG, cmd)
-		}(i, p)
+			commits[idx], errs[idx] = groupLeader.Submit(ctx, fullG, cmd)
+		}(i, preps[i])
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		groupLeader.queue.mu.Lock()
+		queued := groupLeader.queue.curEnvelopes
+		groupLeader.queue.mu.Unlock()
+		if queued == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(gateRelease)
+			t.Fatalf("timed out waiting for all 3 40k-tag writes to queue together; queued=%d", queued)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(gateRelease)
+
+	if err := <-gateDone; err != nil {
+		t.Fatalf("gate write failed: %v", err)
 	}
 	wg.Wait()
 	for i, err := range errs {
@@ -1449,8 +1501,15 @@ func TestR3_P2_4_LeaderFollowerFrameAdmissionParity(t *testing.T) {
 		}
 	}
 	gMeta, _ := groupLeader.ReplicationMeta()
-	if gMeta.HeadSeq < 3 {
-		t.Fatalf("expected group commit to split 3x40k-tag writes across >=2 replication entries, got HeadSeq=%d", gMeta.HeadSeq)
+	if gMeta.HeadSeq != 4 {
+		t.Fatalf("expected exact 2+1 split across 2 replication entries (vault=1, gate=2, split=3,4), got HeadSeq=%d", gMeta.HeadSeq)
+	}
+	seqCounts := make(map[uint64]int)
+	for _, c := range commits {
+		seqCounts[c.Seq]++
+	}
+	if seqCounts[3] != 2 || seqCounts[4] != 1 {
+		t.Fatalf("expected 2 writes grouped in seq 3 and 1 in seq 4, got seqCounts=%v", seqCounts)
 	}
 	for seq := uint64(1); seq <= gMeta.HeadSeq; seq++ {
 		e, ok, err := groupLeader.ReplicationEntry(seq)
@@ -1544,7 +1603,7 @@ func TestR3_P2_5_EntityAndRelationshipKeyPayloadParity(t *testing.T) {
 		sort.Slice(snapRows, func(i, j int) bool {
 			return bytes.Compare(snapRows[i].Key, snapRows[j].Key) < 0
 		})
-		badManifest, err := BuildSnapshotManifest(datasetID, historyID, baseManifest.Term, baseManifest.LeaderID, baseManifest.Position, baseProofs, snapRows, auth)
+		badManifest, err := buildTestSnapshotManifest(datasetID, historyID, baseManifest.Term, baseManifest.LeaderID, baseManifest.Position, baseProofs, snapRows, auth)
 		if err != nil {
 			t.Fatal(err)
 		}

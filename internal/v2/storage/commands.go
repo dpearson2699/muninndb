@@ -12,6 +12,11 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
+const (
+	digestStatusApplied uint8 = 1
+	digestStatusRetired uint8 = 2
+)
+
 func checkCommandGrant(grant policy.Grant, req Prepared, nowNs int64) error {
 	if err := grant.Allows(req.requiredOpClass(), nowNs); err != nil {
 		return err
@@ -776,7 +781,7 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		}
 	}
 
-	if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID); err != nil {
+	if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID, nowNs, true); err != nil {
 		return SoftDeleteResult{}, err
 	}
 
@@ -943,7 +948,7 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 	if err := removeDigestStatesForHardDeleteScratch(scratch, scope, hdr.ID); err != nil {
 		return HardDeleteResult{}, err
 	}
-	if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID); err != nil {
+	if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID, nowNs, false); err != nil {
 		return HardDeleteResult{}, err
 	}
 	if err := removeVectorsForHardDeleteScratch(scratch, scope, hdr.ID, s.nextVectorSeq); err != nil {
@@ -1357,24 +1362,6 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		return ClaimEnrichmentResult{}, ErrConflict
 	}
 
-	digestKey := prefix.DigestStateKey(scope, cmd.id, cmd.stage, cmd.spaceID)
-	if raw, ok, err := scratch.Get(digestKey); err != nil {
-		return ClaimEnrichmentResult{}, err
-	} else if ok {
-		prevDS, err := codec.DecodeDigestState(raw)
-		if err != nil {
-			return ClaimEnrichmentResult{}, err
-		}
-		if prevDS.InputRev == hdr.InputRev {
-			if cmd.providerGen < prevDS.ProviderGen {
-				return ClaimEnrichmentResult{}, ErrConflict
-			}
-			if prevDS.LeaderTerm > 0 && cmd.expectedTerm > 0 && cmd.expectedTerm < prevDS.LeaderTerm {
-				return ClaimEnrichmentResult{}, ErrConflict
-			}
-		}
-	}
-
 	jobKey := prefix.WorkJobKey(scope, cmd.id, cmd.stage, cmd.spaceID, hdr.InputRev)
 	var prevDueKey []byte
 	if raw, ok, err := scratch.Get(jobKey); err != nil {
@@ -1390,7 +1377,47 @@ func (s *Store) execClaimEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		if cmd.expectedTerm < prevJob.LeaderTerm {
 			return ClaimEnrichmentResult{}, ErrConflict
 		}
+		if cmd.providerGen == prevJob.ProviderGen && cmd.expectedTerm == prevJob.LeaderTerm {
+			if cmd.claimToken == prevJob.ClaimToken {
+				return ClaimEnrichmentResult{
+					ID:          cmd.id,
+					Stage:       cmd.stage,
+					InputRev:    hdr.InputRev,
+					ClaimToken:  prevJob.ClaimToken,
+					ProviderGen: prevJob.ProviderGen,
+					LeaderTerm:  prevJob.LeaderTerm,
+				}, nil
+			}
+			return ClaimEnrichmentResult{}, ErrConflict
+		}
+		if cmd.claimToken == prevJob.ClaimToken {
+			return ClaimEnrichmentResult{}, ErrConflict
+		}
 		prevDueKey = prefix.WorkDueIdxKey(scope, prevJob.DueAtNs, prevJob.Stage, prevJob.SpaceID, prevJob.EngramID, prevJob.InputRev)
+	}
+
+	digestKey := prefix.DigestStateKey(scope, cmd.id, cmd.stage, cmd.spaceID)
+	if raw, ok, err := scratch.Get(digestKey); err != nil {
+		return ClaimEnrichmentResult{}, err
+	} else if ok {
+		prevDS, err := codec.DecodeDigestState(raw)
+		if err != nil {
+			return ClaimEnrichmentResult{}, err
+		}
+		if prevDS.InputRev == hdr.InputRev {
+			if prevDS.ClaimToken != "" && cmd.claimToken == prevDS.ClaimToken {
+				return ClaimEnrichmentResult{}, ErrConflict
+			}
+			if cmd.providerGen < prevDS.ProviderGen {
+				return ClaimEnrichmentResult{}, ErrConflict
+			}
+			if prevDS.LeaderTerm > 0 && cmd.expectedTerm < prevDS.LeaderTerm {
+				return ClaimEnrichmentResult{}, ErrConflict
+			}
+			if prevDS.ProviderGen > 0 && cmd.providerGen == prevDS.ProviderGen && cmd.expectedTerm <= prevDS.LeaderTerm {
+				return ClaimEnrichmentResult{}, ErrConflict
+			}
+		}
 	}
 
 	dueAtNs := cmd.dueAtNs
@@ -1543,18 +1570,20 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 	nextStageRev := prevDS.StageRev + 1
 	providerGen := cmd.providerGen
 	leaderTerm := cmd.expectedTerm
+	claimToken := cmd.claimToken
 	if !cmd.isWorker && prevDSFound && prevDS.InputRev == hdr.InputRev {
 		providerGen = prevDS.ProviderGen
 		leaderTerm = prevDS.LeaderTerm
+		claimToken = prevDS.ClaimToken
 	}
 	encDigest, err := codec.EncodeDigestState(codec.DigestState{
 		Stage:       cmd.stage,
 		InputRev:    hdr.InputRev,
 		StageRev:    nextStageRev,
-		Status:      1,
+		Status:      digestStatusApplied,
 		UpdatedAtNs: nowNs,
 		ProviderGen: providerGen,
-		ClaimToken:  cmd.claimToken,
+		ClaimToken:  claimToken,
 		LeaderTerm:  leaderTerm,
 	})
 	if err != nil {
@@ -1562,11 +1591,11 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 	}
 	scratch.Set(digestKey, encDigest)
 	if cmd.isWorker {
-		if err := retireWorkJobsForEngramStageSpaceScratch(scratch, scope, cmd.id, cmd.stage, cmd.spaceID); err != nil {
+		if err := retireWorkJobsForEngramStageSpaceScratch(scratch, scope, cmd.id, cmd.stage, cmd.spaceID, nowNs, false); err != nil {
 			return ApplyEnrichmentResult{}, err
 		}
 	} else {
-		if err := retireWorkJobsForEngramStageScratch(scratch, scope, cmd.id, cmd.stage); err != nil {
+		if err := retireWorkJobsForEngramStageScratch(scratch, scope, cmd.id, cmd.stage, nowNs, true); err != nil {
 			return ApplyEnrichmentResult{}, err
 		}
 	}
@@ -1898,10 +1927,18 @@ func (s *Store) execSeedLegacyConflict(scratch *cmdScratch, scope prefix.Scope, 
 	return ResolveForkResult{LineageID: cmd.lineageID, HeadRev: 1}, nil
 }
 
-func buildGate(vp *lineage.ViewPolicy, leases lineage.LeaseLookup, nowNs int64) *lineage.VisibilityGate {
+func buildGate(fvp frozenViewPolicy, leases lineage.LeaseLookup, nowNs int64) *lineage.VisibilityGate {
 	var pol lineage.ViewPolicy
-	if vp != nil {
-		pol = *vp
+	if fvp.present {
+		pol.NowNs = fvp.nowNs
+		if fvp.hasAsOf {
+			asOf := fvp.asOfNs
+			pol.AsOfNs = &asOf
+		}
+		pol.IncludeInvalid = fvp.includeInvalid
+		pol.ExcludeUntrusted = fvp.excludeUntrusted
+		pol.IncludeLeased = fvp.includeLeased
+		pol.CallerOwner = fvp.callerOwner
 	}
 	if pol.NowNs == 0 {
 		pol.NowNs = nowNs
@@ -1962,7 +1999,7 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 			}
 		}
 		if patch.SoftDelete {
-			if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID); err != nil {
+			if err := retireWorkJobsForEngramScratch(scratch, scope, hdr.ID, nowNs, true); err != nil {
 				return err
 			}
 		}
@@ -2545,22 +2582,22 @@ func removeDigestStatesForHardDeleteScratch(scratch *cmdScratch, scope prefix.Sc
 	return nil
 }
 
-func retireWorkJobsForEngramScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte) error {
+func retireWorkJobsForEngramScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, nowNs int64, recordFence bool) error {
 	lo := prefix.WorkJobEngramPrefix(scope, id)
-	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo))
+	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo), nowNs, recordFence)
 }
 
-func retireWorkJobsForEngramStageScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, stage uint8) error {
+func retireWorkJobsForEngramStageScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, stage uint8, nowNs int64, recordFence bool) error {
 	lo := prefix.WorkJobEngramStagePrefix(scope, id, stage)
-	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo))
+	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo), nowNs, recordFence)
 }
 
-func retireWorkJobsForEngramStageSpaceScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, stage uint8, spaceID [32]byte) error {
+func retireWorkJobsForEngramStageSpaceScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, stage uint8, spaceID [32]byte, nowNs int64, recordFence bool) error {
 	lo := prefix.WorkJobEngramStageSpacePrefix(scope, id, stage, spaceID)
-	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo))
+	return retireWorkJobsInRangeScratch(scratch, scope, lo, prefix.PrefixUpperBound(lo), nowNs, recordFence)
 }
 
-func retireWorkJobsInRangeScratch(scratch *cmdScratch, scope prefix.Scope, lo, hi []byte) error {
+func retireWorkJobsInRangeScratch(scratch *cmdScratch, scope prefix.Scope, lo, hi []byte, nowNs int64, recordFence bool) error {
 	kvs, err := scratch.ScanRange(lo, hi)
 	if err != nil {
 		return err
@@ -2570,9 +2607,68 @@ func retireWorkJobsInRangeScratch(scratch *cmdScratch, scope prefix.Scope, lo, h
 		if err != nil {
 			return err
 		}
+		if recordFence {
+			if err := recordRetiredClaimFenceScratch(scratch, scope, job, nowNs); err != nil {
+				return err
+			}
+		}
 		scratch.Delete(prefix.WorkDueIdxKey(scope, job.DueAtNs, job.Stage, job.SpaceID, job.EngramID, job.InputRev))
 		scratch.Delete(kv.Key)
 	}
+	return nil
+}
+
+func recordRetiredClaimFenceScratch(scratch *cmdScratch, scope prefix.Scope, job codec.WorkJob, nowNs int64) error {
+	digestKey := prefix.DigestStateKey(scope, job.EngramID, job.Stage, job.SpaceID)
+	var ds codec.DigestState
+	var found bool
+	if raw, ok, err := scratch.Get(digestKey); err != nil {
+		return err
+	} else if ok {
+		ds, err = codec.DecodeDigestState(raw)
+		if err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found || ds.InputRev < job.InputRev {
+		ds = codec.DigestState{
+			Stage:       job.Stage,
+			InputRev:    job.InputRev,
+			StageRev:    ds.StageRev,
+			Status:      digestStatusRetired,
+			UpdatedAtNs: nowNs,
+			ProviderGen: job.ProviderGen,
+			ClaimToken:  job.ClaimToken,
+			LeaderTerm:  job.LeaderTerm,
+		}
+		if found && ds.StageRev > 0 {
+			ds.Status = digestStatusApplied
+		}
+	} else if ds.InputRev == job.InputRev {
+		if job.ProviderGen > ds.ProviderGen {
+			ds.ProviderGen = job.ProviderGen
+		}
+		if job.LeaderTerm > ds.LeaderTerm {
+			ds.LeaderTerm = job.LeaderTerm
+		}
+		if job.ClaimToken != "" {
+			ds.ClaimToken = job.ClaimToken
+		}
+		if ds.Status == 0 {
+			ds.Status = digestStatusRetired
+		}
+		if ds.UpdatedAtNs == 0 {
+			ds.UpdatedAtNs = nowNs
+		}
+	} else {
+		return nil
+	}
+	enc, err := codec.EncodeDigestState(ds)
+	if err != nil {
+		return err
+	}
+	scratch.Set(digestKey, enc)
 	return nil
 }
 

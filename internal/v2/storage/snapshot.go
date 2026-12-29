@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/cockroachdb/pebble"
@@ -197,69 +196,6 @@ func decodeFixedProof(src []byte) codec.ReplicationChainProof {
 	copy(p.PrevDigest[:], src[32:64])
 	copy(p.EntryDigest[:], src[64:96])
 	return p
-}
-
-func BuildSnapshotManifest(
-	datasetID, historyID [16]byte,
-	term uint64,
-	leaderID string,
-	pos ReplicationPosition,
-	proofs []codec.ReplicationChainProof,
-	entries []KV,
-	auth SnapshotAuthenticator,
-) (SnapshotManifest, error) {
-	sorted := make([]KV, len(entries))
-	copy(sorted, entries)
-	sort.Slice(sorted, func(i, j int) bool {
-		return bytes.Compare(sorted[i].Key, sorted[j].Key) < 0
-	})
-	kvHasher := sha256.New()
-	var totalBytes uint64
-	for _, kv := range sorted {
-		writeKVToHash(kvHasher, kv.Key, kv.Value)
-		totalBytes += uint64(len(kv.Key)) + uint64(len(kv.Value))
-	}
-	var kvSum [32]byte
-	kvHasher.Sum(kvSum[:0])
-
-	sortedProofs := make([]codec.ReplicationChainProof, len(proofs))
-	copy(sortedProofs, proofs)
-	sort.Slice(sortedProofs, func(i, j int) bool {
-		if sortedProofs[i].Seq != sortedProofs[j].Seq {
-			return sortedProofs[i].Seq < sortedProofs[j].Seq
-		}
-		return sortedProofs[i].Term < sortedProofs[j].Term
-	})
-	proofHasher := sha256.New()
-	var pBuf [snapshotProofFixedBytes]byte
-	for _, p := range sortedProofs {
-		encodeFixedProof(&pBuf, p)
-		proofHasher.Write(pBuf[:])
-	}
-	var proofsSum [32]byte
-	proofHasher.Sum(proofsSum[:0])
-
-	m := SnapshotManifest{
-		DatasetID:     datasetID,
-		HistoryID:     historyID,
-		Term:          term,
-		LeaderID:      strings.Clone(leaderID),
-		Position:      pos,
-		EntryCount:    uint64(len(sorted)),
-		TotalBytes:    totalBytes,
-		ProofCount:    uint64(len(sortedProofs)),
-		ContentDigest: computeSnapshotContentDigest(datasetID, historyID, pos, uint64(len(sorted)), totalBytes, kvSum),
-		ProofsDigest:  computeSnapshotProofsDigest(datasetID, historyID, pos, uint64(len(sortedProofs)), proofsSum),
-	}
-	m.ManifestDigest = m.ComputeManifestDigest()
-	if auth != nil {
-		mac, err := auth.SignManifest(m)
-		if err != nil {
-			return SnapshotManifest{}, err
-		}
-		m.ManifestMAC = mac
-	}
-	return m, nil
 }
 
 type SnapshotIterator interface {
@@ -455,7 +391,7 @@ func (it *stagedFileIterator) Next() (KV, bool, error) {
 		return KV{}, false, ErrReplicationDigest
 	}
 	vLen := binary.BigEndian.Uint32(hdr[:])
-	if int64(kLen)+int64(vLen) > DefaultMaxSingleCommandBytes {
+	if int64(kLen)+int64(vLen) > int64(codec.MaxSingleRowBytes) {
 		return KV{}, false, ErrTooLarge
 	}
 	k := make([]byte, kLen)
@@ -531,21 +467,59 @@ func (it *stagedProofIterator) Close() error {
 	return it.closer.Close()
 }
 
+type vaultRefTrack struct {
+	hasStats           bool
+	stats              codec.VaultStats
+	headerCount        uint64
+	retiredCount       uint64
+	bodyCount          uint64
+	denseOrdinalCount  uint64
+	stateIdxCount      uint64
+	hasMaxOrdinal      bool
+	maxOrdinal         uint64
+	headerIDHash       hash.Hash
+	bodyIDHash         hash.Hash
+	denseOrdinalIDHash hash.Hash
+}
+
 type snapshotRefTracker struct {
 	datasetID      [16]byte
 	byName         map[[16]byte]codec.VaultRegistration
 	byID           map[[16]byte]codec.VaultRegistration
-	vaultStatsSeen map[[16]byte]bool
+	vaults         map[[16]byte]*vaultRefTrack
 	globalsChecked bool
 }
 
 func newSnapshotRefTracker(datasetID [16]byte) *snapshotRefTracker {
 	return &snapshotRefTracker{
-		datasetID:      datasetID,
-		byName:         make(map[[16]byte]codec.VaultRegistration),
-		byID:           make(map[[16]byte]codec.VaultRegistration),
-		vaultStatsSeen: make(map[[16]byte]bool),
+		datasetID: datasetID,
+		byName:    make(map[[16]byte]codec.VaultRegistration),
+		byID:      make(map[[16]byte]codec.VaultRegistration),
+		vaults:    make(map[[16]byte]*vaultRefTrack),
 	}
+}
+
+func (t *snapshotRefTracker) trackForVault(vid [16]byte) *vaultRefTrack {
+	vt := t.vaults[vid]
+	if vt == nil {
+		vt = &vaultRefTrack{
+			headerIDHash:       sha256.New(),
+			bodyIDHash:         sha256.New(),
+			denseOrdinalIDHash: sha256.New(),
+		}
+		t.vaults[vid] = vt
+	}
+	return vt
+}
+
+func (t *snapshotRefTracker) vaultMaps() (map[[16]byte][16]byte, map[string][16]byte) {
+	incarnations := make(map[[16]byte][16]byte, len(t.byID))
+	names := make(map[string][16]byte, len(t.byID))
+	for vid, reg := range t.byID {
+		incarnations[vid] = reg.IncarnationID
+		names[reg.Name] = vid
+	}
+	return incarnations, names
 }
 
 func (t *snapshotRefTracker) verifyGlobals() error {
@@ -604,12 +578,63 @@ func (t *snapshotRefTracker) Observe(key, value []byte) error {
 		if [16]byte(scope.DatasetID) != t.datasetID {
 			return ErrReplicationDigest
 		}
-		reg, ok := t.byID[[16]byte(scope.VaultID)]
+		vid := [16]byte(scope.VaultID)
+		reg, ok := t.byID[vid]
 		if !ok || reg.IncarnationID != [16]byte(scope.IncarnationID) {
 			return ErrReplicationDigest
 		}
-		if key[0] == prefix.VaultDerivedIndex && key[49] == prefix.KindIdxVaultStats {
-			t.vaultStatsSeen[[16]byte(scope.VaultID)] = true
+		vt := t.trackForVault(vid)
+		switch key[0] {
+		case prefix.VaultAuthoritative:
+			switch key[49] {
+			case prefix.KindAuthHeaderV2:
+				_, id, err := prefix.ParseHeaderV2Key(key)
+				if err != nil {
+					return err
+				}
+				hdr, err := codec.DecodeHeaderV2(value)
+				if err != nil {
+					return err
+				}
+				vt.headerCount++
+				vt.headerIDHash.Write(id[:])
+				if hdr.State.IsRetired() {
+					vt.retiredCount++
+				}
+				if !vt.hasMaxOrdinal || hdr.DenseOrdinal > vt.maxOrdinal {
+					vt.hasMaxOrdinal = true
+					vt.maxOrdinal = hdr.DenseOrdinal
+				}
+			case prefix.KindAuthBodyV2:
+				_, id, err := prefix.ParseBodyV2Key(key)
+				if err != nil {
+					return err
+				}
+				vt.bodyCount++
+				vt.bodyIDHash.Write(id[:])
+			}
+		case prefix.VaultDerivedIndex:
+			switch key[49] {
+			case prefix.KindIdxVaultStats:
+				st, err := codec.DecodeVaultStats(value)
+				if err != nil {
+					return err
+				}
+				if st.Retired > st.Total {
+					return ErrReplicationDigest
+				}
+				vt.hasStats = true
+				vt.stats = st
+			case prefix.KindIdxDenseOrdinal:
+				_, id, err := prefix.ParseDenseOrdinalKey(key)
+				if err != nil {
+					return err
+				}
+				vt.denseOrdinalCount++
+				vt.denseOrdinalIDHash.Write(id[:])
+			case prefix.KindIdxState:
+				vt.stateIdxCount++
+			}
 		}
 		return nil
 	default:
@@ -631,7 +656,24 @@ func (t *snapshotRefTracker) Finish(posSeq uint64, dataEntryCount uint64) error 
 		return ErrReplicationDigest
 	}
 	for vid := range t.byID {
-		if !t.vaultStatsSeen[vid] {
+		vt := t.vaults[vid]
+		if vt == nil || !vt.hasStats {
+			return ErrReplicationDigest
+		}
+		if vt.headerCount != vt.stats.Total || vt.retiredCount != vt.stats.Retired {
+			return ErrReplicationDigest
+		}
+		if vt.headerCount != vt.bodyCount || vt.headerCount != vt.denseOrdinalCount || vt.headerCount != vt.stateIdxCount {
+			return ErrReplicationDigest
+		}
+		if vt.hasMaxOrdinal && vt.maxOrdinal >= vt.stats.NextOrdinal {
+			return ErrReplicationDigest
+		}
+		var hSum, bSum, dSum [32]byte
+		vt.headerIDHash.Sum(hSum[:0])
+		vt.bodyIDHash.Sum(bSum[:0])
+		vt.denseOrdinalIDHash.Sum(dSum[:0])
+		if hSum != bSum || hSum != dSum {
 			return ErrReplicationDigest
 		}
 	}
@@ -765,7 +807,7 @@ func StageSnapshot(
 		if !ok {
 			break
 		}
-		if int64(len(kv.Key))+int64(len(kv.Value)) > DefaultMaxSingleCommandBytes {
+		if int64(len(kv.Key))+int64(len(kv.Value)) > int64(codec.MaxSingleRowBytes) {
 			cleanupFile()
 			return nil, ErrTooLarge
 		}
@@ -995,50 +1037,19 @@ func createPrivateOSStagedFile(baseDir string) (*stageFileHandle, error) {
 }
 
 func createStagedSnapshotFile(stagingFS vfs.FS, stagingPath string) (*stageFileHandle, error) {
-	if stagingFS == nil {
+	if stagingFS == nil || stagingFS == vfs.Default {
 		if stagingPath == "" {
 			return createPrivateOSStagedFile("")
 		}
-		if fi, err := os.Stat(stagingPath); err == nil && fi.IsDir() {
-			return createPrivateOSStagedFile(stagingPath)
-		}
-		f, err := os.OpenFile(stagingPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+		cleanPath := filepath.Clean(stagingPath)
+		fi, err := os.Lstat(cleanPath)
 		if err != nil {
 			return nil, err
 		}
-		if err := f.Chmod(0600); err != nil {
-			_ = f.Close()
-			_ = os.Remove(stagingPath)
-			return nil, err
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, ErrInvalidRequest
 		}
-		return &stageFileHandle{
-			fs:      nil,
-			path:    stagingPath,
-			writer:  f,
-			syncFn:  f.Sync,
-			closeFn: f.Close,
-		}, nil
-	}
-	if stagingFS == vfs.Default {
-		if stagingPath == "" {
-			return createPrivateOSStagedFile("")
-		}
-		f, err := os.OpenFile(stagingPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
-		if err != nil {
-			return nil, err
-		}
-		if err := f.Chmod(0600); err != nil {
-			_ = f.Close()
-			_ = os.Remove(stagingPath)
-			return nil, err
-		}
-		return &stageFileHandle{
-			fs:      nil,
-			path:    stagingPath,
-			writer:  f,
-			syncFn:  f.Sync,
-			closeFn: f.Close,
-		}, nil
+		return createPrivateOSStagedFile(cleanPath)
 	}
 	if stagingPath == "" {
 		return nil, ErrInvalidRequest
@@ -1062,7 +1073,7 @@ func cloneSnapshotManifest(m SnapshotManifest) SnapshotManifest {
 }
 
 func (s *Store) stageExportFile() (*stageFileHandle, error) {
-	if s.customFS {
+	if s.memStagingFS {
 		memFS := vfs.NewMem()
 		name := fmt.Sprintf("snap-export-%d", s.snapStageSeq.Add(1))
 		return createStagedSnapshotFile(memFS, name)
@@ -1272,17 +1283,21 @@ func (s *Store) stageSnapshotIntoPebble(
 			s.recordFatal(err)
 			return s.fencedError()
 		}
-		s.snapChunksWritten.Add(1)
+		chunkNum := s.snapChunksWritten.Add(1)
 		if err := batch.Close(); err != nil {
 			batch = nil
 			return err
 		}
 		batch = s.db.NewBatch()
+		if s.onStageChunk != nil {
+			s.onStageChunk(chunkNum)
+		}
 		return nil
 	}
 
 	kvHasher := sha256.New()
 	refTracker := newSnapshotRefTracker(manifest.DatasetID)
+	retiredPages := make(map[retiredPageKey]codec.RetiredBitmapPage)
 	var prevKey []byte
 	var entryCount uint64
 	var dataEntryCount uint64
@@ -1302,7 +1317,7 @@ func (s *Store) stageSnapshotIntoPebble(
 		if !ok {
 			break
 		}
-		if int64(len(kv.Key))+int64(len(kv.Value)) > DefaultMaxSingleCommandBytes {
+		if int64(len(kv.Key))+int64(len(kv.Value)) > int64(codec.MaxSingleRowBytes) {
 			cleanupStaged()
 			return nil, ErrTooLarge
 		}
@@ -1329,6 +1344,10 @@ func (s *Store) stageSnapshotIntoPebble(
 				cleanupStaged()
 				return nil, ErrReplicationDigest
 			}
+			if len(physKey)+len(kv.Value)+32 > chunkLimit {
+				cleanupStaged()
+				return nil, ErrTooLarge
+			}
 			if batch.Count() > 0 && batch.Len()+len(physKey)+len(kv.Value)+32 > chunkLimit {
 				if err := flushChunk(false); err != nil {
 					cleanupStaged()
@@ -1338,6 +1357,13 @@ func (s *Store) stageSnapshotIntoPebble(
 			if err := batch.Set(physKey, kv.Value, nil); err != nil {
 				cleanupStaged()
 				return nil, err
+			}
+			if len(physKey) == 58 && physKey[0] == prefix.VaultDerivedIndex && physKey[49] == prefix.KindIdxRetiredBitmapPage {
+				if sc, pageIdx, err := prefix.ParseRetiredBitmapPageKey(physKey); err == nil {
+					if page, err := codec.DecodeRetiredBitmapPage(kv.Value); err == nil {
+						retiredPages[retiredPageKey{Scope: sc, Page: pageIdx}] = page
+					}
+				}
 			}
 			if seq := extractVectorSeqFromKV(kv.Key, kv.Value); seq > maxSnapVecSeq {
 				maxSnapVecSeq = seq
@@ -1400,6 +1426,10 @@ func (s *Store) stageSnapshotIntoPebble(
 			return nil, err
 		}
 		proofKey := prefix.ReplicationChainProofKey(stagedProofGen, p.Seq)
+		if len(proofKey)+len(encProof)+32 > chunkLimit {
+			cleanupStaged()
+			return nil, ErrTooLarge
+		}
 		if batch.Count() > 0 && batch.Len()+len(proofKey)+len(encProof)+32 > chunkLimit {
 			if err := flushChunk(false); err != nil {
 				cleanupStaged()
@@ -1423,11 +1453,15 @@ func (s *Store) stageSnapshotIntoPebble(
 		}
 	}
 
+	incarnations, names := refTracker.vaultMaps()
 	return &stagedSnapshotCommit{
 		manifest:          cloneSnapshotManifest(manifest),
 		stagedPhysDataset: stagedPhysDataset,
 		stagedProofGen:    stagedProofGen,
 		maxVecSeq:         maxSnapVecSeq,
 		firstProofSeq:     pv.firstSeq,
+		vaultIncarnations: incarnations,
+		vaultNames:        names,
+		retiredPages:      retiredPages,
 	}, nil
 }

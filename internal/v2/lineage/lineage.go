@@ -74,6 +74,10 @@ type VisibilityGate struct {
 }
 
 func NewVisibilityGate(policy ViewPolicy, leases LeaseLookup) *VisibilityGate {
+	if policy.AsOfNs != nil {
+		asOf := *policy.AsOfNs
+		policy.AsOfNs = &asOf
+	}
 	return &VisibilityGate{Policy: policy, Leases: leases}
 }
 

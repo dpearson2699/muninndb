@@ -523,7 +523,7 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 
 	m3 := snap3.Manifest()
 	proofs3 := readSnapshotProofs(t, snap3)
-	zeroRowsManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, nil, auth)
+	zeroRowsManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, nil, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +683,7 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		rows3 = append(rows3, kv)
 	}
 	_ = iter3b.Close()
-	brokenManifest, err := BuildSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, brokenProofs, rows3, auth)
+	brokenManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, brokenProofs, rows3, auth)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -912,7 +912,7 @@ func TestR2_P1_6_DatasetAuthorizationBoundToPinnedAndDecisionRoots(t *testing.T)
 		HistoryID:         historyID,
 		LeaseValidUntilNs: clock.MonotonicNano() + int64(time.Hour),
 		LeaseCheck: func(int64) bool {
-			if pauseEnabled.Load() {
+			if pauseEnabled.Load() && node.snapChunksWritten.Load() > 0 {
 				gateOnce.Do(func() {
 					enteredInstall <- struct{}{}
 					<-releaseInstall
