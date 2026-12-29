@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/scrypster/muninndb/internal/v2/policy"
 )
@@ -154,5 +155,87 @@ func TestGrantModeMatrixAndManualClock(t *testing.T) {
 	clock.Advance(2 * time.Second)
 	if err := g.Allows(policy.OpRead, clock.NowUnixNano()); !errors.Is(err, policy.ErrGrantExpired) {
 		t.Fatalf("expected ErrGrantExpired after advancing clock, got %v", err)
+	}
+}
+
+func TestGrantConstructorsCloneSubstrings(t *testing.T) {
+	makeBig := func(prefix string) (string, string) {
+		b := make([]byte, len(prefix)+1024)
+		copy(b, prefix)
+		for i := len(prefix); i < len(b); i++ {
+			b[i] = 'z'
+		}
+		big := string(b)
+		return big, big[:len(prefix)]
+	}
+
+	ds := [16]byte{1}
+	vid := [16]byte{2}
+	inc := [16]byte{3}
+	hist := [16]byte{4}
+
+	bigPrincipal, subPrincipal := makeBig("user-1")
+	g, err := policy.IssueGrant(policy.GrantSpec{
+		Principal:   subPrincipal,
+		Mode:        policy.ModeFull,
+		DatasetID:   ds,
+		VaultID:     vid,
+		Incarnation: inc,
+		OpClass:     policy.OpMutate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Principal() != subPrincipal {
+		t.Fatalf("Grant principal mismatch: got %q want %q", g.Principal(), subPrincipal)
+	}
+	if unsafe.StringData(g.Principal()) == unsafe.StringData(bigPrincipal) {
+		t.Fatalf("IssueGrant aliased caller backing string")
+	}
+
+	bigPeer, subPeer := makeBig("node-1")
+	pg, err := policy.IssuePeerGrant(subPeer, 1, hist, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pg.PeerID() != subPeer {
+		t.Fatalf("PeerGrant peerID mismatch: got %q want %q", pg.PeerID(), subPeer)
+	}
+	if unsafe.StringData(pg.PeerID()) == unsafe.StringData(bigPeer) {
+		t.Fatalf("IssuePeerGrant aliased caller backing string")
+	}
+
+	bigPeerAuth, subPeerAuth := makeBig("node-2")
+	pgAuth, err := policy.IssuePeerGrantWithAuthority(subPeerAuth, 1, hist, 1000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pgAuth.PeerID() != subPeerAuth {
+		t.Fatalf("PeerGrantWithAuthority peerID mismatch: got %q want %q", pgAuth.PeerID(), subPeerAuth)
+	}
+	if unsafe.StringData(pgAuth.PeerID()) == unsafe.StringData(bigPeerAuth) {
+		t.Fatalf("IssuePeerGrantWithAuthority aliased caller backing string")
+	}
+
+	bigOp, subOp := makeBig("ops-1")
+	rg, err := policy.IssueRecoveryGrant(policy.RecoveryGrantSpec{
+		Operator:         subOp,
+		HistoryID:        hist,
+		TargetDatasetID:  ds,
+		TargetSeq:        1,
+		TargetDigest:     [32]byte{1},
+		ContentDigest:    [32]byte{2},
+		ProofsDigest:     [32]byte{3},
+		ManifestDigest:   [32]byte{4},
+		ValidUntilMonoNs: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rg.Operator() != subOp {
+		t.Fatalf("RecoveryGrant operator mismatch: got %q want %q", rg.Operator(), subOp)
+	}
+	if unsafe.StringData(rg.Operator()) == unsafe.StringData(bigOp) {
+		t.Fatalf("IssueRecoveryGrant aliased caller backing string")
 	}
 }

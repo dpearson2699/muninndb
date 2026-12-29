@@ -93,7 +93,7 @@ func BuildDocLedger(doc FTSDocument) codec.FTSDocLedger {
 	}
 	terms := make([]codec.FTSTermEntry, 0, len(counts))
 	for term, fc := range counts {
-		terms = append(terms, codec.FTSTermEntry{Term: term, FieldCounts: fc})
+		terms = append(terms, codec.FTSTermEntry{Term: strings.Clone(term), FieldCounts: fc})
 	}
 	sort.Slice(terms, func(i, j int) bool {
 		return terms[i].Term < terms[j].Term

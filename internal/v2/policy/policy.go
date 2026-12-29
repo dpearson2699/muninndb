@@ -2,6 +2,7 @@ package policy
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -85,7 +86,7 @@ func IssueGrant(spec GrantSpec) (Grant, error) {
 	}
 	return Grant{
 		valid:       true,
-		principal:   spec.Principal,
+		principal:   strings.Clone(spec.Principal),
 		mode:        spec.Mode,
 		datasetID:   spec.DatasetID,
 		vaultID:     spec.VaultID,
@@ -177,7 +178,7 @@ func IssuePeerGrantWithAuthority(peerID string, term uint64, historyID [16]byte,
 	}
 	return PeerGrant{
 		valid:            true,
-		peerID:           peerID,
+		peerID:           strings.Clone(peerID),
 		term:             term,
 		historyID:        historyID,
 		validUntilMonoNs: validUntilMonoNs,
@@ -246,7 +247,7 @@ func IssueRecoveryGrant(spec RecoveryGrantSpec) (RecoveryGrant, error) {
 	}
 	return RecoveryGrant{
 		valid:            true,
-		operator:         spec.Operator,
+		operator:         strings.Clone(spec.Operator),
 		historyID:        spec.HistoryID,
 		targetDatasetID:  spec.TargetDatasetID,
 		targetSeq:        spec.TargetSeq,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -622,5 +623,173 @@ func TestAllRecordCodecsRoundTrip(t *testing.T) {
 	}
 	if err := codec.ValidateReplicatedKeyAndEnvelope(prefix.ArchiveAssocKey(scope, id1, uint16(codec.RelRelatesTo), id2), archEnc); !errors.Is(err, codec.ErrMalformedPayload) {
 		t.Fatalf("mismatched ArchiveAssoc key+payload must fail ErrMalformedPayload, got %v", err)
+	}
+}
+
+func encodeRawWorkJobEnvelope(t *testing.T, j codec.WorkJob) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.WriteByte(j.Stage)
+	buf.Write(j.SpaceID[:])
+	buf.Write(j.EngramID[:])
+	var u64 [8]byte
+	binary.BigEndian.PutUint64(u64[:], j.InputRev)
+	buf.Write(u64[:])
+	var u32 [4]byte
+	binary.BigEndian.PutUint32(u32[:], uint32(len(j.ClaimToken)))
+	buf.Write(u32[:])
+	buf.WriteString(j.ClaimToken)
+	binary.BigEndian.PutUint64(u64[:], j.ProviderGen)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], j.LeaderTerm)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], uint64(j.ClaimedAtNs))
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], uint64(j.DueAtNs))
+	buf.Write(u64[:])
+	var u16 [2]byte
+	binary.BigEndian.PutUint16(u16[:], j.InvalidatedFields)
+	buf.Write(u16[:])
+	raw, err := codec.EncodeEnvelope(codec.KindWorkJob, codec.CurrentVersion, buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func encodeRawDigestStateEnvelope(t *testing.T, d codec.DigestState) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	var u64 [8]byte
+	var u32 [4]byte
+	buf.WriteByte(d.Stage)
+	binary.BigEndian.PutUint64(u64[:], d.InputRev)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], d.StageRev)
+	buf.Write(u64[:])
+	buf.WriteByte(d.Status)
+	binary.BigEndian.PutUint64(u64[:], uint64(d.UpdatedAtNs))
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], d.ProviderGen)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint32(u32[:], uint32(len(d.ClaimToken)))
+	buf.Write(u32[:])
+	buf.WriteString(d.ClaimToken)
+	binary.BigEndian.PutUint64(u64[:], d.LeaderTerm)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint32(u32[:], uint32(len(d.Detail)))
+	buf.Write(u32[:])
+	buf.WriteString(d.Detail)
+	binary.BigEndian.PutUint64(u64[:], d.FencedInputRev)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], d.FencedProviderGen)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint64(u64[:], d.FencedLeaderTerm)
+	buf.Write(u64[:])
+	binary.BigEndian.PutUint32(u32[:], uint32(len(d.FencedClaimToken)))
+	buf.Write(u32[:])
+	buf.WriteString(d.FencedClaimToken)
+	raw, err := codec.EncodeEnvelope(codec.KindDigestState, codec.CurrentVersion, buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestClaimTokenLengthBound(t *testing.T) {
+	scope := prefix.Scope{
+		DatasetID:     prefix.ID16{1},
+		VaultID:       prefix.ID16{2},
+		IncarnationID: prefix.ID16{3},
+	}
+	id := prefix.ID16{4}
+	spaceID := prefix.Hash32{5}
+
+	maxTokA := strings.Repeat("a", codec.MaxClaimTokenBytes)
+	maxTokB := strings.Repeat("b", codec.MaxClaimTokenBytes)
+	overTok := strings.Repeat("x", codec.MaxClaimTokenBytes+1)
+
+	validJob := codec.WorkJob{
+		Stage:       1,
+		SpaceID:     [32]byte(spaceID),
+		EngramID:    [16]byte(id),
+		InputRev:    1,
+		ClaimToken:  maxTokA,
+		ProviderGen: 1,
+	}
+	encJob, err := codec.EncodeWorkJob(validJob)
+	if err != nil {
+		t.Fatalf("EncodeWorkJob at MaxClaimTokenBytes failed: %v", err)
+	}
+	if got, err := codec.DecodeWorkJob(encJob); err != nil || got != validJob {
+		t.Fatalf("DecodeWorkJob at MaxClaimTokenBytes failed: %v", err)
+	}
+	jobKey := prefix.WorkJobKey(scope, id, 1, spaceID, 1)
+	if err := codec.ValidateKeyAndEnvelope(jobKey, encJob); err != nil {
+		t.Fatalf("ValidateKeyAndEnvelope WorkJob at MaxClaimTokenBytes failed: %v", err)
+	}
+
+	overJob := validJob
+	overJob.ClaimToken = overTok
+	if _, err := codec.EncodeWorkJob(overJob); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("EncodeWorkJob over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", err)
+	}
+	rawOverJob := encodeRawWorkJobEnvelope(t, overJob)
+	if _, err := codec.DecodeWorkJob(rawOverJob); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("DecodeWorkJob over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(jobKey, rawOverJob); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("ValidateKeyAndEnvelope WorkJob over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(jobKey, rawOverJob); !errors.Is(err, codec.ErrPayloadTooLarge) {
+		t.Fatalf("ValidateReplicatedKeyAndEnvelope WorkJob over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", err)
+	}
+
+	validDS := codec.DigestState{
+		Stage:             1,
+		InputRev:          1,
+		StageRev:          1,
+		Status:            1,
+		ProviderGen:       1,
+		ClaimToken:        maxTokA,
+		FencedInputRev:    1,
+		FencedProviderGen: 2,
+		FencedClaimToken:  maxTokB,
+	}
+	encDS, err := codec.EncodeDigestState(validDS)
+	if err != nil {
+		t.Fatalf("EncodeDigestState at MaxClaimTokenBytes failed: %v", err)
+	}
+	if got, err := codec.DecodeDigestState(encDS); err != nil || got != validDS {
+		t.Fatalf("DecodeDigestState at MaxClaimTokenBytes failed: %v", err)
+	}
+	dsKey := prefix.DigestStateKey(scope, id, 1, spaceID)
+	if len(dsKey)+len(encDS) >= codec.MaxSingleRowBytes {
+		t.Fatalf("combined maximal DigestState row unexpectedly large: %d", len(dsKey)+len(encDS))
+	}
+	if err := codec.ValidateKeyAndEnvelope(dsKey, encDS); err != nil {
+		t.Fatalf("ValidateKeyAndEnvelope DigestState at MaxClaimTokenBytes failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ds   codec.DigestState
+	}{
+		{name: "claim_token", ds: codec.DigestState{Stage: 1, ClaimToken: overTok}},
+		{name: "fenced_claim_token", ds: codec.DigestState{Stage: 1, FencedClaimToken: overTok}},
+	} {
+		if _, err := codec.EncodeDigestState(tc.ds); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("EncodeDigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+		}
+		rawOverDS := encodeRawDigestStateEnvelope(t, tc.ds)
+		if _, err := codec.DecodeDigestState(rawOverDS); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("DecodeDigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+		}
+		if err := codec.ValidateKeyAndEnvelope(dsKey, rawOverDS); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("ValidateKeyAndEnvelope DigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+		}
+		if err := codec.ValidateReplicatedKeyAndEnvelope(dsKey, rawOverDS); !errors.Is(err, codec.ErrPayloadTooLarge) {
+			t.Fatalf("ValidateReplicatedKeyAndEnvelope DigestState %s over MaxClaimTokenBytes must fail ErrPayloadTooLarge, got %v", tc.name, err)
+		}
 	}
 }

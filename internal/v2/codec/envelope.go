@@ -15,6 +15,7 @@ const (
 	MaxPayloadLen      uint32 = 16 * 1024 * 1024
 	MaxSingleRowBytes  int    = 2 * 1024 * 1024
 	MaxLeaseOwnerBytes int    = 4096
+	MaxClaimTokenBytes int    = 4096
 	CurrentVersion     byte   = 1
 )
 

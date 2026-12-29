@@ -559,6 +559,9 @@ type DigestState struct {
 }
 
 func EncodeDigestState(d DigestState) ([]byte, error) {
+	if len(d.ClaimToken) > MaxClaimTokenBytes || len(d.FencedClaimToken) > MaxClaimTokenBytes {
+		return nil, ErrPayloadTooLarge
+	}
 	w := newBinWriter(100 + len(d.ClaimToken) + len(d.Detail) + len(d.FencedClaimToken))
 	w.u8(d.Stage)
 	w.u64(d.InputRev)
@@ -604,6 +607,9 @@ func DecodeDigestState(raw []byte) (DigestState, error) {
 	if d.ClaimToken, err = r.str(); err != nil {
 		return DigestState{}, err
 	}
+	if len(d.ClaimToken) > MaxClaimTokenBytes {
+		return DigestState{}, ErrPayloadTooLarge
+	}
 	if d.LeaderTerm, err = r.u64(); err != nil {
 		return DigestState{}, err
 	}
@@ -621,6 +627,9 @@ func DecodeDigestState(raw []byte) (DigestState, error) {
 	}
 	if d.FencedClaimToken, err = r.str(); err != nil {
 		return DigestState{}, err
+	}
+	if len(d.FencedClaimToken) > MaxClaimTokenBytes {
+		return DigestState{}, ErrPayloadTooLarge
 	}
 	if err = r.finish(); err != nil {
 		return DigestState{}, err
@@ -708,6 +717,9 @@ type WorkJob struct {
 }
 
 func EncodeWorkJob(j WorkJob) ([]byte, error) {
+	if len(j.ClaimToken) > MaxClaimTokenBytes {
+		return nil, ErrPayloadTooLarge
+	}
 	w := newBinWriter(106 + len(j.ClaimToken))
 	w.u8(j.Stage)
 	w.fixed32(j.SpaceID)
@@ -743,6 +755,9 @@ func DecodeWorkJob(raw []byte) (WorkJob, error) {
 	}
 	if j.ClaimToken, err = r.str(); err != nil {
 		return WorkJob{}, err
+	}
+	if len(j.ClaimToken) > MaxClaimTokenBytes {
+		return WorkJob{}, ErrPayloadTooLarge
 	}
 	if j.ProviderGen, err = r.u64(); err != nil {
 		return WorkJob{}, err

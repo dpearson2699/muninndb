@@ -716,7 +716,7 @@ func (s *Store) installSnapshotCommon(
 		return ErrSnapshotUnauthenticated
 	}
 
-	manifest := snap.manifest
+	manifest := cloneSnapshotManifest(snap.manifest)
 	if err := validateSnapshotManifestHeader(manifest); err != nil {
 		return err
 	}
@@ -1468,6 +1468,7 @@ func applyRoleTransition(
 	isOpen bool,
 	fenceErr func() error,
 ) (RoleFence, codec.ReplicationMeta, bool, error) {
+	fence.LeaderID = strings.Clone(fence.LeaderID)
 	var zeroID [16]byte
 	var zeroDigest [32]byte
 	localHeadSeq, localHeadDigest := durableHeadPosition(replMeta)

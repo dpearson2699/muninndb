@@ -34,6 +34,7 @@ const (
 	snapshotProofFixedBytes        = 96
 	defaultSnapshotChunkBytes      = 4 * 1024 * 1024
 	minSnapshotAuthKeyBytes        = 16
+	seenOrdinalPageBits            = 64 * 64
 )
 
 var snapshotInstallChunkBytes = defaultSnapshotChunkBytes
@@ -492,8 +493,30 @@ type vaultRefTrack struct {
 	idxStateHash      map[byte]hash.Hash
 	hdrRetiredSum     [4]uint64
 	bmpRetiredSum     [4]uint64
-	hdrAllOrdSum      [4]uint64
-	seqOrdSum         [4]uint64
+	seenOrdinals      map[uint64]*[64]uint64
+	hasHdrRange       bool
+	hdrStartOff       int64
+	hdrEndOff         int64
+	hasFenceRange     bool
+	fenceStartOff     int64
+	fenceEndOff       int64
+}
+
+func (vt *vaultRefTrack) markOrdinalSeen(ord uint64) bool {
+	pageIdx := ord / seenOrdinalPageBits
+	bitInPage := ord % seenOrdinalPageBits
+	wordIdx := bitInPage / 64
+	mask := uint64(1) << (bitInPage % 64)
+	page := vt.seenOrdinals[pageIdx]
+	if page == nil {
+		page = new([64]uint64)
+		vt.seenOrdinals[pageIdx] = page
+	}
+	if page[wordIdx]&mask != 0 {
+		return false
+	}
+	page[wordIdx] |= mask
+	return true
 }
 
 func addOrdinalToMultiset(sum *[4]uint64, ordinal uint64) {
@@ -536,6 +559,7 @@ func (t *snapshotRefTracker) trackForVault(vid [16]byte) *vaultRefTrack {
 			hdrStateHash:      make(map[byte]hash.Hash),
 			idxStateCount:     make(map[byte]uint64),
 			idxStateHash:      make(map[byte]hash.Hash),
+			seenOrdinals:      make(map[uint64]*[64]uint64),
 		}
 		t.vaults[vid] = vt
 	}
@@ -626,14 +650,15 @@ func (t *snapshotRefTracker) Observe(key, value []byte) error {
 				if err != nil {
 					return err
 				}
+				if !vt.markOrdinalSeen(hdr.DenseOrdinal) {
+					return ErrReplicationDigest
+				}
 				var ordBuf [8]byte
 				binary.BigEndian.PutUint64(ordBuf[:], hdr.DenseOrdinal)
 				vt.headerCount++
 				vt.headerIDHash.Write(id[:])
 				vt.headerOrdinalHash.Write(id[:])
 				vt.headerOrdinalHash.Write(ordBuf[:])
-				addOrdinalToMultiset(&vt.hdrAllOrdSum, hdr.DenseOrdinal)
-				addOrdinalToMultiset(&vt.seqOrdSum, vt.headerCount-1)
 				stByte := byte(hdr.State)
 				sh := vt.hdrStateHash[stByte]
 				if sh == nil {
@@ -764,9 +789,6 @@ func (t *snapshotRefTracker) Finish(posSeq uint64, dataEntryCount uint64) error 
 			return ErrReplicationDigest
 		}
 		if vt.hardDeleteCount > vt.stats.NextOrdinal || vt.headerCount != vt.stats.NextOrdinal-vt.hardDeleteCount {
-			return ErrReplicationDigest
-		}
-		if vt.hardDeleteCount == 0 && vt.hdrAllOrdSum != vt.seqOrdSum {
 			return ErrReplicationDigest
 		}
 		if vt.hasMaxOrdinal && vt.maxOrdinal >= vt.stats.NextOrdinal {
@@ -956,6 +978,7 @@ func StageSnapshot(
 			dataEntryCount++
 		}
 		writeKVToHash(kvHasher, kv.Key, kv.Value)
+		recStart := written
 		binary.BigEndian.PutUint32(lenBuf[0:4], uint32(len(kv.Key)))
 		binary.BigEndian.PutUint32(lenBuf[4:8], uint32(len(kv.Value)))
 		if _, err := bw.Write(lenBuf[:]); err != nil {
@@ -971,6 +994,7 @@ func StageSnapshot(
 			return nil, err
 		}
 		written += 8 + int64(len(kv.Key)) + int64(len(kv.Value))
+		refTracker.recordAuthByteRange(kv.Key, recStart, written)
 		prevKey = append(prevKey[:0], kv.Key...)
 		entryCount++
 		totalBytes += uint64(len(kv.Key)) + uint64(len(kv.Value))
@@ -1060,7 +1084,7 @@ func StageSnapshot(
 		return nil, err
 	}
 
-	return &VerifiedSnapshot{
+	staged := &VerifiedSnapshot{
 		verified:     true,
 		manifest:     cloneSnapshotManifest(manifest),
 		fs:           sf.fs,
@@ -1068,7 +1092,234 @@ func StageSnapshot(
 		path:         sf.path,
 		proofsOffset: proofsOffset,
 		cleanup:      true,
-	}, nil
+	}
+	if err := verifyStagedFileHeaderFenceDisjoint(ctx, staged, refTracker); err != nil {
+		_ = staged.Close()
+		return nil, err
+	}
+	return staged, nil
+}
+
+func (t *snapshotRefTracker) recordAuthByteRange(key []byte, recStart, recEnd int64) {
+	if len(key) < 50 || key[0] != prefix.VaultAuthoritative {
+		return
+	}
+	kind := key[49]
+	if kind != prefix.KindAuthHeaderV2 && kind != prefix.KindAuthHardDeleteFence {
+		return
+	}
+	scope, err := prefix.DecodeScope(key[1:49])
+	if err != nil {
+		return
+	}
+	vt := t.vaults[[16]byte(scope.VaultID)]
+	if vt == nil {
+		return
+	}
+	switch kind {
+	case prefix.KindAuthHeaderV2:
+		if !vt.hasHdrRange {
+			vt.hdrStartOff = recStart
+			vt.hasHdrRange = true
+		}
+		vt.hdrEndOff = recEnd
+	case prefix.KindAuthHardDeleteFence:
+		if !vt.hasFenceRange {
+			vt.fenceStartOff = recStart
+			vt.hasFenceRange = true
+		}
+		vt.fenceEndOff = recEnd
+	}
+}
+
+type stagedAuthIDCursor struct {
+	ra   io.ReaderAt
+	off  int64
+	end  int64
+	kind byte
+}
+
+func (c *stagedAuthIDCursor) next() ([16]byte, bool, error) {
+	if c.off >= c.end {
+		return [16]byte{}, false, nil
+	}
+	if c.end-c.off < 8+66 {
+		return [16]byte{}, false, ErrReplicationDigest
+	}
+	var buf [8 + 66]byte
+	n, err := c.ra.ReadAt(buf[:], c.off)
+	if err != nil && !(n == len(buf) && errors.Is(err, io.EOF)) {
+		return [16]byte{}, false, ErrReplicationDigest
+	}
+	kLen := binary.BigEndian.Uint32(buf[0:4])
+	vLen := binary.BigEndian.Uint32(buf[4:8])
+	if kLen != 66 || buf[8] != prefix.VaultAuthoritative || buf[8+49] != c.kind {
+		return [16]byte{}, false, ErrReplicationDigest
+	}
+	recLen := int64(8) + int64(kLen) + int64(vLen)
+	if recLen <= 0 || c.off+recLen > c.end {
+		return [16]byte{}, false, ErrReplicationDigest
+	}
+	var id [16]byte
+	copy(id[:], buf[8+50:8+66])
+	c.off += recLen
+	return id, true, nil
+}
+
+func verifyStagedFileHeaderFenceDisjoint(
+	ctx context.Context,
+	snap *VerifiedSnapshot,
+	refTracker *snapshotRefTracker,
+) error {
+	needsCheck := false
+	for vid := range refTracker.byID {
+		vt := refTracker.vaults[vid]
+		if vt != nil && vt.headerCount > 0 && vt.hardDeleteCount > 0 {
+			needsCheck = true
+			break
+		}
+	}
+	if !needsCheck {
+		return nil
+	}
+	rc, ra, err := snap.openReadHandle()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+
+	for vid := range refTracker.byID {
+		vt := refTracker.vaults[vid]
+		if vt == nil || vt.headerCount == 0 || vt.hardDeleteCount == 0 {
+			continue
+		}
+		if !vt.hasHdrRange || !vt.hasFenceRange {
+			return ErrReplicationDigest
+		}
+		hdrCur := stagedAuthIDCursor{ra: ra, off: vt.hdrStartOff, end: vt.hdrEndOff, kind: prefix.KindAuthHeaderV2}
+		fenceCur := stagedAuthIDCursor{ra: ra, off: vt.fenceStartOff, end: vt.fenceEndOff, kind: prefix.KindAuthHardDeleteFence}
+		hdrID, hdrOK, err := hdrCur.next()
+		if err != nil {
+			return err
+		}
+		fenceID, fenceOK, err := fenceCur.next()
+		if err != nil {
+			return err
+		}
+		for hdrOK && fenceOK {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			cmp := bytes.Compare(hdrID[:], fenceID[:])
+			if cmp == 0 {
+				return ErrReplicationDigest
+			}
+			if cmp < 0 {
+				hdrID, hdrOK, err = hdrCur.next()
+				if err != nil {
+					return err
+				}
+			} else {
+				fenceID, fenceOK, err = fenceCur.next()
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func verifyStagedPebbleHeaderFenceDisjoint(
+	ctx context.Context,
+	db *pebble.DB,
+	physDataset [16]byte,
+	refTracker *snapshotRefTracker,
+) error {
+	for vid, reg := range refTracker.byID {
+		vt := refTracker.vaults[vid]
+		if vt == nil || vt.headerCount == 0 || vt.hardDeleteCount == 0 {
+			continue
+		}
+		scope := prefix.Scope{
+			DatasetID:     prefix.ID16(physDataset),
+			VaultID:       prefix.ID16(vid),
+			IncarnationID: prefix.ID16(reg.IncarnationID),
+		}
+		if err := verifyVaultHeaderFenceDisjoint(ctx, db, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyVaultHeaderFenceDisjoint(ctx context.Context, db *pebble.DB, scope prefix.Scope) error {
+	hdrRng := prefix.VaultKindRange(prefix.VaultAuthoritative, scope, prefix.KindAuthHeaderV2)
+	fenceRng := prefix.VaultKindRange(prefix.VaultAuthoritative, scope, prefix.KindAuthHardDeleteFence)
+
+	hdrIt, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: hdrRng.Lower,
+		UpperBound: hdrRng.Upper,
+	})
+	if err != nil {
+		return err
+	}
+	fenceIt, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: fenceRng.Lower,
+		UpperBound: fenceRng.Upper,
+	})
+	if err != nil {
+		_ = hdrIt.Close()
+		return err
+	}
+
+	var checkErr error
+	hdrIt.First()
+	fenceIt.First()
+	for hdrIt.Valid() && fenceIt.Valid() {
+		if err := ctx.Err(); err != nil {
+			checkErr = err
+			break
+		}
+		_, hdrID, err := prefix.ParseHeaderV2Key(hdrIt.Key())
+		if err != nil {
+			checkErr = ErrReplicationDigest
+			break
+		}
+		_, fenceID, err := prefix.ParseHardDeleteFenceKey(fenceIt.Key())
+		if err != nil {
+			checkErr = ErrReplicationDigest
+			break
+		}
+		cmp := bytes.Compare(hdrID[:], fenceID[:])
+		if cmp == 0 {
+			checkErr = ErrReplicationDigest
+			break
+		}
+		if cmp < 0 {
+			hdrIt.Next()
+		} else {
+			fenceIt.Next()
+		}
+	}
+
+	hdrErr := hdrIt.Error()
+	fenceErr := fenceIt.Error()
+	hdrCloseErr := hdrIt.Close()
+	fenceCloseErr := fenceIt.Close()
+	if checkErr != nil {
+		return checkErr
+	}
+	if hdrErr != nil {
+		return hdrErr
+	}
+	if fenceErr != nil {
+		return fenceErr
+	}
+	if hdrCloseErr != nil {
+		return hdrCloseErr
+	}
+	return fenceCloseErr
 }
 
 func validateSnapshotManifestHeader(m SnapshotManifest) error {
@@ -1587,6 +1838,11 @@ func (s *Store) stageSnapshotIntoPebble(
 			cleanupStaged()
 			return nil, err
 		}
+	}
+
+	if err := verifyStagedPebbleHeaderFenceDisjoint(ctx, s.db, stagedPhysDataset, refTracker); err != nil {
+		cleanupStaged()
+		return nil, err
 	}
 
 	incarnations, names := refTracker.vaultMaps()

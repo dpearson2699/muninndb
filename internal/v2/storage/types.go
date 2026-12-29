@@ -1302,6 +1302,9 @@ func PrepareApplyEnrichment(in EnrichmentInput) (*PreparedApplyEnrichment, error
 	if in.ID == zeroID {
 		return nil, ErrInvalidRequest
 	}
+	if len(in.ClaimToken) > codec.MaxClaimTokenBytes {
+		return nil, ErrTooLarge
+	}
 	if in.HasTags {
 		if err := validateTags(in.Tags); err != nil {
 			return nil, err
@@ -1405,6 +1408,9 @@ func PrepareClaimEnrichment(in ClaimEnrichmentInput) (*PreparedClaimEnrichment, 
 	var zeroID [16]byte
 	if in.ID == zeroID || in.ClaimToken == "" || in.ProviderGen == 0 {
 		return nil, ErrInvalidRequest
+	}
+	if len(in.ClaimToken) > codec.MaxClaimTokenBytes {
+		return nil, ErrTooLarge
 	}
 	token := strings.Clone(in.ClaimToken)
 	p := &PreparedClaimEnrichment{
