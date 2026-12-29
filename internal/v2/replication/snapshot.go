@@ -173,6 +173,10 @@ func (n *Node) install(ctx context.Context, link stream, local State, snap Snaps
 	local.Head = m.Position
 	local.InstallingSnapshot = false
 	if err := stage.InstallSync(local, m.Position, link.until); err != nil {
+		if errors.Is(err, ErrHalted) {
+			local.Halted = true
+			n.state = local
+		}
 		n.failed = true
 		n.fence()
 		return errors.Join(ErrUncertain, err)

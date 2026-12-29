@@ -3,7 +3,6 @@ package storage
 import (
 	"bytes"
 	"errors"
-	"time"
 	"unsafe"
 
 	"github.com/cockroachdb/pebble"
@@ -14,18 +13,8 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-type SpaceTransitionCursor struct {
-	After      string
-	Enumerated bool
-	Frozen     map[string]time.Time
-}
-
-type SpaceObligation struct {
-	ID          [16]byte
-	InputRev    uint64
-	Epoch       uint64
-	AwaitCaller bool
-}
+type SpaceTransitionCursor = codec.SpaceTransitionCursor
+type SpaceObligation = codec.SpaceObligation
 
 type spaceRow interface {
 	codec.ActiveSpacePtr | SpaceTransitionCursor | SpaceObligation | calibration.Snapshot
@@ -58,7 +47,7 @@ func (p *preparedSpaceRow[T]) cloneOwned() Prepared {
 }
 
 func PrepareSetActiveSpacePtr(ptr codec.ActiveSpacePtr, expectedRev uint64) (*PreparedSetActiveSpacePtr, error) {
-	if ptr.Epoch == 0 || ptr.Epoch != expectedRev+1 || !ptr.HasDesired && !ptr.HasServing || !validSpaceFlags(ptr) {
+	if ptr.Epoch != expectedRev+1 || !ptr.Valid() {
 		return nil, ErrInvalidRequest
 	}
 	raw, err := codec.EncodeActiveSpacePtr(ptr)
@@ -66,10 +55,6 @@ func PrepareSetActiveSpacePtr(ptr codec.ActiveSpacePtr, expectedRev uint64) (*Pr
 		return nil, err
 	}
 	return &PreparedSetActiveSpacePtr{kind: cmdSetActiveSpacePtr, expectedRev: expectedRev, encoded: raw}, nil
-}
-
-func validSpaceFlags(ptr codec.ActiveSpacePtr) bool {
-	return ptr.HasServing == (ptr.ServingSpaceID != [32]byte{}) && ptr.HasDesired == (ptr.DesiredSpaceID != [32]byte{}) && ptr.HasPrevious == (ptr.PreviousSpaceID != [32]byte{})
 }
 
 func cursorKey(scope prefix.Scope, space [32]byte) []byte {
@@ -103,15 +88,14 @@ func PrepareSetSpaceTransitionCursor(space [32]byte, cursor *SpaceTransitionCurs
 }
 
 func PrepareSetSpaceObligation(space [32]byte, id [16]byte, job *SpaceObligation) (*PreparedSetSpaceObligation, error) {
-	if id == ([16]byte{}) || job != nil && (job.ID != id || job.InputRev == 0 || job.Epoch == 0) {
+	if id == ([16]byte{}) || job != nil && !job.ValidFor(id) {
 		return nil, ErrInvalidRequest
 	}
 	return preparePrivate(cmdSetSpaceObligation, space, id, job, prefix.SpaceObligationKey(prefix.Scope{}, space, id))
 }
 
 func PrepareSaveCalibrationSnapshot(space [32]byte, snapshot calibration.Snapshot) (*PreparedSaveCalibrationSnapshot, error) {
-	floor, err := calibration.Resolve(snapshot.Target, calibration.Policy{}, snapshot, calibration.Unavailable)
-	if err != nil || snapshot.Target.SampleRev == 0 || floor.Status != calibration.Ready || floor.Basis != snapshot.Basis || snapshot.Basis != calibration.ModelCorpusPrior && snapshot.Basis != calibration.VaultCalibrated {
+	if !codec.ValidCalibrationSnapshot(snapshot) {
 		return nil, ErrInvalidRequest
 	}
 	return preparePrivate(cmdSaveCalibrationSnapshot, space, [16]byte{}, &snapshot, prefix.CalibrationSnapshotKey(prefix.Scope{}, space))
@@ -230,7 +214,7 @@ func saveCalibration(scratch *cmdScratch, scope prefix.Scope, p *PreparedSaveCal
 			return err
 		}
 		demotes := previous.Basis == calibration.VaultCalibrated && next.Basis == calibration.ModelCorpusPrior && previous.Target.ProviderGen == next.Target.ProviderGen
-		if previous.Target.SampleRev >= next.Target.SampleRev || demotes {
+		if next.Target.ProviderGen < previous.Target.ProviderGen || previous.Target.SampleRev >= next.Target.SampleRev || demotes {
 			return ErrConflict
 		}
 	}
@@ -248,29 +232,16 @@ func decodePrivate[T any](key, raw []byte) (T, error) {
 	return value, err
 }
 
-func validateSpaceRow(key, raw []byte, validate func([]byte, []byte) error) error {
-	if len(key) < prefix.VaultKindPrefixLen || key[0] != prefix.VaultPrivateState {
-		return validate(key, raw)
-	}
-	switch key[prefix.VaultKindPrefixLen-1] {
-	case prefix.KindPrivSpaceObligation:
-		job, err := decodePrivate[SpaceObligation](key, raw)
-		if err != nil {
-			return err
-		}
-		if job.Epoch == 0 || job.InputRev == 0 || job.ID == ([16]byte{}) || !bytes.Equal(job.ID[:], key[len(key)-16:]) {
-			return codec.ErrMalformedPayload
-		}
-		return nil
-	case prefix.KindPrivCalibrationSnapshot:
-		_, err := decodePrivate[calibration.Snapshot](key, raw)
+func validateSpaceRow(key, raw []byte, dataset [16]byte, validate func([]byte, []byte) error) error {
+	if err := validate(key, raw); err != nil {
 		return err
-	case prefix.KindPrivSpaceTransitionCursor:
-		_, err := decodePrivate[SpaceTransitionCursor](key, raw)
-		return err
-	default:
-		return validate(key, raw)
 	}
+	if key[0] != prefix.Replication {
+		if id, ok := prefix.KeyDatasetID(key); !ok || id != dataset {
+			return ErrReplicationDigest
+		}
+	}
+	return nil
 }
 
 func readSpaceRow[T any](v *pinnedView, key []byte, decode func([]byte, []byte) (T, error)) (T, bool, error) {

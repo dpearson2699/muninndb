@@ -27,7 +27,7 @@ const (
 )
 
 type stagedSnapshotCommit struct {
-	cluster               *clusterData
+	cluster               *clusterWrite
 	installToken          uint64
 	manifest              SnapshotManifest
 	stagedPhysDataset     [16]byte

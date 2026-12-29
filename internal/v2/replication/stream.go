@@ -157,11 +157,13 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 		local.Halted = false
 	}
 	if r.Snapshot == nil && !before.Halted && local.Head != s.Head && r.Entry != nil {
+		previous := n.following
 		n.following = link
-		if err := n.apply(ctx, link, *r.Entry, local); err != nil {
-			return false, err
+		err := n.apply(ctx, link, *r.Entry, local)
+		if err != nil && n.following == link {
+			n.following = previous
 		}
-		return false, nil
+		return false, err
 	}
 	if local != before {
 		if err := n.save(local); err != nil {

@@ -560,9 +560,26 @@ func TestCalibrationRevisionsAcrossVaultsAndRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, calibration.VaultCalibrated, mature.Basis)
 	require.InDelta(t, 0.925668, mature.B, 0.000001)
+
+	oldPrior := snapshot(beta)
+	newer := established
+	newer.Target = oldPrior.Target
+	newer.Target.ProviderGen = 2
+	newer.Target.SampleRev = 2
+	cmd, err := storage.PrepareSaveCalibrationSnapshot(space, newer)
+	require.NoError(t, err)
+	submit(t, r, beta, cmd)
+	oldPrior.Target.ProviderGen = 1
+	oldPrior.Target.SampleRev = 3
+	cmd, err = storage.PrepareSaveCalibrationSnapshot(space, oldPrior)
+	require.NoError(t, err)
+	_, err = r.Submit(ctx, beta, cmd)
+	require.ErrorIs(t, err, storage.ErrConflict)
+	require.Equal(t, newer, snapshot(beta))
 	require.NoError(t, r.Close(ctx))
 	probes(t, &cfg, nil, nil)
 	r = openRuntime(t, cfg)
+	require.Equal(t, newer, snapshot(beta))
 	restored, err := r.Calibration.SavedSampleRev(alpha, space)
 	require.NoError(t, err)
 	require.Equal(t, saved, restored)

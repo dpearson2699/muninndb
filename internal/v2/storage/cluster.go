@@ -317,7 +317,7 @@ func (c ClusterStore) Apply(ctx context.Context, peer policy.PeerGrant, e replic
 
 func (c ClusterStore) InstallSnapshot(ctx context.Context, peer policy.PeerGrant, snap *VerifiedSnapshot, state replication.State) error {
 	data := clusterData{State: state, Retention: replication.Retention{Floor: state.Head}}
-	return c.store.installSnapshotCommon(ctx, peer, policy.RecoveryGrant{}, false, snap, &data)
+	return c.store.installSnapshotCommon(ctx, peer, policy.RecoveryGrant{}, false, snap, &clusterWrite{data: data})
 }
 
 func (c ClusterStore) UpdateLeader(ctx context.Context, head replication.Position, auth replication.AuthoritySnapshot) error {

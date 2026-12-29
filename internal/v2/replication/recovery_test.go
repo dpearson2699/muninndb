@@ -519,3 +519,22 @@ func TestResolveDuringTransfer(t *testing.T) {
 		})
 	}
 }
+
+func TestCanceledCatchUpPreservesFollowerStream(t *testing.T) {
+	net := cluster(t)
+	net.start(t)
+	c, a := net.nodes["c"], net.nodes["a"]
+	write(t, c, "entry")
+	before, _ := a.Status()
+	link := a.following
+	connect(t, a, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	net.disks["a"].prepare = cancel
+	want(t, a.CatchUp(ctx, "c"), context.Canceled)
+	if s, _ := a.Status(); s != before || a.following != link {
+		t.Fatal("canceled entry changed follower state or stream")
+	}
+	net.disks["a"].prepare = nil
+	must(t, a.CatchUp(t.Context(), "c"))
+}

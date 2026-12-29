@@ -443,28 +443,69 @@ func TestSingleStoreRecovery(t *testing.T) {
 	require.Equal(t, calibration.ModelCorpusPrior, floor.Basis)
 }
 
+type expireAfterCheck struct {
+	*policy.ManualClock
+	armed atomic.Bool
+}
+
+func (c *expireAfterCheck) MonotonicNano() int64 {
+	now := c.ManualClock.MonotonicNano()
+	if c.armed.Swap(false) {
+		c.Advance(2 * time.Second)
+	}
+	return now
+}
+
 func TestLeaseExpiresDuringSync(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	for _, target := range []string{"a", "b"} {
-		t.Run(target, func(t *testing.T) {
+	for _, path := range []string{"leader", "apply", "snapshot"} {
+		t.Run(path, func(t *testing.T) {
+			target := "b"
+			if path == "leader" {
+				target = "a"
+			}
 			barrier := &syncBarrier{FS: vfs.NewMem(), ctx: ctx, reached: make(chan struct{}), stopped: make(chan struct{})}
 			n, configs, clock := configuredCluster(t, func(id string, c *rt.Config) {
-				if id == target {
+				if id == target && path != "snapshot" {
 					c.Storage.FS = barrier
 				}
 			})
 			a := n.nodes["a"]
 			require.NoError(t, a.Replication.Promote(ctx, 1))
 			g := vault(t, a, configs["a"], "lease")
+			var expiry expireAfterCheck
+			if path == "snapshot" {
+				for _, id := range []string{"b", "c"} {
+					require.NoError(t, n.nodes[id].Replication.CatchUp(ctx, "a"))
+				}
+				clock.Advance(replication.MaxAge + time.Second)
+				require.NoError(t, a.Replication.Promote(ctx, 2))
+				require.NoError(t, a.Replication.Prune(ctx))
+				require.NoError(t, n.nodes[target].Close(ctx))
+				cfg := configs[target]
+				cfg.Storage.FS = vfs.NewMem()
+				cfg.Storage.SnapshotAuth = installBarrier{cfg.Storage.SnapshotAuth, barrier}
+				expiry.ManualClock = clock
+				cfg.Storage.Clock = &expiry
+				configs[target] = cfg
+				n.nodes[target] = openRuntime(t, configs[target])
+				connect(t, n, target)
+			}
 			r := n.nodes[target]
 			cmd, err := storage.PrepareRemember(storage.RememberInput{Concept: "pending", Content: "during sync"}, clock)
 			require.NoError(t, err)
-			if target == "b" {
+			if path == "apply" {
 				require.NoError(t, r.Replication.CatchUp(ctx, "a"))
+			}
+			if path != "leader" {
 				submit(t, a, g, cmd)
 			}
-			barrier.remaining.Store(1)
+			if path == "snapshot" {
+				barrier.remaining.Store(3)
+			} else {
+				barrier.remaining.Store(1)
+			}
 			done := make(chan error, 1)
 			go func() {
 				if target == "a" {
@@ -481,15 +522,26 @@ func TestLeaseExpiresDuringSync(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatalf("sync timed out: %v", <-done)
 			}
-			clock.Advance(2 * time.Second)
+			if path == "snapshot" {
+				expiry.armed.Store(true)
+			} else {
+				clock.Advance(2 * time.Second)
+			}
 			close(barrier.stopped)
-			require.ErrorIs(t, <-done, replication.ErrUncertain)
+			err = <-done
+			require.ErrorIs(t, err, replication.ErrUncertain)
+			require.Equal(t, path == "snapshot", n.snapshots == 1)
+			halted, _ := r.Replication.Status()
 			require.NoError(t, r.Close(ctx))
 			reopened := openRuntime(t, configs[target])
 			state, status := reopened.Replication.Status()
 			require.Equal(t, 503, status)
-			require.True(t, state.Halted)
 			require.Equal(t, uint64(2), state.Head.Seq)
+			require.Equal(t, state.Head, halted.Head)
+			require.True(t, state.Halted)
+			require.True(t, halted.Halted)
+			require.ErrorIs(t, err, replication.ErrHalted)
+			require.ErrorIs(t, reopened.Replication.Promote(ctx, 3), replication.ErrFenced)
 		})
 	}
 }

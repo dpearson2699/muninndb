@@ -705,7 +705,7 @@ func (s *Store) installSnapshotCommon(
 	recovery policy.RecoveryGrant,
 	hasRecovery bool,
 	snap *VerifiedSnapshot,
-	cluster *clusterData,
+	cluster *clusterWrite,
 ) error {
 	if !peer.Valid() {
 		return policy.ErrInvalidPeerGrant
@@ -1371,10 +1371,6 @@ func (s *Store) handleSystemEnvelope(env *writeEnvelope) {
 		pos, err := s.anchorStandaloneBaseline(env.roleFence, env.stagedAnchor)
 		env.done <- envelopeResult{pos: pos, err: err}
 	case envReplicaApply:
-		if env.cluster != nil {
-			p := env.peerGrant
-			s.roleFence = RoleFence{Role: RoleFollower, Term: p.Term(), LeaderID: p.PeerID(), HistoryID: p.HistoryID(), LeaseValidUntilNs: p.ValidUntilMonoNs(), LeaseCheck: p.LiveAt}
-		}
 		pos, err := s.applyReplicaEntry(env.peerGrant, env.replEntry, env.cluster)
 		env.done <- envelopeResult{pos: pos, err: err}
 	case envBeginSnapshotInstall:
@@ -1418,7 +1414,7 @@ func (s *Store) beginSnapshotInstall(env *writeEnvelope) (*snapshotInstallBeginR
 		}
 		switch s.roleFence.Role {
 		case RoleFollower:
-			if !s.followerAuthorized(env.peerGrant) {
+			if !s.followerAuthorized(s.roleFence, env.peerGrant) {
 				_ = s.releaseRoot(baseRoot)
 				return nil, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 			}
@@ -1432,7 +1428,7 @@ func (s *Store) beginSnapshotInstall(env *writeEnvelope) (*snapshotInstallBeginR
 			return nil, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 		}
 	} else {
-		if !s.followerAuthorized(env.peerGrant) {
+		if !s.followerAuthorized(s.roleFence, env.peerGrant) {
 			_ = s.releaseRoot(baseRoot)
 			return nil, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 		}
@@ -1823,14 +1819,14 @@ func (s *Store) leaderAuthorityValid(auth RoleFence) bool {
 	return auth.LeaderActive(s.clock.MonotonicNano())
 }
 
-func (s *Store) followerAuthorized(peer policy.PeerGrant) bool {
-	if s.roleFence.HistoryID != s.historyID || peer.Term() < s.replMeta.Term {
+func (s *Store) followerAuthorized(fence RoleFence, peer policy.PeerGrant) bool {
+	if fence.HistoryID != s.historyID || peer.Term() < s.replMeta.Term {
 		return false
 	}
 	if peer.Term() == s.replMeta.Term && s.replMeta.LeaderID != "" && s.replMeta.LeaderID != peer.PeerID() {
 		return false
 	}
-	return s.roleFence.FollowerAllows(peer, s.clock.MonotonicNano())
+	return fence.FollowerAllows(peer, s.clock.MonotonicNano())
 }
 
 func replicationOpDecodedBytes(op codec.ReplicationOp) int64 {
@@ -2183,7 +2179,18 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 }
 
 func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.ReplicationEntry, cluster *clusterWrite) (ReplicationPosition, error) {
-	if !s.followerAuthorized(peer) {
+	candidate := s.roleFence
+	if cluster != nil {
+		state := cluster.data.State
+		if state.Term != peer.Term() || state.LeaderTerm != peer.Term() || state.LeaderID != peer.PeerID() || state.HistoryID != peer.HistoryID() {
+			return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
+		}
+		candidate = RoleFence{
+			Role: RoleFollower, Term: peer.Term(), LeaderID: peer.PeerID(),
+			HistoryID: peer.HistoryID(), LeaseValidUntilNs: peer.ValidUntilMonoNs(), LeaseCheck: peer.LiveAt,
+		}
+	}
+	if !s.followerAuthorized(candidate, peer) {
 		return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 	}
 	if halted, err := dbHasReplicationHalt(s.db); err != nil || halted {
@@ -2221,7 +2228,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			return ReplicationPosition{}, ErrReplicationSequence
 		}
 		if retained != entry.EntryDigest {
-			if !s.followerAuthorized(peer) {
+			if !s.followerAuthorized(candidate, peer) {
 				return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 			}
 			haltErr := s.persistReplicationHalt(codec.ReplHalt{
@@ -2239,7 +2246,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			return ReplicationPosition{}, errors.Join(ErrReplicationHalted, ErrReplicationDigest)
 		}
 		if entry.Seq <= s.replMeta.AppliedSeq {
-			if !s.followerAuthorized(peer) {
+			if !s.followerAuthorized(candidate, peer) {
 				return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 			}
 			return ReplicationPosition{Seq: entry.Seq, Digest: retained}, nil
@@ -2262,17 +2269,20 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		if err != nil {
 			return ReplicationPosition{}, err
 		}
-		if !s.followerAuthorized(peer) {
+		if !s.followerAuthorized(candidate, peer) {
 			return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
+		}
+		if err := cluster.check(); err != nil {
+			return ReplicationPosition{}, err
 		}
 		if err := s.db.Set(prefix.ReplicationMetaKey(), encMeta, pebble.Sync); err != nil || s.fenced.Load() {
 			s.recordFatal(err)
 			return ReplicationPosition{}, s.fencedError()
 		}
-		if !s.followerAuthorized(peer) {
-			s.fenced.Store(true)
-			return ReplicationPosition{}, errors.Join(ErrNotLeader, ErrStoreFenced)
+		if !s.followerAuthorized(candidate, peer) {
+			return ReplicationPosition{}, s.fenceAfterSync(cluster)
 		}
+		s.roleFence = candidate
 		s.replMeta = nextMeta
 		s.publishRefreshedRoot()
 		return ReplicationPosition{Seq: nextMeta.AppliedSeq, Digest: nextMeta.AppliedDigest}, nil
@@ -2283,7 +2293,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 	}
 	if entry.PrevDigest != localHeadDigest {
 		if localHeadSeq > 0 {
-			if !s.followerAuthorized(peer) {
+			if !s.followerAuthorized(candidate, peer) {
 				return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 			}
 			haltErr := s.persistReplicationHalt(codec.ReplHalt{
@@ -2327,15 +2337,12 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 			if len(op.Key)+len(op.Value) > codec.MaxSingleRowBytes {
 				return ReplicationPosition{}, ErrTooLarge
 			}
-			if err := validateSpaceRow(op.Key, op.Value, codec.ValidateReplicatedKeyAndEnvelope); err != nil {
+			if err := validateSpaceRow(op.Key, op.Value, baseRoot.datasetID, codec.ValidateReplicatedKeyAndEnvelope); err != nil {
 				return ReplicationPosition{}, err
-			}
-			dsID, ok := prefix.KeyDatasetID(op.Key)
-			if !ok || dsID != baseRoot.datasetID {
-				return ReplicationPosition{}, ErrReplicationDigest
 			}
 			physKey := op.Key
 			if needsRewrite {
+				var ok bool
 				physKey, ok = prefix.RewriteKeyDatasetID(op.Key, baseRoot.physicalDataset)
 				if !ok {
 					return ReplicationPosition{}, ErrReplicationDigest
@@ -2438,7 +2445,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		return ReplicationPosition{}, err
 	}
 
-	if !s.followerAuthorized(peer) {
+	if !s.followerAuthorized(candidate, peer) {
 		return ReplicationPosition{}, errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 	}
 
@@ -2450,10 +2457,11 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		return ReplicationPosition{}, s.fencedError()
 	}
 
-	if !s.followerAuthorized(peer) {
+	if !s.followerAuthorized(candidate, peer) {
 		return ReplicationPosition{}, s.fenceAfterSync(cluster)
 	}
 
+	s.roleFence = candidate
 	s.replMeta = nextMeta
 	if maxAppliedVecSeq > 0 {
 		s.advanceVecSeqCounter(maxAppliedVecSeq)
@@ -2535,7 +2543,7 @@ func (s *Store) commitStagedSnapshot(
 		}
 		switch s.roleFence.Role {
 		case RoleFollower:
-			if !s.followerAuthorized(peer) {
+			if !s.followerAuthorized(s.roleFence, peer) {
 				cleanupStaged()
 				return errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 			}
@@ -2550,7 +2558,7 @@ func (s *Store) commitStagedSnapshot(
 			return errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 		}
 	} else {
-		if !s.followerAuthorized(peer) {
+		if !s.followerAuthorized(s.roleFence, peer) {
 			cleanupStaged()
 			return errors.Join(ErrNotLeader, policy.ErrInvalidPeerGrant)
 		}
@@ -2647,7 +2655,7 @@ func (s *Store) commitStagedSnapshot(
 	nextMeta.HeadDigest = manifest.Position.Digest
 	nextMeta.ProofGen = staged.stagedProofGen
 	if staged.cluster != nil {
-		if err := writeClusterData(batch, &nextMeta, *staged.cluster); err != nil {
+		if err := writeClusterData(batch, &nextMeta, staged.cluster.data); err != nil {
 			cleanupStaged()
 			return err
 		}
@@ -2677,7 +2685,7 @@ func (s *Store) commitStagedSnapshot(
 		if standaloneReplace {
 			return peer.LiveAt(s.clock.MonotonicNano())
 		}
-		return s.followerAuthorized(peer)
+		return s.followerAuthorized(s.roleFence, peer)
 	}
 	if !checkAuthority() {
 		cleanupStaged()
@@ -2694,8 +2702,7 @@ func (s *Store) commitStagedSnapshot(
 	}
 
 	if !checkAuthority() {
-		s.fenced.Store(true)
-		return errors.Join(ErrNotLeader, ErrStoreFenced)
+		return s.fenceAfterSync(staged.cluster)
 	}
 	if hasRecovery && !recovery.LiveAt(s.clock.MonotonicNano()) {
 		s.fenced.Store(true)

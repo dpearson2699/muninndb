@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 	"github.com/stretchr/testify/require"
 )
 
@@ -165,6 +167,40 @@ func TestLegacyFork(t *testing.T) {
 	require.NoError(t, err)
 	submit(t, r, g, p)
 	require.Equal(t, keep, resolve(t, r, g, root).ResolvedID)
+}
+
+func TestCheckIndexesDuringSpaceTransition(t *testing.T) {
+	for _, phase := range []string{"begin", "cutover"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := config()
+			cfg.Storage.Path = filepath.Join(dir, "pebble-v2")
+			cfg.Storage.FS = vfs.Default
+			opts := upgrade.Options{Target: upgrade.NewTarget(), AppliedAt: time.Unix(0, cfg.Storage.Clock.NowUnixNano())}
+			session, err := upgrade.EnsureV2(dir, opts)
+			require.NoError(t, err)
+			require.NoError(t, session.Close())
+			r := openRuntime(t, cfg)
+			ctx := t.Context()
+			g := vault(t, r, cfg, "transition")
+			remember(t, r, cfg, g, [32]byte{}, 1, nil)
+			require.NoError(t, r.Spaces.Begin(ctx, g, model(2)))
+			jobs, err := r.Spaces.Pending(ctx, g)
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+			if phase == "cutover" {
+				applied, err := r.Spaces.Complete(ctx, g, jobs[0], []float32{1, 0})
+				require.NoError(t, err)
+				require.True(t, applied)
+				require.NoError(t, r.Spaces.Cutover(ctx, g))
+			}
+			require.NoError(t, r.Close(ctx))
+			session, err = upgrade.EnsureV2(dir, opts)
+			require.NoError(t, err)
+			defer session.Close()
+			require.NoError(t, upgrade.NewTarget().CheckIndexes(dir, session.DB))
+		})
+	}
 }
 
 func TestShadowBackfillRollbackAndReopen(t *testing.T) {
