@@ -143,7 +143,15 @@ type AdmissionEpoch struct {
 	AccountEpoch uint64
 }
 
+type restriction struct {
+	state   State
+	code    int
+	reason  string
+	retryAt time.Time
+}
+
 type probeFlight struct {
+	gate                  restriction
 	done                  chan struct{}
 	err                   error
 	callers               int
@@ -350,96 +358,65 @@ func NewManager(cfg ManagerConfig) *Manager {
 					)
 				}
 			}
-			switch saved.State {
-			case StatePausedOperatorAction:
+			hasRateLimit := savedRateLimit.After(now)
+			hasProviderRetry := savedProviderRetry.After(now) &&
+				(saved.State == StatePausedOperatorAction || saved.State == StateThrottled || saved.State == StateDegradedTransient)
+			switch {
+			case saved.State == StatePausedOperatorAction:
 				m.state = StatePausedOperatorAction
 				m.statusCode = saved.StatusCode
 				m.lastError = saved.Reason
-				if saved.Generation > m.generation {
-					m.generation = saved.Generation
-				}
-				m.activeWindowEpoch = m.generation
 				if saved.StatusCode == http.StatusPaymentRequired {
 					initPause = true
 					initPauseCode = saved.StatusCode
 					initPauseReason = saved.Reason
 				}
-				if savedRateLimit.After(now) {
-					m.rateLimitUntil = savedRateLimit
-					m.retryNotBefore = savedRateLimit
-					m.rateLimitReason = "HTTP 429 rate limited"
-					initThrottle = true
-					initThrottleUntil = savedRateLimit
+			case saved.State == StateThrottled && hasRateLimit:
+				m.state = StateThrottled
+				m.statusCode = http.StatusTooManyRequests
+				m.lastError = saved.Reason
+			case saved.State == StateThrottled || saved.State == StateDegradedTransient:
+				if hasProviderRetry {
+					m.state = StateDegradedTransient
+				} else {
+					deleteExpired()
 				}
-				if savedProviderRetry.After(now) {
-					m.providerRetryUntil = savedProviderRetry
-					m.providerRetryStatus = http.StatusServiceUnavailable
-					m.providerRetryReason = "HTTP 503 transient upstream error"
-					if savedProviderRetry.After(m.retryNotBefore) {
-						m.retryNotBefore = savedProviderRetry
-					}
-				}
-			case StateThrottled:
-				hasRateLimit := savedRateLimit.After(now)
-				hasProviderRetry := savedProviderRetry.After(now)
-				if hasRateLimit {
-					m.state = StateThrottled
-					m.statusCode = http.StatusTooManyRequests
-					m.lastError = saved.Reason
+			}
+			if hasRateLimit && (saved.State == StatePausedOperatorAction || saved.State == StateThrottled) {
+				m.rateLimitUntil = savedRateLimit
+				m.retryNotBefore = savedRateLimit
+				m.rateLimitReason = "HTTP 429 rate limited"
+				if saved.State == StateThrottled {
 					m.rateLimitReason = saved.Reason
-					m.retryNotBefore = savedRateLimit
-					m.rateLimitUntil = savedRateLimit
-					if hasProviderRetry {
-						m.providerRetryUntil = savedProviderRetry
-						m.providerRetryStatus = http.StatusServiceUnavailable
-						m.providerRetryReason = "HTTP 503 transient upstream error"
-						if savedProviderRetry.After(m.retryNotBefore) {
-							m.retryNotBefore = savedProviderRetry
-						}
-					}
-					if saved.Generation > m.generation {
-						m.generation = saved.Generation
-					}
-					m.activeWindowEpoch = m.generation
-					initThrottle = true
-					initThrottleUntil = savedRateLimit
-				} else if hasProviderRetry {
-					m.state = StateDegradedTransient
-					m.statusCode = http.StatusServiceUnavailable
-					m.lastError = "HTTP 503 transient upstream error"
-					m.providerRetryUntil = savedProviderRetry
+				}
+				initThrottle = true
+				initThrottleUntil = savedRateLimit
+			}
+			if hasProviderRetry {
+				m.providerRetryUntil = savedProviderRetry
+				m.providerRetryStatus = saved.ProviderRetryStatus
+				m.providerRetryReason = saved.ProviderRetryReason
+				if m.providerRetryStatus == 0 && saved.State == StateDegradedTransient {
+					m.providerRetryStatus = saved.StatusCode
+					m.providerRetryReason = saved.Reason
+				}
+				if m.providerRetryStatus == 0 {
 					m.providerRetryStatus = http.StatusServiceUnavailable
-					m.providerRetryReason = m.lastError
-					m.retryNotBefore = savedProviderRetry
-					if saved.Generation > m.generation {
-						m.generation = saved.Generation
-					}
-					m.activeWindowEpoch = m.generation
-				} else {
-					deleteExpired()
 				}
-			case StateDegradedTransient:
-				if savedProviderRetry.After(now) {
-					m.state = StateDegradedTransient
-					m.statusCode = saved.StatusCode
-					if m.statusCode == 0 {
-						m.statusCode = http.StatusServiceUnavailable
-					}
-					m.lastError = saved.Reason
-					if m.lastError == "" {
-						m.lastError = fmt.Sprintf("HTTP %d transient upstream error", m.statusCode)
-					}
-					m.providerRetryUntil = savedProviderRetry
-					m.providerRetryStatus = m.statusCode
-					m.providerRetryReason = m.lastError
-					m.retryNotBefore = savedProviderRetry
-					if saved.Generation > m.generation {
-						m.generation = saved.Generation
-					}
-					m.activeWindowEpoch = m.generation
-				} else {
-					deleteExpired()
+				if m.providerRetryReason == "" {
+					m.providerRetryReason = fmt.Sprintf("HTTP %d transient upstream error", m.providerRetryStatus)
 				}
+				if m.state == StateDegradedTransient {
+					m.statusCode = m.providerRetryStatus
+					m.lastError = m.providerRetryReason
+				}
+				if savedProviderRetry.After(m.retryNotBefore) {
+					m.retryNotBefore = savedProviderRetry
+				}
+			}
+			if saved.State == StatePausedOperatorAction || initThrottle || hasProviderRetry {
+				m.generation = max(m.generation, saved.Generation)
+				m.activeWindowEpoch = m.generation
 			}
 		}
 	}
@@ -551,16 +528,27 @@ func (m *Manager) transitionInitializingAfterAccountClearLocked(reason string) (
 	}, pOp
 }
 
-func (m *Manager) applyAccountClearLocked(now time.Time, pauseCleared bool, clearedEpoch uint64, throttleCleared bool) (*StateChangeEvent, *persistOp, bool) {
+func (m *Manager) accountClearAppliesLocked(now time.Time, pauseCleared bool, clearedEpoch uint64, throttleCleared bool) bool {
 	key := m.backend.AccountKey()
 	accountPaused, pauseEpoch := m.accounts.PauseEpoch(key)
-	accountPausedNewer := accountPaused && pauseEpoch > clearedEpoch
-	if pauseCleared &&
-		m.state == StatePausedOperatorAction &&
-		m.statusCode == http.StatusPaymentRequired &&
-		m.pausedAccountEpoch > 0 &&
-		m.pausedAccountEpoch <= clearedEpoch &&
-		!accountPausedNewer {
+	switch m.state {
+	case StatePausedOperatorAction:
+		return pauseCleared && m.statusCode == http.StatusPaymentRequired &&
+			m.pausedAccountEpoch > 0 && m.pausedAccountEpoch <= clearedEpoch &&
+			(!accountPaused || pauseEpoch <= clearedEpoch)
+	case StateThrottled:
+		return throttleCleared && !accountPaused && !m.rateLimitUntil.After(now) &&
+			m.accounts.ThrottleRemaining(key, now) == 0
+	}
+	return false
+}
+
+func (m *Manager) applyAccountClearLocked(now time.Time, pauseCleared bool, clearedEpoch uint64, throttleCleared bool) (*StateChangeEvent, *persistOp, bool) {
+	if !m.accountClearAppliesLocked(now, pauseCleared, clearedEpoch, throttleCleared) {
+		return nil, nil, false
+	}
+	if m.state == StatePausedOperatorAction {
+		key := m.backend.AccountKey()
 		if accRetry := m.accounts.ThrottleRemaining(key, now); accRetry > 0 {
 			if candidate := now.Add(accRetry); candidate.After(m.rateLimitUntil) {
 				m.rateLimitUntil = candidate
@@ -584,11 +572,7 @@ func (m *Manager) applyAccountClearLocked(now time.Time, pauseCleared bool, clea
 		ev, pOp := m.transitionInitializingAfterAccountClearLocked("shared account pause cleared")
 		return ev, pOp, true
 	}
-	if throttleCleared &&
-		m.state == StateThrottled &&
-		!accountPaused &&
-		m.accounts.ThrottleRemaining(key, now) == 0 &&
-		!m.rateLimitUntil.After(now) {
+	if m.state == StateThrottled {
 		if m.providerRetryUntil.After(now) {
 			ev, pOp := m.transitionRecoveredLocked(now)
 			return ev, pOp, true
@@ -744,29 +728,17 @@ func (m *Manager) effectiveProviderDeadlineLocked(now time.Time) time.Time {
 }
 
 func (m *Manager) nonHealthyOutcomeLocked(now time.Time, fallback Classification) ItemOutcome {
-	st := m.effectiveStateLocked(now)
-	switch st {
+	r := m.effectiveRestrictionLocked(now)
+	switch r.state {
 	case StatePausedOperatorAction:
 		cls := Classification{
 			Class:      ErrorClassOperatorAction,
-			StatusCode: m.statusCode,
-			Reason:     m.lastError,
-		}
-		if paused, code, reason, _ := m.accounts.Check(m.backend.AccountKey(), now); paused {
-			cls.StatusCode = code
-			cls.Reason = reason
+			StatusCode: r.code,
+			Reason:     r.reason,
 		}
 		return ItemOutcome{Disposition: DispositionOperatorAction, Classification: cls}
 	case StateThrottled:
-		wait := time.Duration(0)
-		if deadline := m.effectiveProviderDeadlineLocked(now); deadline.After(now) {
-			wait = deadline.Sub(now)
-		}
-		if m.retryNotBefore.After(now) {
-			if rem := m.retryNotBefore.Sub(now); rem > wait {
-				wait = rem
-			}
-		}
+		wait := max(0, r.retryAt.Sub(now))
 		reason := m.rateLimitReason
 		if reason == "" {
 			reason = m.lastError
@@ -786,34 +758,14 @@ func (m *Manager) nonHealthyOutcomeLocked(now time.Time, fallback Classification
 		}
 	default:
 		cls := fallback
-		if m.state == StateDegradedTransient || (m.state == StateThrottled && m.providerRetryUntil.After(now)) {
-			wait := time.Duration(0)
-			if m.retryNotBefore.After(now) {
-				wait = m.retryNotBefore.Sub(now)
-			}
-			if m.providerRetryUntil.After(now) {
-				if rem := m.providerRetryUntil.Sub(now); rem > wait {
-					wait = rem
-				}
-			}
-			code := m.statusCode
-			reason := m.lastError
-			if m.state == StateThrottled {
-				code = m.providerRetryStatus
-				if code == 0 {
-					code = http.StatusServiceUnavailable
-				}
-				reason = m.providerRetryReason
-				if reason == "" {
-					reason = fmt.Sprintf("HTTP %d transient upstream error", code)
-				}
-			}
+		if r.state == StateDegradedTransient {
+			wait := max(0, r.retryAt.Sub(now))
 			cls = Classification{
 				Class:         ErrorClassTransient,
-				StatusCode:    code,
+				StatusCode:    r.code,
 				RetryAfter:    wait,
 				HasRetryAfter: wait > 0,
-				Reason:        reason,
+				Reason:        r.reason,
 			}
 		}
 		return ItemOutcome{Disposition: DispositionTransient, Classification: cls}
@@ -845,18 +797,27 @@ func (m *Manager) AccountEpoch() uint64 {
 	return ac.Epoch(key)
 }
 
-func (m *Manager) persistedDeadlinesLocked(now time.Time) (retryNotBefore, rateLimitUntil, providerRetryUntil time.Time) {
+func (m *Manager) saveStateLocked(now time.Time) *persistOp {
+	state := PersistedState{
+		State:      m.state,
+		StatusCode: m.statusCode,
+		Reason:     m.lastError,
+		Generation: m.generation,
+		UpdatedAt:  now.UTC(),
+	}
 	if m.rateLimitUntil.After(now) {
-		rateLimitUntil = m.rateLimitUntil.UTC()
-		retryNotBefore = rateLimitUntil
+		state.RateLimitUntil = m.rateLimitUntil.UTC()
+		state.RetryNotBefore = state.RateLimitUntil
 	}
 	if m.providerRetryUntil.After(now) {
-		providerRetryUntil = m.providerRetryUntil.UTC()
-		if providerRetryUntil.After(retryNotBefore) {
-			retryNotBefore = providerRetryUntil
+		state.ProviderRetryUntil = m.providerRetryUntil.UTC()
+		state.ProviderRetryStatus = m.providerRetryStatus
+		state.ProviderRetryReason = m.providerRetryReason
+		if state.ProviderRetryUntil.After(state.RetryNotBefore) {
+			state.RetryNotBefore = state.ProviderRetryUntil
 		}
 	}
-	return retryNotBefore, rateLimitUntil, providerRetryUntil
+	return m.nextPersistOpLocked(persistOp{backend: m.backend, save: true, state: state})
 }
 
 func (m *Manager) ShouldSkipStartupProbe() bool {
@@ -954,47 +915,7 @@ func (m *Manager) ConfigGeneration() uint64 {
 func (m *Manager) Status() StatusSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.clock.Now()
-	st := m.effectiveStateLocked(now)
-	statusCode := m.statusCode
-	lastErr := m.lastError
-	if m.state == StateThrottled && st == StateDegradedTransient {
-		statusCode = m.providerRetryStatus
-		if statusCode == 0 {
-			statusCode = http.StatusServiceUnavailable
-		}
-		lastErr = m.providerRetryReason
-		if lastErr == "" {
-			lastErr = fmt.Sprintf("HTTP %d transient upstream error", statusCode)
-		}
-	}
-	retryAt := m.retryNotBefore
-	if m.rateLimitUntil.After(now) && m.rateLimitUntil.After(retryAt) {
-		retryAt = m.rateLimitUntil
-	}
-	if m.providerRetryUntil.After(now) && m.providerRetryUntil.After(retryAt) {
-		retryAt = m.providerRetryUntil
-	}
-	if paused, code, reason, retryAfter := m.accounts.Check(m.backend.AccountKey(), now); paused {
-		st = StatePausedOperatorAction
-		statusCode = code
-		lastErr = reason
-		if retryAfter > 0 {
-			if candidate := now.Add(retryAfter); candidate.After(retryAt) {
-				retryAt = candidate
-			}
-		}
-	} else if retryAfter > 0 && st != StatePausedOperatorAction {
-		st = StateThrottled
-		statusCode = http.StatusTooManyRequests
-		lastErr = reason
-		if candidate := now.Add(retryAfter); candidate.After(retryAt) {
-			retryAt = candidate
-		}
-	}
-	if st == StatePausedOperatorAction && !retryAt.After(now) {
-		retryAt = time.Time{}
-	}
+	r := m.effectiveRestrictionLocked(m.clock.Now())
 	maxConsec := 0
 	for _, p := range m.pending400ByShape {
 		if n := len(p.distinctIDs); n > maxConsec {
@@ -1005,31 +926,63 @@ func (m *Manager) Status() StatusSnapshot {
 		Name:            m.name,
 		Backend:         m.backend,
 		Generation:      m.generation,
-		State:           st,
-		StatusCode:      statusCode,
-		LastError:       lastErr,
+		State:           r.state,
+		StatusCode:      r.code,
+		LastError:       r.reason,
 		LastStoreError:  m.lastStoreError,
-		RetryNotBefore:  retryAt,
+		RetryNotBefore:  r.retryAt,
 		Consecutive400s: maxConsec,
 	}
 }
 
 func (m *Manager) effectiveStateLocked(now time.Time) State {
-	if m.state == StatePausedOperatorAction {
-		return StatePausedOperatorAction
+	return m.effectiveRestrictionLocked(now).state
+}
+
+func (m *Manager) effectiveRestrictionLocked(now time.Time) restriction {
+	r := restriction{state: m.state, code: m.statusCode, reason: m.lastError, retryAt: m.retryNotBefore}
+	paused, code, reason, retryAfter := m.accounts.Check(m.backend.AccountKey(), now)
+	if retryAfter > 0 && now.Add(retryAfter).After(r.retryAt) {
+		r.retryAt = now.Add(retryAfter)
 	}
-	if paused, _, _, retryAfter := m.accounts.Check(m.backend.AccountKey(), now); paused {
-		return StatePausedOperatorAction
-	} else if retryAfter > 0 {
-		return StateThrottled
+	if m.rateLimitUntil.After(now) && m.rateLimitUntil.After(r.retryAt) {
+		r.retryAt = m.rateLimitUntil
 	}
-	if m.rateLimitUntil.After(now) {
-		return StateThrottled
+	if m.providerRetryUntil.After(now) && m.providerRetryUntil.After(r.retryAt) {
+		r.retryAt = m.providerRetryUntil
 	}
-	if m.state == StateThrottled && m.providerRetryUntil.After(now) {
-		return StateDegradedTransient
+	if paused {
+		r.state, r.code, r.reason = StatePausedOperatorAction, code, reason
+	} else if r.state != StatePausedOperatorAction && m.inFlightProbe != nil && m.inFlightProbe.gate.state == StatePausedOperatorAction {
+		gate := m.inFlightProbe.gate
+		r.state, r.code, r.reason = gate.state, gate.code, gate.reason
 	}
-	return m.state
+	if r.state == StatePausedOperatorAction {
+		if !r.retryAt.After(now) {
+			r.retryAt = time.Time{}
+		}
+		return r
+	}
+	switch {
+	case retryAfter > 0:
+		r.state, r.code, r.reason = StateThrottled, http.StatusTooManyRequests, reason
+	case m.rateLimitUntil.After(now):
+		r.state, r.code, r.reason = StateThrottled, http.StatusTooManyRequests, m.rateLimitReason
+		if r.reason == "" {
+			r.reason = "HTTP 429 rate limited"
+		}
+	case m.state == StateThrottled && m.providerRetryUntil.After(now):
+		r.state, r.code, r.reason = StateDegradedTransient, m.providerRetryStatus, m.providerRetryReason
+		if r.code == 0 {
+			r.code = http.StatusServiceUnavailable
+		}
+		if r.reason == "" {
+			r.reason = fmt.Sprintf("HTTP %d transient upstream error", r.code)
+		}
+	case m.state == StateHealthy && m.inFlightProbe != nil && m.inFlightProbe.gate.state == StateThrottled:
+		r = m.inFlightProbe.gate
+	}
+	return r
 }
 
 func (m *Manager) Start(ctx context.Context) {
@@ -1145,131 +1098,26 @@ func (m *Manager) Admit(ctx context.Context) (AdmissionEpoch, context.Context, c
 		m.mu.Unlock()
 		return AdmissionEpoch{}, nil, nil, &StateError{Name: m.name, State: StatePausedOperatorAction, Reason: "manager stopped"}
 	}
-	if paused, code, reason, retryAfter := m.accounts.Check(m.backend.AccountKey(), now); paused {
-		m.mu.Unlock()
-		return AdmissionEpoch{}, nil, nil, &StateError{
-			Name:       m.name,
-			State:      StatePausedOperatorAction,
-			StatusCode: code,
-			Reason:     reason,
-		}
-	} else if retryAfter > 0 && m.state != StatePausedOperatorAction {
-		wait := retryAfter
-		if deadline := m.effectiveProviderDeadlineLocked(now); deadline.After(now) {
-			if rem := deadline.Sub(now); rem > wait {
-				wait = rem
-			}
-		}
-		if m.retryNotBefore.After(now) {
-			if rem := m.retryNotBefore.Sub(now); rem > wait {
-				wait = rem
-			}
-		}
-		m.mu.Unlock()
-		return AdmissionEpoch{}, nil, nil, &StateError{
-			Name:       m.name,
-			State:      StateThrottled,
-			StatusCode: http.StatusTooManyRequests,
-			Reason:     reason,
-			RetryAfter: wait,
-		}
-	}
-	switch m.state {
-	case StateHealthy:
-		if m.rateLimitUntil.After(now) {
-			wait := m.rateLimitUntil.Sub(now)
-			if m.providerRetryUntil.After(now) {
-				if rem := m.providerRetryUntil.Sub(now); rem > wait {
-					wait = rem
-				}
-			}
-			reason := m.rateLimitReason
-			if reason == "" {
-				reason = "HTTP 429 rate limited"
-			}
-			m.mu.Unlock()
-			return AdmissionEpoch{}, nil, nil, &StateError{
-				Name:       m.name,
-				State:      StateThrottled,
-				StatusCode: http.StatusTooManyRequests,
-				Reason:     reason,
-				RetryAfter: wait,
-			}
-		}
-		epoch := m.currentAdmissionEpochLocked()
-		genCtx := m.genCtx
-		m.mu.Unlock()
-		runCtx, cancel := mergeCancel(ctx, genCtx)
-		return epoch, runCtx, cancel, nil
-	case StateThrottled:
-		wait := m.retryNotBefore.Sub(now)
-		if m.rateLimitUntil.After(now) {
-			if rem := m.rateLimitUntil.Sub(now); rem > wait {
-				wait = rem
-			}
-		}
-		if m.providerRetryUntil.After(now) {
-			if rem := m.providerRetryUntil.Sub(now); rem > wait {
-				wait = rem
-			}
-		}
-		if wait < 0 {
-			wait = 0
-		}
-		st := StateThrottled
-		code := http.StatusTooManyRequests
-		reason := m.lastError
-		if !m.rateLimitUntil.After(now) && m.providerRetryUntil.After(now) {
-			st = StateDegradedTransient
-			code = m.providerRetryStatus
-			if code == 0 {
-				code = http.StatusServiceUnavailable
-			}
-			reason = m.providerRetryReason
-			if reason == "" {
-				reason = fmt.Sprintf("HTTP %d transient upstream error", code)
-			}
-		}
-		m.mu.Unlock()
-		return AdmissionEpoch{}, nil, nil, &StateError{
-			Name:       m.name,
-			State:      st,
-			StatusCode: code,
-			Reason:     reason,
-			RetryAfter: wait,
-		}
-	case StateDegradedTransient:
+	r := m.effectiveRestrictionLocked(now)
+	if r.state != StateHealthy {
 		var wait time.Duration
-		if m.retryNotBefore.After(now) {
-			wait = m.retryNotBefore.Sub(now)
+		if r.state == StateThrottled || r.state == StateDegradedTransient {
+			wait = max(0, r.retryAt.Sub(now))
 		}
-		if m.providerRetryUntil.After(now) {
-			if rem := m.providerRetryUntil.Sub(now); rem > wait {
-				wait = rem
-			}
-		}
-		code := m.statusCode
-		reason := m.lastError
 		m.mu.Unlock()
 		return AdmissionEpoch{}, nil, nil, &StateError{
 			Name:       m.name,
-			State:      StateDegradedTransient,
-			StatusCode: code,
-			Reason:     reason,
+			State:      r.state,
+			StatusCode: r.code,
+			Reason:     r.reason,
 			RetryAfter: wait,
 		}
-	default:
-		st := m.state
-		code := m.statusCode
-		reason := m.lastError
-		m.mu.Unlock()
-		return AdmissionEpoch{}, nil, nil, &StateError{
-			Name:       m.name,
-			State:      st,
-			StatusCode: code,
-			Reason:     reason,
-		}
 	}
+	epoch := m.currentAdmissionEpochLocked()
+	genCtx := m.genCtx
+	m.mu.Unlock()
+	runCtx, cancel := mergeCancel(ctx, genCtx)
+	return epoch, runCtx, cancel, nil
 }
 
 func (m *Manager) WaitUntilReady(ctx context.Context) error {
@@ -1280,32 +1128,16 @@ func (m *Manager) WaitUntilReady(ctx context.Context) error {
 			return context.Canceled
 		}
 		now := m.clock.Now()
-		st := m.effectiveStateLocked(now)
-		if st == StateHealthy {
+		r := m.effectiveRestrictionLocked(now)
+		if r.state == StateHealthy {
 			m.mu.Unlock()
 			return nil
 		}
 		var timerC <-chan time.Time
 		var timer Timer
-		if st == StateThrottled {
-			wait := m.retryNotBefore.Sub(now)
-			if m.rateLimitUntil.After(now) {
-				if rem := m.rateLimitUntil.Sub(now); rem > wait {
-					wait = rem
-				}
-			}
-			if m.providerRetryUntil.After(now) {
-				if rem := m.providerRetryUntil.Sub(now); rem > wait {
-					wait = rem
-				}
-			}
-			if accRetry := m.accounts.ThrottleRemaining(m.backend.AccountKey(), now); accRetry > wait {
-				wait = accRetry
-			}
-			if wait > 0 {
-				timer = m.clock.NewTimer(wait)
-				timerC = timer.C()
-			}
+		if r.state == StateThrottled && r.retryAt.After(now) {
+			timer = m.clock.NewTimer(r.retryAt.Sub(now))
+			timerC = timer.C()
 		}
 		waitCh := m.stateChanged
 		m.mu.Unlock()
@@ -1896,7 +1728,7 @@ func (m *Manager) probeInternal(ctx context.Context, allowFromPaused bool, expec
 	accKey := m.backend.AccountKey()
 	_, pauseEpoch := m.accounts.PauseEpoch(accKey)
 	stopCtx := m.stopCtx
-	flight := &probeFlight{done: make(chan struct{}), callers: 1}
+	flight := &probeFlight{done: make(chan struct{}), callers: 1, gate: m.effectiveRestrictionLocked(now)}
 	m.inFlightProbe = flight
 	m.activeProbes++
 	m.probeWG.Add(1)
@@ -1930,7 +1762,8 @@ func (m *Manager) probeInternal(ctx context.Context, allowFromPaused bool, expec
 		} else if configGen == m.configGen && m.acceptsFailureGenLocked(gen) {
 			cls := ClassifyProbeError(probeErr)
 			if cls.Class != ErrorClassNone {
-				ev, accountNotify, pOp = m.applyClassificationLocked(cls)
+				cleared := m.accountClearAppliesLocked(doneNow, flight.deferredPauseClear, flight.deferredClearedEpoch, flight.deferredThrottleClear)
+				ev, accountNotify, pOp = m.applyFailureLocked(doneNow, cls, cleared)
 			} else if flight.deferredPauseClear || flight.deferredThrottleClear {
 				ev, pOp, _ = m.applyAccountClearLocked(doneNow, flight.deferredPauseClear, flight.deferredClearedEpoch, flight.deferredThrottleClear)
 			}
@@ -1941,6 +1774,7 @@ func (m *Manager) probeInternal(ctx context.Context, allowFromPaused bool, expec
 	flight.err = probeErr
 	if m.inFlightProbe == flight {
 		m.inFlightProbe = nil
+		m.signalStateLocked()
 	}
 	m.activeProbes--
 	if m.activeProbes == 0 {
@@ -2143,21 +1977,7 @@ func (m *Manager) transitionRecoveredLocked(now time.Time) (*StateChangeEvent, *
 		clear(m.canaryConfirmed)
 		m.signalStateLocked()
 		m.wakeLocked()
-		retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-		pOp := m.nextPersistOpLocked(persistOp{
-			backend: m.backend,
-			save:    true,
-			state: PersistedState{
-				State:              StateDegradedTransient,
-				StatusCode:         m.statusCode,
-				Reason:             m.lastError,
-				RetryNotBefore:     retryNotBefore,
-				RateLimitUntil:     rateLimitUntil,
-				ProviderRetryUntil: providerRetryUntil,
-				Generation:         m.generation,
-				UpdatedAt:          now.UTC(),
-			},
-		})
+		pOp := m.saveStateLocked(now)
 		return &StateChangeEvent{
 			Name:       m.name,
 			Generation: m.generation,
@@ -2195,21 +2015,7 @@ func (m *Manager) transitionThrottledAfterPauseClearLocked(now time.Time) (*Stat
 	clear(m.canaryConfirmed)
 	m.signalStateLocked()
 	m.wakeLocked()
-	retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-	pOp := m.nextPersistOpLocked(persistOp{
-		backend: m.backend,
-		save:    true,
-		state: PersistedState{
-			State:              StateThrottled,
-			StatusCode:         http.StatusTooManyRequests,
-			Reason:             m.lastError,
-			RetryNotBefore:     retryNotBefore,
-			RateLimitUntil:     rateLimitUntil,
-			ProviderRetryUntil: providerRetryUntil,
-			Generation:         m.generation,
-			UpdatedAt:          now.UTC(),
-		},
-	})
+	pOp := m.saveStateLocked(now)
 	return &StateChangeEvent{
 		Name:       m.name,
 		Generation: m.generation,
@@ -2261,22 +2067,8 @@ func (m *Manager) reconcileSuccessfulProbeLocked(now time.Time, res accountRecov
 		m.retryNotBefore = deadline
 		clear(m.pending400ByShape)
 		clear(m.canaryConfirmed)
-		retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
 		m.signalStateLocked()
-		pOp := m.nextPersistOpLocked(persistOp{
-			backend: m.backend,
-			save:    true,
-			state: PersistedState{
-				State:              StatePausedOperatorAction,
-				StatusCode:         m.statusCode,
-				Reason:             m.lastError,
-				RetryNotBefore:     retryNotBefore,
-				RateLimitUntil:     rateLimitUntil,
-				ProviderRetryUntil: providerRetryUntil,
-				Generation:         m.generation,
-				UpdatedAt:          now.UTC(),
-			},
-		})
+		pOp := m.saveStateLocked(now)
 		return nil, pOp
 	}
 	return m.transitionRecoveredLocked(now)
@@ -2318,8 +2110,21 @@ func (m *Manager) transitionHealthyLocked() (*StateChangeEvent, *persistOp) {
 }
 
 func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEvent, func(), *persistOp) {
-	now := m.clock.Now()
+	return m.applyFailureLocked(m.clock.Now(), cls, false)
+}
+
+func (m *Manager) applyFailureLocked(now time.Time, cls Classification, cleared bool) (*StateChangeEvent, func(), *persistOp) {
 	from := m.state
+	keepPause := from == StatePausedOperatorAction && !cleared
+	if cleared {
+		m.pausedAccountEpoch = 0
+		m.pausedLogged = false
+		m.backoffStep = 0
+		if !m.rateLimitUntil.After(now) {
+			m.rateLimitUntil = time.Time{}
+			m.rateLimitReason = ""
+		}
+	}
 	switch cls.Class {
 	case ErrorClassOperatorAction:
 		m.generation++
@@ -2364,21 +2169,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 		} else {
 			m.pausedAccountEpoch = 0
 		}
-		retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-		pOp := m.nextPersistOpLocked(persistOp{
-			backend: m.backend,
-			save:    true,
-			state: PersistedState{
-				State:              StatePausedOperatorAction,
-				StatusCode:         cls.StatusCode,
-				Reason:             cls.Reason,
-				RetryNotBefore:     retryNotBefore,
-				RateLimitUntil:     rateLimitUntil,
-				ProviderRetryUntil: providerRetryUntil,
-				Generation:         m.generation,
-				UpdatedAt:          now.UTC(),
-			},
-		})
+		pOp := m.saveStateLocked(now)
 		if !m.pausedLogged {
 			m.pausedLogged = true
 			m.logger.Error("provider paused pending operator action",
@@ -2414,7 +2205,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 			m.providerRetryStatus = 0
 			m.providerRetryReason = ""
 		}
-		if m.state == StatePausedOperatorAction {
+		if keepPause {
 			delay := m.initialBackoff
 			if cls.HasRetryAfter && cls.RetryAfter > 0 {
 				delay = cls.RetryAfter
@@ -2436,21 +2227,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 				extended = true
 			}
 			if extended {
-				retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-				pOp = m.nextPersistOpLocked(persistOp{
-					backend: m.backend,
-					save:    true,
-					state: PersistedState{
-						State:              StatePausedOperatorAction,
-						StatusCode:         m.statusCode,
-						Reason:             m.lastError,
-						RetryNotBefore:     retryNotBefore,
-						RateLimitUntil:     rateLimitUntil,
-						ProviderRetryUntil: providerRetryUntil,
-						Generation:         m.generation,
-						UpdatedAt:          now.UTC(),
-					},
-				})
+				pOp = m.saveStateLocked(now)
 				m.signalStateLocked()
 			}
 			var accountNotify func()
@@ -2483,21 +2260,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 		if m.accounts != nil && m.backend.AccountKey().Valid() {
 			_, accountNotify = m.accounts.recordThrottle(m.backend.AccountKey(), m.rateLimitUntil)
 		}
-		retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-		pOp := m.nextPersistOpLocked(persistOp{
-			backend: m.backend,
-			save:    true,
-			state: PersistedState{
-				State:              StateThrottled,
-				StatusCode:         http.StatusTooManyRequests,
-				Reason:             cls.Reason,
-				RetryNotBefore:     retryNotBefore,
-				RateLimitUntil:     rateLimitUntil,
-				ProviderRetryUntil: providerRetryUntil,
-				Generation:         m.generation,
-				UpdatedAt:          now.UTC(),
-			},
-		})
+		pOp := m.saveStateLocked(now)
 		m.signalStateLocked()
 		m.wakeLocked()
 		return &StateChangeEvent{
@@ -2532,7 +2295,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 				extendedProvider = true
 			}
 		}
-		if m.state == StatePausedOperatorAction {
+		if keepPause {
 			var pOp *persistOp
 			if accRetry > 0 {
 				if candidate := now.Add(accRetry); candidate.After(m.rateLimitUntil) {
@@ -2550,21 +2313,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 				if deadline.After(m.retryNotBefore) {
 					m.retryNotBefore = deadline
 				}
-				retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-				pOp = m.nextPersistOpLocked(persistOp{
-					backend: m.backend,
-					save:    true,
-					state: PersistedState{
-						State:              StatePausedOperatorAction,
-						StatusCode:         m.statusCode,
-						Reason:             m.lastError,
-						RetryNotBefore:     retryNotBefore,
-						RateLimitUntil:     rateLimitUntil,
-						ProviderRetryUntil: providerRetryUntil,
-						Generation:         m.generation,
-						UpdatedAt:          now.UTC(),
-					},
-				})
+				pOp = m.saveStateLocked(now)
 				m.signalStateLocked()
 			}
 			return nil, nil, pOp
@@ -2586,21 +2335,7 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 				if m.providerRetryUntil.After(m.retryNotBefore) {
 					m.retryNotBefore = m.providerRetryUntil
 				}
-				retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-				pOp = m.nextPersistOpLocked(persistOp{
-					backend: m.backend,
-					save:    true,
-					state: PersistedState{
-						State:              StateThrottled,
-						StatusCode:         http.StatusTooManyRequests,
-						Reason:             m.lastError,
-						RetryNotBefore:     retryNotBefore,
-						RateLimitUntil:     rateLimitUntil,
-						ProviderRetryUntil: providerRetryUntil,
-						Generation:         m.generation,
-						UpdatedAt:          now.UTC(),
-					},
-				})
+				pOp = m.saveStateLocked(now)
 				m.signalStateLocked()
 				m.wakeLocked()
 			}
@@ -2629,22 +2364,8 @@ func (m *Manager) applyClassificationLocked(cls Classification) (*StateChangeEve
 		}
 		var pOp *persistOp
 		if m.providerRetryUntil.After(now) {
-			retryNotBefore, rateLimitUntil, providerRetryUntil := m.persistedDeadlinesLocked(now)
-			pOp = m.nextPersistOpLocked(persistOp{
-				backend: m.backend,
-				save:    true,
-				state: PersistedState{
-					State:              StateDegradedTransient,
-					StatusCode:         m.statusCode,
-					Reason:             m.lastError,
-					RetryNotBefore:     retryNotBefore,
-					RateLimitUntil:     rateLimitUntil,
-					ProviderRetryUntil: providerRetryUntil,
-					Generation:         m.generation,
-					UpdatedAt:          now.UTC(),
-				},
-			})
-		} else if from == StateThrottled || hadProviderRetry {
+			pOp = m.saveStateLocked(now)
+		} else if cleared || from == StateThrottled || hadProviderRetry {
 			pOp = m.nextPersistOpLocked(persistOp{backend: m.backend, delete: true})
 		}
 		m.signalStateLocked()

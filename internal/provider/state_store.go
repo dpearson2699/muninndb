@@ -12,14 +12,16 @@ import (
 )
 
 type PersistedState struct {
-	State              State     `json:"state"`
-	StatusCode         int       `json:"status_code,omitempty"`
-	Reason             string    `json:"reason,omitempty"`
-	RetryNotBefore     time.Time `json:"retry_not_before,omitempty"`
-	RateLimitUntil     time.Time `json:"rate_limit_until,omitempty"`
-	ProviderRetryUntil time.Time `json:"provider_retry_until,omitempty"`
-	Generation         uint64    `json:"generation,omitempty"`
-	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+	State               State     `json:"state"`
+	StatusCode          int       `json:"status_code,omitempty"`
+	Reason              string    `json:"reason,omitempty"`
+	RetryNotBefore      time.Time `json:"retry_not_before,omitempty"`
+	RateLimitUntil      time.Time `json:"rate_limit_until,omitempty"`
+	ProviderRetryUntil  time.Time `json:"provider_retry_until,omitempty"`
+	ProviderRetryStatus int       `json:"provider_retry_status,omitempty"`
+	ProviderRetryReason string    `json:"provider_retry_reason,omitempty"`
+	Generation          uint64    `json:"generation,omitempty"`
+	UpdatedAt           time.Time `json:"updated_at,omitempty"`
 }
 
 type StateStore interface {

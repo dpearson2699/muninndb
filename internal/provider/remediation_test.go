@@ -3,12 +3,14 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -2238,8 +2240,7 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 		releaseAProbe := make(chan struct{})
 		var releaseOnce sync.Once
 		releaseA := func() { releaseOnce.Do(func() { close(releaseAProbe) }) }
-		bProbeDone := make(chan struct{}, 4)
-		var aProbeCalls, bProbeCalls atomic.Int32
+		var aProbeCalls atomic.Int32
 
 		mgrA := NewManager(ManagerConfig{
 			Name:           "enrich-openai",
@@ -2275,10 +2276,13 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 			StateStore:     store,
 			InitialBackoff: time.Second,
 			MaxBackoff:     2 * time.Minute,
-			Probe: func(context.Context) error {
-				bProbeCalls.Add(1)
-				bProbeDone <- struct{}{}
-				return nil
+			Probe: func(ctx context.Context) error {
+				select {
+				case <-aProbeEntered:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			},
 		})
 		defer mgrA.Stop()
@@ -2323,6 +2327,9 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 			t.Fatalf("active timers = %d, want 2", clk.ActiveTimerCount())
 		}
 
+		cleared := make(chan struct{})
+		unsubscribe := accounts.Register(backendA.AccountKey(), func() { close(cleared) })
+		defer unsubscribe()
 		bCycleBefore := mgrB.SupervisorCycle()
 		aCycleBefore := mgrA.SupervisorCycle()
 		clk.Advance(time.Minute)
@@ -2333,9 +2340,10 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 			t.Fatal("timed out waiting for mgrA scheduled probe to start")
 		}
 		select {
-		case <-bProbeDone:
+		case <-cleared:
+			unsubscribe()
 		case <-waitCtx.Done():
-			t.Fatal("timed out waiting for mgrB scheduled probe to run")
+			t.Fatal("timed out waiting for mgrB to clear the throttle")
 		}
 		if err := mgrB.WaitSupervisorCycle(waitCtx, bCycleBefore+1); err != nil {
 			t.Fatalf("wait mgrB recovery cycle: %v", err)
@@ -3073,5 +3081,309 @@ func TestManager_Expired429Recovery503WithRetryAfterTransitionsToDegraded503(t *
 		t.Fatalf("reconstructed B Admit = %v, want nil", err)
 	} else {
 		cancelB()
+	}
+}
+
+func sharedProviderConfigs(clk Clock, store StateStore) (ManagerConfig, ManagerConfig) {
+	a := ManagerConfig{
+		Backend:      BackendID{Endpoint: "https://provider.example", CredentialRef: CredentialRef("test"), Model: "model-a", Purpose: "enrich"},
+		InitialState: StateHealthy,
+		Clock:        clk,
+		Accounts:     NewAccountCoordinator(),
+		StateStore:   store,
+	}
+	b := a
+	b.Backend.Model, b.Backend.Purpose = "model-b", "embed"
+	return a, b
+}
+
+func TestManager_DeferredPauseClearWithProbeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		code         int
+		delay        time.Duration
+		newPause     bool
+		wantA, wantB State
+	}{
+		{"transient", 503, time.Hour, false, StateDegradedTransient, StateHealthy},
+		{"throttle", 429, time.Hour, false, StateThrottled, StateThrottled},
+		{"local backoff", 503, 0, false, StateDegradedTransient, StateHealthy},
+		{"superseding pause", 503, time.Hour, true, StatePausedOperatorAction, StatePausedOperatorAction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := pebble.Open("pause", &pebble.Options{FS: vfs.NewMem()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store := NewPebbleStateStore(db)
+			clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
+			cfgA, cfgB := sharedProviderConfigs(clk, store)
+			b := NewManager(cfgB)
+			defer b.Stop()
+			failure := &stubHTTPStatusErr{status: tc.code, retryAfter: tc.delay, hasRetryAfter: tc.delay > 0}
+			pause := &stubHTTPStatusErr{status: 402}
+			firstProbe := true
+			cfgA.Probe = func(ctx context.Context) error {
+				if !firstProbe {
+					return nil
+				}
+				firstProbe = false
+				if err := b.Retry(ctx); err != nil {
+					t.Errorf("sibling retry: %v", err)
+				}
+				if tc.newPause {
+					b.ObserveItemError(ctx, b.AdmissionEpoch(), "new", pause)
+				}
+				return failure
+			}
+			a := NewManager(cfgA)
+			defer a.Stop()
+			epoch, _, cancel, err := a.Admit(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			a.ObserveItemError(t.Context(), epoch, "original", pause)
+			var events []StateChangeEvent
+			a.AddStateListener(func(ev StateChangeEvent) { events = append(events, ev) })
+			if err := a.Retry(t.Context()); err != failure {
+				t.Fatalf("retry: %v", err)
+			}
+			wantCode := tc.code
+			if tc.newPause {
+				wantCode = 402
+			}
+			if snap := a.Status(); snap.State != tc.wantA || snap.StatusCode != wantCode || b.State() != tc.wantB {
+				t.Errorf("after retry A=%+v B=%+v", snap, b.Status())
+			}
+			if !tc.newPause && (len(events) != 1 || events[0].From != StatePausedOperatorAction || events[0].To != tc.wantA) {
+				t.Errorf("expected one transition from paused to %v, got %+v", tc.wantA, events)
+			}
+			saved, ok, err := store.Load(cfgA.Backend)
+			if err != nil || ok != (tc.delay > 0) || ok && (saved.State != tc.wantA || saved.StatusCode != wantCode || saved.RetryNotBefore.Sub(clk.Now()) != tc.delay) {
+				t.Errorf("persisted A=%+v ok=%v err=%v", saved, ok, err)
+			}
+			clk.Advance(time.Hour)
+			restartA, restartB := sharedProviderConfigs(clk, store)
+			for _, cfg := range []ManagerConfig{restartA, restartB} {
+				m := NewManager(cfg)
+				defer m.Stop()
+				if tc.newPause {
+					if m.Status().StatusCode != 402 {
+						t.Errorf("new pause lost: %+v", m.Status())
+					}
+				} else if m.State() != StateHealthy {
+					t.Errorf("expired restriction restored: %+v", m.Status())
+				}
+			}
+			if !tc.newPause {
+				ctx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancelWait()
+				a.Start(ctx)
+				if err := a.WaitUntilReady(ctx); err != nil {
+					t.Fatalf("automatic recovery at expiry: %v, status=%+v", err, a.Status())
+				}
+			}
+		})
+	}
+}
+
+func TestManager_SharedPauseGatesRecoveryProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result error
+		want   State
+	}{
+		{"success", nil, StateHealthy},
+		{"canceled", context.Canceled, StateHealthy},
+		{"paused", &stubHTTPStatusErr{status: 402}, StatePausedOperatorAction},
+		{"throttled", &stubHTTPStatusErr{status: 429, retryAfter: time.Hour, hasRetryAfter: true}, StateThrottled},
+		{"degraded", &stubHTTPStatusErr{status: 503, retryAfter: time.Hour, hasRetryAfter: true}, StateDegradedTransient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfgA, cfgB := sharedProviderConfigs(SystemClock(), nil)
+				b := NewManager(cfgB)
+				defer b.Stop()
+				b.ObserveItemError(t.Context(), b.AdmissionEpoch(), "billing", &stubHTTPStatusErr{status: 402})
+				var a *Manager
+				unsubscribe := cfgA.Accounts.Register(cfgA.Backend.AccountKey(), func() {
+					if _, _, cancel, err := a.Admit(t.Context()); err == nil {
+						cancel()
+						t.Error("A admitted before its clear callback")
+					}
+				})
+				defer unsubscribe()
+				release := make(chan struct{})
+				cfgA.Probe = func(ctx context.Context) error {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-release:
+						return tc.result
+					}
+				}
+				a = NewManager(cfgA)
+				defer a.Stop()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- a.Retry(ctx) }()
+				synctest.Wait()
+				if err := b.Retry(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				unsubscribe()
+				if _, _, end, err := b.Admit(t.Context()); err != nil {
+					t.Fatal(err)
+				} else {
+					end()
+				}
+				if snap := a.Status(); snap.State != StatePausedOperatorAction || snap.StatusCode != 402 || snap.LastError == "" {
+					t.Errorf("held probe status: %+v", snap)
+				}
+				ready := make(chan error, 2)
+				for range cap(ready) {
+					go func() { ready <- a.WaitUntilReady(t.Context()) }()
+				}
+				synctest.Wait()
+				if len(ready) != 0 {
+					t.Error("waiters returned before probe completion")
+				}
+				admitted := 0
+				for range 1000 {
+					_, _, end, err := a.Admit(t.Context())
+					var se *StateError
+					if err == nil {
+						admitted++
+						end()
+					} else if !errors.As(err, &se) || se.State != StatePausedOperatorAction || se.StatusCode != 402 {
+						t.Fatalf("held probe Admit: %v", err)
+					}
+				}
+				if admitted != 0 {
+					t.Errorf("admitted %d/1000 during probe", admitted)
+				}
+				if tc.result == context.Canceled {
+					cancel()
+				} else {
+					close(release)
+				}
+				synctest.Wait()
+				if err := <-done; err != tc.result || a.State() != tc.want {
+					t.Fatalf("retry=%v status=%+v", err, a.Status())
+				}
+				if tc.want == StateHealthy {
+					if len(ready) != cap(ready) {
+						t.Fatal("waiters still blocked")
+					}
+					for range cap(ready) {
+						if err := <-ready; err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if len(ready) != 0 {
+					t.Error("waiters returned after failure")
+				}
+			})
+		})
+	}
+}
+
+func TestManager_RestartRestoresMaskedTransient(t *testing.T) {
+	for _, code := range []int{502, 504} {
+		for _, mask := range []int{429, 402} {
+			for _, first := range []bool{false, true} {
+				for _, offset := range []time.Duration{0, time.Minute} {
+					name := fmt.Sprintf("%d/mask%d/transientFirst=%t/restartAt=%v", code, mask, first, offset)
+					t.Run(name, func(t *testing.T) {
+						checkMaskedTransientRestart(t, code, mask, first, offset)
+					})
+				}
+			}
+		}
+	}
+}
+
+func checkMaskedTransientRestart(t *testing.T, code, mask int, first bool, offset time.Duration) {
+	t.Helper()
+	db, err := pebble.Open("transient", &pebble.Options{FS: vfs.NewMem()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := NewPebbleStateStore(db)
+	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
+	cfg, _ := sharedProviderConfigs(clk, store)
+	m := NewManager(cfg)
+	defer m.Stop()
+	failures := []*stubHTTPStatusErr{
+		{status: mask, retryAfter: time.Minute, hasRetryAfter: mask == 429},
+		{provider: "upstream", status: code, retryAfter: time.Hour, hasRetryAfter: true},
+	}
+	if first {
+		failures[0], failures[1] = failures[1], failures[0]
+	}
+	var epochs [2]AdmissionEpoch
+	for i := range epochs {
+		epoch, _, cancel, err := m.Admit(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		epochs[i] = epoch
+	}
+	for i, failure := range failures {
+		m.ObserveItemError(t.Context(), epochs[i], fmt.Sprint(i), failure)
+	}
+	at := newFakeClock(clk.Now().Add(offset))
+	cfgA, cfgB := sharedProviderConfigs(at, store)
+	a, b := NewManager(cfgA), NewManager(cfgB)
+	defer a.Stop()
+	defer b.Stop()
+	at.Advance(time.Minute - offset)
+	if mask == 402 {
+		if b.Status().StatusCode != 402 {
+			t.Fatal("missing shared pause")
+		}
+		if err := b.Retry(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reason := fmt.Sprintf("upstream HTTP %d", code)
+	if s := a.Status(); s.State != StateDegradedTransient || s.StatusCode != code || s.LastError != reason || s.RetryNotBefore.Sub(at.Now()) != 59*time.Minute {
+		t.Errorf("reconstructed status: %+v", s)
+	}
+	_, _, _, admitErr := a.Admit(t.Context())
+	for _, err := range []error{admitErr, a.Retry(t.Context())} {
+		var se *StateError
+		if !errors.As(err, &se) || se.State != StateDegradedTransient || se.StatusCode != code || se.Reason != reason || se.RetryAfter != 59*time.Minute {
+			t.Errorf("reconstructed restriction: %+v", se)
+		}
+	}
+	if _, _, end, err := b.Admit(t.Context()); err != nil {
+		t.Fatal(err)
+	} else {
+		end()
+	}
+}
+
+func TestManager_RestartLegacyMaskedRetry(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 7, 21, 12, 1, 0, 0, time.UTC))
+	store := NewMemoryStateStore()
+	cfg, _ := sharedProviderConfigs(clk, store)
+	deadline := clk.Now().Add(59 * time.Minute)
+	err := store.Save(cfg.Backend, PersistedState{
+		State: StateThrottled, StatusCode: 429, RateLimitUntil: clk.Now(),
+		ProviderRetryUntil: deadline, RetryNotBefore: deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(cfg)
+	defer m.Stop()
+	if s := m.Status(); s.State != StateDegradedTransient || s.StatusCode != 503 || s.LastError != "HTTP 503 transient upstream error" || !s.RetryNotBefore.Equal(deadline) {
+		t.Fatalf("legacy transient fallback: %+v", s)
 	}
 }
