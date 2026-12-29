@@ -272,3 +272,34 @@ func TestRestoreAfterGraphRebuild(t *testing.T) {
 	require.Len(t, result.Live, 2)
 	require.Equal(t, id, result.Live[0].ID)
 }
+
+func TestTrashedVectorCannotDisplaceSupersededShadow(t *testing.T) {
+	for _, n := range []int{2, 1025} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			c := config()
+			r := openRuntime(t, c)
+			g := vault(t, r, c, "shadows")
+			space := register(t, r, g, model(2))
+			q := []float32{1, 0}
+			trash := remember(t, r, c, g, space, 0, q)
+			old := remember(t, r, c, g, space, 1, []float32{0.95, 0.31})
+			remove, err := storage.PrepareSoftDelete(trash, nil)
+			require.NoError(t, err)
+			submit(t, r, g, remove)
+			evolve, err := storage.PrepareEvolve(storage.EvolveInput{TargetID: old, NewConcept: "updated", NewContent: "revision"}, c.Storage.Clock)
+			require.NoError(t, err)
+			submit(t, r, g, evolve)
+			for i := range n {
+				theta := 0.4 + float64(i)*math.Pi/float64(n)
+				remember(t, r, c, g, space, i+2, []float32{float32(math.Cos(theta)), float32(math.Sin(theta))})
+			}
+			require.NoError(t, r.HNSW.Rebuild(t.Context(), g, space))
+			result, err := r.HNSW.Search(t.Context(), g, space, q, 1, 1)
+			require.NoError(t, err)
+			require.Equal(t, n == 2, result.Stats.ExactScan)
+			require.Len(t, result.Live, 1)
+			require.Len(t, result.Shadows, 1)
+			require.Equal(t, old, result.Shadows[0].ID)
+		})
+	}
+}

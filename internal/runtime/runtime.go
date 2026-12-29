@@ -203,11 +203,16 @@ func (r *Runtime) shutdown() {
 		wg.Go(m.Stop)
 	}
 	if r.Replication != nil {
-		wg.Go(r.Replication.stop)
+		if stop := r.Replication.journal.config.Stop; stop != nil {
+			wg.Go(stop)
+		}
 	}
 	wg.Wait()
 	ctx := context.Background()
 	_, err := r.WaitIdle(ctx, r.tracker.LatestTicket())
+	if r.Replication != nil {
+		r.Replication.journal.stopped.Store(true)
+	}
 	r.HNSW.invalidate(nil)
 	r.closeErr = errors.Join(err, r.metadata.Close(), r.store.Close(), r.store.WaitDBClosed(ctx))
 }

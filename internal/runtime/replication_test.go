@@ -3,9 +3,13 @@ package runtime_test
 import (
 	"bytes"
 	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/index/hnsw"
 	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/replication"
@@ -55,6 +59,10 @@ func connect(t *testing.T, n *network, id string) {
 }
 
 func cluster(t *testing.T) (*network, map[string]rt.Config, *policy.ManualClock) {
+	return configuredCluster(t, func(string, *rt.Config) {})
+}
+
+func configuredCluster(t *testing.T, configure func(string, *rt.Config)) (*network, map[string]rt.Config, *policy.ManualClock) {
 	n := &network{nodes: map[string]*rt.Runtime{}}
 	configs := map[string]rt.Config{}
 	clock := policy.NewManualClock(1700000000000000000)
@@ -69,6 +77,7 @@ func cluster(t *testing.T) (*network, map[string]rt.Config, *policy.ManualClock)
 		cfg.Storage.Clock = clock
 		cfg.Storage.SnapshotAuth = auth
 		cfg.Cluster = &rt.ClusterConfig{Node: replication.Config{Policy: p, ID: id, Secret: secret}, Transport: transport{id, n}, Wait: func(ctx context.Context, d time.Duration) error { clock.Advance(d); return ctx.Err() }}
+		configure(id, &cfg)
 		configs[id] = cfg
 		n.nodes[id] = openRuntime(t, cfg)
 		connect(t, n, id)
@@ -147,4 +156,171 @@ func TestDeposedLeaderHaltPersists(t *testing.T) {
 	require.True(t, state.Halted)
 	require.Equal(t, 503, status)
 	require.ErrorIs(t, a.Replication.Promote(ctx, 3), replication.ErrFenced)
+}
+
+type syncBarrier struct {
+	vfs.FS
+	remaining atomic.Int32
+	reached   chan struct{}
+	stopped   chan struct{}
+	ctx       context.Context
+}
+
+func (b *syncBarrier) Create(name string) (vfs.File, error) {
+	f, err := b.FS.Create(name)
+	if err != nil || !strings.HasPrefix(name, "primary/") || !strings.HasSuffix(name, ".log") {
+		return f, err
+	}
+	return &barrierFile{f, b}, nil
+}
+
+type barrierFile struct {
+	vfs.File
+	barrier *syncBarrier
+}
+
+func (f *barrierFile) SyncData() error {
+	if err := f.File.SyncData(); err != nil {
+		return err
+	}
+	return f.barrier.pause()
+}
+
+type installBarrier struct {
+	storage.SnapshotAuthenticator
+	barrier *syncBarrier
+}
+
+func (a installBarrier) VerifyManifest(m storage.SnapshotManifest) error {
+	if err := a.SnapshotAuthenticator.VerifyManifest(m); err != nil {
+		return err
+	}
+	return a.barrier.pause()
+}
+
+func (b *syncBarrier) pause() error {
+	if b.remaining.Add(-1) == 0 {
+		close(b.reached)
+		select {
+		case <-b.stopped:
+		case <-b.ctx.Done():
+			return b.ctx.Err()
+		}
+	}
+	return nil
+}
+
+func TestCloseDrainsReplicatedCommit(t *testing.T) {
+	for _, path := range []string{"leader", "apply", "snapshot"} {
+		t.Run(path, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			target := "b"
+			if path == "leader" {
+				target = "a"
+			}
+			barrier := &syncBarrier{FS: vfs.NewMem(), reached: make(chan struct{}), stopped: make(chan struct{}), ctx: ctx}
+			install := func(c *rt.Config) {
+				if path == "snapshot" {
+					c.Storage.FS = barrier.FS
+					c.Storage.SnapshotAuth = installBarrier{c.Storage.SnapshotAuth, barrier}
+				} else {
+					c.Storage.FS = barrier
+				}
+				c.Cluster.Stop = func() { close(barrier.stopped) }
+			}
+			n, configs, clock := configuredCluster(t, func(id string, c *rt.Config) {
+				if id == target && path != "snapshot" {
+					install(c)
+				}
+			})
+			a := n.nodes["a"]
+			require.NoError(t, a.Replication.Promote(ctx, 1))
+			g := vault(t, a, configs["a"], "replicated")
+			cfg := configs[target]
+			if path != "leader" {
+				require.NoError(t, n.nodes[target].Replication.CatchUp(ctx, "a"))
+			}
+			if path == "snapshot" {
+				require.NoError(t, n.nodes["c"].Replication.CatchUp(ctx, "a"))
+				clock.Advance(replication.MaxAge + time.Second)
+				require.NoError(t, a.Replication.Promote(ctx, 2))
+				require.NoError(t, a.Replication.Prune(ctx))
+				require.NoError(t, n.nodes[target].Close(ctx))
+				install(&cfg)
+				n.nodes[target] = openRuntime(t, cfg)
+				connect(t, n, target)
+			}
+			r := n.nodes[target]
+			cmd, err := storage.PrepareRemember(storage.RememberInput{Concept: "commit", Content: "survives shutdown"}, clock)
+			require.NoError(t, err)
+			if path != "leader" {
+				submit(t, a, g, cmd)
+			}
+			switch path {
+			case "leader":
+				barrier.remaining.Store(2)
+			case "apply":
+				barrier.remaining.Store(1)
+			case "snapshot":
+				barrier.remaining.Store(3)
+			}
+			done := make(chan error, 1)
+			go func() {
+				if path == "leader" {
+					_, err := a.Submit(ctx, g, cmd)
+					done <- err
+				} else {
+					done <- r.Replication.CatchUp(ctx, "a")
+				}
+			}()
+			select {
+			case <-barrier.reached:
+			case err := <-done:
+				t.Fatalf("commit exited before commit barrier: %v", err)
+			case <-ctx.Done():
+				t.Fatalf("commit barrier timed out: %v (commit returned %v)", ctx.Err(), <-done)
+			}
+			require.NoError(t, r.Close(ctx))
+			commitErr := <-done
+			cfg.Cluster.Stop = nil
+			reopened := openRuntime(t, cfg)
+			require.NoError(t, commitErr)
+			state, _ := reopened.Replication.Status()
+			require.Equal(t, uint64(2), state.Head.Seq)
+			require.Equal(t, path == "snapshot", n.snapshots == 1)
+			v, err := reopened.Pin(ctx, g)
+			require.NoError(t, err)
+			defer v.Close()
+			stats, err := v.Stats()
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), stats.Total)
+		})
+	}
+}
+
+func TestFollowerClearReleasesGraphBudget(t *testing.T) {
+	ctx := t.Context()
+	n, configs, clock := configuredCluster(t, func(id string, c *rt.Config) {
+		if id == "b" {
+			c.GraphBudget = hnsw.NewMemoryBudget(100)
+		}
+	})
+	a, b := n.nodes["a"], n.nodes["b"]
+	require.NoError(t, a.Replication.Promote(ctx, 1))
+	cfg := configs["a"]
+	alpha, beta := vault(t, a, cfg, "alpha"), vault(t, a, cfg, "beta")
+	space := register(t, a, alpha, model(2))
+	register(t, a, beta, model(2))
+	for _, g := range []policy.Grant{alpha, beta} {
+		remember(t, a, cfg, g, space, 1, []float32{1, 0})
+	}
+	require.NoError(t, b.Replication.CatchUp(ctx, "a"))
+	require.NoError(t, b.HNSW.Rebuild(ctx, alpha, space))
+	require.ErrorIs(t, b.HNSW.Rebuild(ctx, beta, space), hnsw.ErrMemoryBudget)
+	submit(t, a, alpha, storage.PrepareClearVault(clock))
+	require.NoError(t, b.Replication.CatchUp(ctx, "a"))
+	require.Zero(t, n.snapshots)
+	require.Zero(t, configs["b"].GraphBudget.ResidentBytes())
+	require.NoError(t, b.HNSW.Rebuild(ctx, beta, space))
 }

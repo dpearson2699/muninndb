@@ -41,7 +41,7 @@ type ReplicationAdapter struct {
 type replicaJournal struct {
 	pebbleMetadata
 	store            replicaStore
-	invalidateGraphs func()
+	invalidateGraphs func(*prefix.Scope)
 	opts             storage.Options
 	config           ClusterConfig
 	lease            atomic.Pointer[storage.RoleFence]
@@ -58,20 +58,12 @@ func newReplication(r *Runtime, c ClusterConfig, opts storage.Options) (*Replica
 		return nil, replication.ErrPosition
 	}
 	c.Node.HistoryID = history
-	j := &replicaJournal{pebbleMetadata: pebbleMetadata{r.metadata}, store: r.store, opts: opts, config: c, invalidateGraphs: func() { r.HNSW.invalidate(nil) }}
+	j := &replicaJournal{pebbleMetadata: pebbleMetadata{r.metadata}, store: r.store, opts: opts, config: c, invalidateGraphs: r.HNSW.invalidate}
 	n, err := replication.New(c.Node, j, j, j, j, j)
 	if err != nil {
 		return nil, err
 	}
 	return &ReplicationAdapter{runtime: r, node: n, journal: j, writes: make(chan struct{}, 1)}, nil
-}
-
-func (a *ReplicationAdapter) stop() {
-	j := a.journal
-	j.stopped.Store(true)
-	if j.config.Stop != nil {
-		j.config.Stop()
-	}
 }
 
 func (j *replicaJournal) Mono() time.Duration { return time.Duration(j.opts.Clock.MonotonicNano()) }
@@ -263,6 +255,17 @@ func (j *replicaJournal) Prepare(ctx context.Context, e replication.Entry, s rep
 		}
 		if _, err := j.store.Apply(ctx, peer, entry); err != nil {
 			return nil, err
+		}
+		for _, op := range entry.Ops {
+			if op.Kind != codec.ReplOpDeleteRange || op.Key[0] != prefix.VaultAuthoritative {
+				continue
+			}
+			scope, err := prefix.DecodeScope(op.Key[1:])
+			if err != nil {
+				j.invalidateGraphs(nil)
+				break
+			}
+			j.invalidateGraphs(&scope)
 		}
 	}
 	pos, err := j.position()

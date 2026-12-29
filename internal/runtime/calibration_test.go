@@ -304,6 +304,9 @@ func TestCalibrationManagerDenialsAndReload(t *testing.T) {
 			var failure *provider.StateError
 			require.ErrorAs(t, <-done, &failure)
 			require.Equal(t, int(status), failure.StatusCode)
+			floor, err := r.Calibration.Floor(t.Context(), g, model(2), calibration.Policy{})
+			require.NoError(t, err)
+			require.Equal(t, calibration.Unavailable, floor.Status)
 		})
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -326,4 +329,92 @@ func TestCalibrationManagerDenialsAndReload(t *testing.T) {
 	floor, err := r.Calibration.Floor(ctx, g, model(2), calibration.Policy{})
 	require.NoError(t, err)
 	require.Equal(t, calibration.NoModelBaseline, floor.Basis)
+}
+
+func TestCalibrationSurvivesConcurrentWrite(t *testing.T) {
+	for _, name := range []string{"alpha", "beta"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cfg := config()
+			probes(t, &cfg, nil, nil)
+			s := model(2)
+			id, err := s.ID()
+			require.NoError(t, err)
+			started, resume := make(chan struct{}), make(chan struct{})
+			backend := cfg.Providers[id]
+			queries := backend.Queries
+			backend.Queries = func(ctx context.Context, texts []string) ([][]float32, error) {
+				close(started)
+				select {
+				case <-resume:
+					return queries(ctx, texts)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			cfg.Providers[id] = backend
+			r := openRuntime(t, cfg)
+			alpha := vault(t, r, cfg, "alpha")
+			space := register(t, r, alpha, s)
+			dest := alpha
+			if name == "beta" {
+				dest = vault(t, r, cfg, name)
+				register(t, r, dest, s)
+			}
+			for i := range 64 {
+				remember(t, r, cfg, alpha, space, i, []float32{5, 0})
+			}
+			p := calibration.Policy{}
+			_, done, err := r.Calibration.Schedule(ctx, alpha, s, p)
+			require.NoError(t, err)
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("probe exited before queries: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			cmd, err := storage.PrepareRemember(storage.RememberInput{Concept: "concurrent", Content: "new observation", SpaceID: space, Embedding: []float32{5, 0}}, cfg.Storage.Clock)
+			require.NoError(t, err)
+			_, err = r.Submit(ctx, dest, cmd)
+			require.NoError(t, err)
+			close(resume)
+			require.NoError(t, <-done)
+			floor, err := r.Calibration.Floor(ctx, alpha, s, p)
+			require.NoError(t, err)
+			require.Equal(t, calibration.VaultCalibrated, floor.Basis)
+		})
+	}
+}
+
+func TestCalibrationFloorStatus(t *testing.T) {
+	cfg := config()
+	manager := probes(t, &cfg, nil, nil)
+	r := openRuntime(t, cfg)
+	g := vault(t, r, cfg, "cold")
+	s := model(2)
+	space := register(t, r, g, s)
+	check := func(space spaces.SpaceSpec, p calibration.Policy, want calibration.Status) {
+		t.Helper()
+		floor, err := r.Calibration.Floor(t.Context(), g, space, p)
+		require.NoError(t, err)
+		require.Equal(t, calibration.NoModelBaseline, floor.Basis)
+		if floor.Status != want {
+			t.Errorf("got status %q, want %q", floor.Status, want)
+		}
+	}
+	disabled := false
+	optOut := calibration.Policy{ModelCorpusPriorEnabled: &disabled}
+	check(s, optOut, calibration.Disabled)
+	check(s, calibration.Policy{}, calibration.Pending)
+	check(model(4), calibration.Policy{}, calibration.Unavailable)
+	for i := range 63 {
+		remember(t, r, cfg, g, space, i, []float32{5, 0})
+	}
+	check(s, optOut, calibration.Disabled)
+	remember(t, r, cfg, g, space, 63, []float32{5, 0})
+	check(s, optOut, calibration.Pending)
+	manager.Stop()
+	check(s, calibration.Policy{}, calibration.Unavailable)
 }

@@ -203,7 +203,7 @@ func (s *snapshotStage) InstallSync(state replication.State, floor replication.P
 	if err := j.store.InstallSnapshot(s.ctx, peer, s.snapshot); err != nil {
 		return err
 	}
-	j.invalidateGraphs()
+	j.invalidateGraphs(nil)
 	return j.write(func(b *pebble.Batch) error {
 		if err := b.DeleteRange(replication.EntryKey(0), replication.ProofKey(0), nil); err != nil {
 			return err

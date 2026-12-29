@@ -233,7 +233,7 @@ func (b *HNSWBridge) Search(ctx context.Context, g policy.Grant, space [32]byte,
 		var readErr error
 		omitted := make(map[[16]byte]bool)
 		retired := func(id [16]byte) bool {
-			if changed[id] || readErr != nil {
+			if changed[id] || omitted[id] || readErr != nil {
 				return true
 			}
 			var h *codec.HeaderV2
@@ -247,21 +247,30 @@ func (b *HNSWBridge) Search(ctx context.Context, g policy.Grant, space [32]byte,
 			retired, readErr = v.Memories().IsRetired(id)
 			return retired
 		}
-		live, shadow, stats, err := gen.graph.SearchLive(ctx, q, k, 0, retired, shadows+len(changed))
-		if readErr != nil {
-			return result, readErr
-		}
-		if err != nil {
-			return result, err
-		}
-		result.Stats = stats
-		for _, hit := range live {
-			result.Live = append(result.Live, storage.ScoredID(hit))
-		}
-		for _, hit := range shadow {
-			if !changed[hit.ID] && !omitted[hit.ID] {
+		budget := shadows
+		for {
+			live, shadow, stats, err := gen.graph.SearchLive(ctx, q, k, 0, retired, budget)
+			if readErr != nil {
+				return result, readErr
+			}
+			if err != nil {
+				return result, err
+			}
+			kept := slices.DeleteFunc(shadow, func(hit hnsw.ScoredID) bool {
+				return changed[hit.ID] || omitted[hit.ID]
+			})
+			if budget == shadows && len(kept) < shadows && stats.RetiredSeen > budget {
+				budget = min(stats.RetiredSeen, shadows+len(changed)+len(omitted))
+				continue
+			}
+			result.Stats = stats
+			for _, hit := range live {
+				result.Live = append(result.Live, storage.ScoredID(hit))
+			}
+			for _, hit := range kept {
 				result.Shadows = append(result.Shadows, storage.ScoredID(hit))
 			}
+			break
 		}
 		result.Overlay = len(changed)
 	}

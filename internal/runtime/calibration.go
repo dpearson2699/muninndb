@@ -137,14 +137,15 @@ func (a *CalibrationAdapter) EmbedPassages(ctx context.Context, p calibration.Pr
 }
 
 type calibrationRequest struct {
+	view   storage.View
 	grant  policy.Grant
 	space  [32]byte
 	policy calibration.Policy
 }
 type calibrationKey struct{}
 
-func (a *CalibrationAdapter) target(v storage.View, g policy.Grant, p calibration.Profile) calibration.Target {
-	t := calibration.Target{Vault: vaultKey(scopeOf(g)), Profile: p, SampleRev: v.Stamp().Seq}
+func (a *CalibrationAdapter) target(g policy.Grant, p calibration.Profile, revision uint64) calibration.Target {
+	t := calibration.Target{Vault: vaultKey(scopeOf(g)), Profile: p, SampleRev: revision}
 	if m := a.backends[p.SpaceID].Manager; m != nil {
 		t.ProviderGen = m.ConfigGeneration()
 	}
@@ -158,51 +159,67 @@ func (a *CalibrationAdapter) Heads(ctx context.Context, t calibration.Target) it
 			yield(calibration.Head{}, policy.ErrInvalidGrant)
 			return
 		}
-		v, err := a.runtime.store.Pin(ctx, req.grant)
-		if err != nil {
-			yield(calibration.Head{}, err)
-			return
-		}
-		defer v.Close()
-		if a.target(v, req.grant, t.Profile) != t {
+		defer req.view.Close()
+		if a.target(req.grant, t.Profile, t.SampleRev) != t {
 			yield(calibration.Head{}, storage.ErrConflict)
 			return
 		}
+		for candidate, err := range calibrationVectors(ctx, req.view, req.space) {
+			if err != nil {
+				yield(calibration.Head{}, err)
+				return
+			}
+			h, body, ok, err := req.view.Memories().Get(candidate.id)
+			if err != nil {
+				yield(calibration.Head{}, err)
+				return
+			}
+			if !ok {
+				continue
+			}
+			head := calibration.Head{
+				ID: hex.EncodeToString(candidate.id[:]), Active: true, Text: h.Concept + " " + body,
+				InputRev: h.InputRev, VectorRev: candidate.vector.InputRev,
+				Vector: candidate.vector.ToFloat32(), SpaceID: t.Profile.SpaceID,
+			}
+			if !yield(head, nil) {
+				return
+			}
+		}
+	}
+}
+
+type calibrationVector struct {
+	id     [16]byte
+	vector codec.Vector
+}
+
+func calibrationVectors(ctx context.Context, v storage.View, space [32]byte) iter.Seq2[calibrationVector, error] {
+	return func(yield func(calibrationVector, error) bool) {
 		ids, err := v.Memories().ListByState(codec.StateActive)
 		if err != nil {
-			yield(calibration.Head{}, err)
+			yield(calibrationVector{}, err)
 			return
 		}
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
-				yield(calibration.Head{}, err)
+				yield(calibrationVector{}, err)
 				return
 			}
 			retired, err := v.Memories().IsRetired(id)
 			if err != nil {
-				yield(calibration.Head{}, err)
+				yield(calibrationVector{}, err)
 				return
 			}
 			if retired {
 				continue
 			}
-			vec, ok, err := currentVector(v, req.space, id, false)
+			vec, ok, err := currentVector(v, space, id, false)
 			if err != nil {
-				yield(calibration.Head{}, err)
+				yield(calibrationVector{}, err)
 				return
 			}
-			if !ok {
-				continue
-			}
-			h, body, ok, err := v.Memories().Get(id)
-			if err != nil {
-				yield(calibration.Head{}, err)
-				return
-			}
-			if !ok {
-				continue
-			}
-			if !yield(calibration.Head{ID: hex.EncodeToString(id[:]), Active: true, Text: h.Concept + " " + body, InputRev: h.InputRev, VectorRev: vec.InputRev, Vector: vec.ToFloat32(), SpaceID: t.Profile.SpaceID}, nil) {
+			if ok && !yield(calibrationVector{id, vec}, nil) {
 				return
 			}
 		}
@@ -235,7 +252,7 @@ func (a *CalibrationAdapter) Update(ctx context.Context, t calibration.Target, a
 	if err := readJSON(a.metadata, key, &previous); err != nil {
 		return err
 	}
-	next, ok := apply(a.target(v, req.grant, t.Profile), req.policy, previous)
+	next, ok := apply(a.target(req.grant, t.Profile, t.SampleRev), req.policy, previous)
 	if !ok {
 		return nil
 	}
@@ -262,7 +279,36 @@ func (a *CalibrationAdapter) Floor(ctx context.Context, g policy.Grant, s spaces
 	if err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), spec.SpaceID()), &saved); err != nil {
 		return calibration.Floor{}, err
 	}
-	return calibration.Resolve(a.target(v, g, profile), p, saved, calibration.Pending)
+	target := a.target(g, profile, saved.Target.SampleRev)
+	floor, err := calibration.Resolve(target, p, saved, calibration.Unavailable)
+	if err != nil || floor.Basis != calibration.NoModelBaseline {
+		return floor, err
+	}
+	if a.AwaitPermit(ctx, profile, target.ProviderGen) != nil {
+		return floor, nil
+	}
+	if floor.Status == calibration.Disabled {
+		const minVaultHeads = 64
+		stats, err := v.Stats()
+		if err != nil || stats.Total < minVaultHeads {
+			return floor, err
+		}
+		count := 0
+		for candidate, err := range calibrationVectors(ctx, v, spec.SpaceID()) {
+			if err != nil {
+				return calibration.Floor{}, err
+			}
+			if spaces.ValidateVector(profile.Dim, candidate.vector.ToFloat32()) != nil {
+				continue
+			}
+			count++
+			if count == minVaultHeads {
+				return calibration.Resolve(target, p, saved, calibration.Pending)
+			}
+		}
+		return floor, nil
+	}
+	return calibration.Resolve(target, p, saved, calibration.Pending)
 }
 
 func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spaces.SpaceSpec, p calibration.Policy) (work.Ticket, <-chan error, error) {
@@ -290,8 +336,12 @@ func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spa
 	if err != nil {
 		return 0, nil, err
 	}
-	target := a.target(v, g, profile)
-	v.Close()
+	var saved calibration.Snapshot
+	if err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), spec.SpaceID()), &saved); err != nil {
+		v.Close()
+		return 0, nil, err
+	}
+	target := a.target(g, profile, saved.Target.SampleRev+1)
 	if p.SemanticFloor != nil {
 		f := *p.SemanticFloor
 		p.SemanticFloor = &f
@@ -302,9 +352,10 @@ func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spa
 	}
 	child, err := r.tracker.SpawnChild(root)
 	if err != nil {
+		v.Close()
 		return 0, nil, err
 	}
-	request := calibrationRequest{g, spec.SpaceID(), p}
+	request := calibrationRequest{view: v, grant: g, space: spec.SpaceID(), policy: p}
 	run, cancel := context.WithCancel(context.WithValue(ctx, calibrationKey{}, request))
 	stop := context.AfterFunc(r.background, cancel)
 	result := a.coordinator.Schedule(run, target, p)
@@ -314,7 +365,9 @@ func (a *CalibrationAdapter) Schedule(ctx context.Context, g policy.Grant, s spa
 		defer cancel()
 		defer stop()
 		defer r.tracker.Complete(child)
-		done <- <-result
+		err := <-result
+		v.Close()
+		done <- err
 	}()
 	return root, done, nil
 }
