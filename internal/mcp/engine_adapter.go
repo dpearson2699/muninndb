@@ -395,20 +395,12 @@ func (a *mcpEngineAdapter) RetryEnrich(ctx context.Context, vault, id string) (*
 		return nil, errors.New("no enrich plugin configured")
 	}
 
-	// Parse the engram ID
 	ulid, err := storage.ParseULID(id)
 	if err != nil {
 		return nil, fmt.Errorf("retry enrich: parse id: %w", err)
 	}
 
-	store := a.eng.Store()
-	ref := plugin.EngramRef{WS: store.ResolveVaultPrefix(vault), ID: ulid}
-	eng, err := store.GetEngram(ctx, ref.WS, ref.ID)
-	if err != nil {
-		return nil, fmt.Errorf("retry enrich: get engram: %w", err)
-	}
-
-	if err := plugin.RetryEnrichment(ctx, a.pStore, a.enricher, ref, eng); err != nil {
+	if err := a.eng.RetryEnrichment(ctx, vault, ulid, a.pStore, a.enricher); err != nil {
 		return nil, fmt.Errorf("retry enrich: %w", err)
 	}
 

@@ -805,7 +805,7 @@ func (ps *PebbleStore) UpdateDigestLocked(ctx context.Context, ws [8]byte, id UL
 	}
 	eng.UpdatedAt = now
 
-	erfBytes, err := encodeRecordV2(eng)
+	erfBytes, err := encodeRecordPreservingInline(eng)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: encode engram: %w", err)
 	}

@@ -42,10 +42,15 @@ func (ps *PebbleStore) ApplyEntityStage(ctx context.Context, ws [8]byte, id ULID
 }
 
 func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, id ULID, stage EntityStage) error {
-	eng, err := ps.GetEngramUncached(context.WithoutCancel(ctx), ws, id)
+	rawBytes, err := ps.readEngramBytes(ws, id)
 	if err != nil {
 		return err
 	}
+	erfEng, err := erf.Decode(rawBytes)
+	if err != nil {
+		return fmt.Errorf("decode engram: %w", err)
+	}
+	eng := fromERFEngram(erfEng)
 	flags, revs, err := ps.getDigestStateRaw(ws, id)
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return fmt.Errorf("read entity stage flags: %w", err)
@@ -82,11 +87,10 @@ func (ps *PebbleStore) ApplyEntityStageLocked(ctx context.Context, ws [8]byte, i
 	if !now.After(eng.UpdatedAt) {
 		now = eng.UpdatedAt.Add(time.Nanosecond)
 	}
-	eng.UpdatedAt = now
-	erfBytes, err := encodeRecordV2(eng)
-	if err != nil {
-		return fmt.Errorf("encode engram: %w", err)
+	if err := erf.PatchUpdatedAt(rawBytes, now); err != nil {
+		return fmt.Errorf("patch engram updated_at: %w", err)
 	}
+	erfBytes := rawBytes
 
 	batch := ps.db.NewBatch()
 	defer batch.Close()
@@ -149,10 +153,15 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 	if err := ctx.Err(); err != nil {
 		return nil, 0, DigestStageRevs{}, err
 	}
-	eng, err := ps.GetEngramUncached(context.WithoutCancel(ctx), ws, id)
+	rawBytes, err := ps.readEngramBytes(ws, id)
 	if err != nil {
 		return nil, 0, DigestStageRevs{}, fmt.Errorf("get engram: %w", err)
 	}
+	erfEng, err := erf.Decode(rawBytes)
+	if err != nil {
+		return nil, 0, DigestStageRevs{}, fmt.Errorf("get engram: decode engram: %w", err)
+	}
+	eng := fromERFEngram(erfEng)
 	flags, revs, flagsErr := ps.getDigestStateRaw(ws, [16]byte(id))
 	if flagsErr != nil {
 		if !errors.Is(flagsErr, pebble.ErrNotFound) {
@@ -192,19 +201,24 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 	unlockPairs := pairs.lock(&ps.coOccurrenceLocks)
 	defer unlockPairs()
 
+	digestFieldsChanged := false
 	if w.Summary != "" {
 		eng.Summary = w.Summary
+		digestFieldsChanged = true
 	}
 	if len(w.KeyPoints) > 0 {
 		eng.KeyPoints = append([]string(nil), w.KeyPoints...)
+		digestFieldsChanged = true
 	}
 	if w.MemoryType != "" {
 		if mt, ok := ParseMemoryType(w.MemoryType); ok {
 			eng.MemoryType = mt
+			digestFieldsChanged = true
 		}
 	}
 	if w.TypeLabel != "" {
 		eng.TypeLabel = w.TypeLabel
+		digestFieldsChanged = true
 	}
 	now := time.Now()
 	if !now.After(eng.UpdatedAt) {
@@ -212,9 +226,17 @@ func (ps *PebbleStore) ApplyManualEnrichmentLocked(ctx context.Context, ws [8]by
 	}
 	eng.UpdatedAt = now
 
-	erfBytes, err := encodeRecordV2(eng)
-	if err != nil {
-		return nil, 0, DigestStageRevs{}, fmt.Errorf("encode engram: %w", err)
+	var erfBytes []byte
+	if digestFieldsChanged {
+		erfBytes, err = encodeRecordPreservingInline(eng)
+		if err != nil {
+			return nil, 0, DigestStageRevs{}, fmt.Errorf("encode engram: %w", err)
+		}
+	} else {
+		if err := erf.PatchUpdatedAt(rawBytes, now); err != nil {
+			return nil, 0, DigestStageRevs{}, fmt.Errorf("patch engram updated_at: %w", err)
+		}
+		erfBytes = rawBytes
 	}
 
 	batch := ps.db.NewBatch()

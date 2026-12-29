@@ -51,6 +51,43 @@ func canonicalizeRelation(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
+func ResolveEntityPredicateAlias(args map[string]any) (StringAliasResult, error) {
+	canonRaw, hasCanon, err := optionalStringArg(args, "relation")
+	if err != nil {
+		return StringAliasResult{}, err
+	}
+	legacyRaw, hasLegacy, err := optionalStringArg(args, "rel_type")
+	if err != nil {
+		return StringAliasResult{}, err
+	}
+	canonVal := strings.TrimSpace(canonRaw)
+	legacyVal := strings.TrimSpace(legacyRaw)
+	hasCanon = hasCanon && canonVal != ""
+	hasLegacy = hasLegacy && legacyVal != ""
+
+	switch {
+	case hasCanon && hasLegacy:
+		if canonVal != legacyVal {
+			return StringAliasResult{}, InvalidArgument(FormatConflictMessage("relation", "rel_type"), "relation", "rel_type")
+		}
+		return StringAliasResult{
+			Value: canonVal,
+			Found: true,
+			Notes: []string{"accepted deprecated alias `rel_type` alongside `relation`; use `relation` only"},
+		}, nil
+	case hasCanon:
+		return StringAliasResult{Value: canonVal, Found: true}, nil
+	case hasLegacy:
+		return StringAliasResult{
+			Value: legacyVal,
+			Found: true,
+			Notes: []string{"accepted `rel_type` as `relation` (deprecated alias; use `relation`)"},
+		}, nil
+	default:
+		return StringAliasResult{}, nil
+	}
+}
+
 func ResolveRelationAlias(args map[string]any) (StringAliasResult, error) {
 	canonRaw, hasCanon, err := optionalStringArg(args, "relation")
 	if err != nil {

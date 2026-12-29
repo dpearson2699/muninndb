@@ -3788,7 +3788,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		}
 	}
 	if stageFlags != 0 {
-		if err := e.store.SetDigestFlag(ctx, newULID, stageFlags); err != nil {
+		if err := e.store.SetDigestFlag(ctx, wsPrefix, newULID, stageFlags); err != nil {
 			slog.Warn("engine: evolve: failed to set carried stage flags", "id", newULID.String(), "flags", stageFlags, "err", err)
 		}
 	}
@@ -3805,7 +3805,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		if err := e.hnswRegistry.Insert(ctx, wsPrefix, [16]byte(newULID), embedding); err != nil {
 			slog.Warn("engine: evolve: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", newULID.String(), "err", err)
 		} else {
-			if err := e.store.SetDigestFlag(ctx, newULID, plugin.DigestEmbed); err != nil {
+			if err := e.store.SetDigestFlag(ctx, wsPrefix, newULID, plugin.DigestEmbed); err != nil {
 				slog.Warn("engine: evolve: failed to set DigestEmbed flag", "id", newULID.String(), "err", err)
 			}
 		}

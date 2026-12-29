@@ -74,7 +74,7 @@ func persistRelationshipStage(ctx context.Context, store EnrichmentStore, ref En
 	if len(errs) > 0 {
 		return fmt.Errorf("relationships: %s", strings.Join(errs, "; "))
 	}
-	if err := store.SetDigestFlag(ctx, ref.ID, DigestRelationships); err != nil {
+	if err := store.SetDigestFlag(ctx, ref, DigestRelationships); err != nil {
 		return fmt.Errorf("set DigestRelationships flag: %w", err)
 	}
 	return nil

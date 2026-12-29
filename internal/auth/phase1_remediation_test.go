@@ -2,17 +2,22 @@ package auth_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/prefix"
 )
 
 func newRemediationAuthStore(t *testing.T) *auth.Store {
@@ -44,9 +49,9 @@ func TestSessionTokensUniqueWithinSameSecondAndIndependentRevocation(t *testing.
 		t.Fatal("distinct session tokens produced identical principal keys")
 	}
 
-	principal, ok := store.RevokeAdminSession(tok1, secret)
-	if !ok || principal != auth.AdminSessionPrincipal(tok1) {
-		t.Fatalf("RevokeAdminSession(tok1) = (%q, %v), want (%q, true)", principal, ok, auth.AdminSessionPrincipal(tok1))
+	principal, ok, err := store.RevokeAdminSession(tok1, secret)
+	if err != nil || !ok || principal != auth.AdminSessionPrincipal(tok1) {
+		t.Fatalf("RevokeAdminSession(tok1) = (%q, %v, %v), want (%q, true, nil)", principal, ok, err, auth.AdminSessionPrincipal(tok1))
 	}
 
 	if err := store.ValidateAdminSession(tok1, secret); !errors.Is(err, auth.ErrSessionRevoked) {
@@ -70,8 +75,8 @@ func TestRevokeAdminSession_RejectsForgedTokensAndPrunesExpired(t *testing.T) {
 
 	for i := range 1000 {
 		forged := fmt.Sprintf("forged-token-%d.deadbeef", i)
-		if _, ok := store.RevokeAdminSession(forged, secret); ok {
-			t.Fatalf("forged cookie %q was accepted for revocation", forged)
+		if _, ok, err := store.RevokeAdminSession(forged, secret); ok || err != nil {
+			t.Fatalf("forged cookie %q returned (ok=%v, err=%v), want (false, nil)", forged, ok, err)
 		}
 	}
 	if got := store.RevokedAdminSessionCount(); got != 0 {
@@ -82,8 +87,8 @@ func TestRevokeAdminSession_RejectsForgedTokensAndPrunesExpired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSessionTokenWithTTL: %v", err)
 	}
-	if _, ok := store.RevokeAdminSession(shortTok, secret); !ok {
-		t.Fatal("expected valid short-lived token to be revoked")
+	if _, ok, err := store.RevokeAdminSession(shortTok, secret); !ok || err != nil {
+		t.Fatalf("expected valid short-lived token to be revoked, got ok=%v err=%v", ok, err)
 	}
 	if got := store.RevokedAdminSessionCount(); got != 1 {
 		t.Fatalf("RevokedAdminSessionCount = %d, want 1", got)
@@ -151,8 +156,8 @@ func TestAdminSessionExpiryAndRevocation_StreamStillAuthorized(t *testing.T) {
 		hookPrincipal = principalKey
 		hookReason = reason
 	})
-	if _, ok := store.RevokeAdminSession(tok, secret); !ok {
-		t.Fatal("RevokeAdminSession returned false")
+	if _, ok, err := store.RevokeAdminSession(tok, secret); !ok || err != nil {
+		t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 	}
 	if hookPrincipal != auth.AdminSessionPrincipal(tok) || hookReason != "logout" {
 		t.Fatalf("revocation hook got (%q, %q), want (%q, logout)", hookPrincipal, hookReason, auth.AdminSessionPrincipal(tok))
@@ -187,8 +192,8 @@ func TestRevokeAdminSession_PersistsAcrossStoreReopenAndPrunesExpired(t *testing
 	if err != nil {
 		t.Fatalf("NewSessionTokenWithTTL: %v", err)
 	}
-	if _, ok := store1.RevokeAdminSession(tok, secret); !ok {
-		t.Fatal("RevokeAdminSession returned false")
+	if _, ok, err := store1.RevokeAdminSession(tok, secret); !ok || err != nil {
+		t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 	}
 	if store1.AdminExists() {
 		t.Fatal("revocation key must not fool AdminExists when no admin user exists")
@@ -304,4 +309,151 @@ func TestWorkflowVaultRetirement_NotifiesRevocationHooks(t *testing.T) {
 	if gotReason != "vault_retired" {
 		t.Fatalf("revocation hook reason = %q, want vault_retired", gotReason)
 	}
+}
+
+func TestRevokeAdminSession_PersistenceFailureAndFailClosedReads(t *testing.T) {
+	secret := []byte("fail-closed-revocation-secret32!")
+
+	t.Run("commit failure returns error without silent success", func(t *testing.T) {
+		mem := vfs.NewMem()
+		seedDB, err := pebble.Open("", &pebble.Options{FS: mem})
+		if err != nil {
+			t.Fatalf("open seed pebble: %v", err)
+		}
+		if err := seedDB.Close(); err != nil {
+			t.Fatalf("close seed pebble: %v", err)
+		}
+		db, err := pebble.Open("", &pebble.Options{FS: mem, ReadOnly: true})
+		if err != nil {
+			t.Fatalf("open readonly pebble: %v", err)
+		}
+		defer db.Close()
+
+		store := auth.NewStore(db)
+		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
+		if err != nil {
+			t.Fatalf("NewSessionTokenWithTTL: %v", err)
+		}
+
+		principal, ok, revErr := store.RevokeAdminSession(tok, secret)
+		if revErr == nil {
+			t.Fatal("expected RevokeAdminSession to return persistence error on commit failure")
+		}
+		if ok {
+			t.Fatal("expected ok=false when commit fails")
+		}
+		if principal != auth.AdminSessionPrincipal(tok) {
+			t.Fatalf("principal = %q, want %q", principal, auth.AdminSessionPrincipal(tok))
+		}
+		if store.RevokedAdminSessionCount() != 0 {
+			t.Fatalf("RevokedAdminSessionCount = %d after failed commit, want 0", store.RevokedAdminSessionCount())
+		}
+	})
+
+	t.Run("malformed revocation record fails closed and is never deleted", func(t *testing.T) {
+		db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+		if err != nil {
+			t.Fatalf("open pebble: %v", err)
+		}
+		defer db.Close()
+
+		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
+		if err != nil {
+			t.Fatalf("NewSessionTokenWithTTL: %v", err)
+		}
+		sum := sha256.Sum256([]byte(tok))
+		revKey := make([]byte, 18)
+		revKey[0] = prefix.AdminUser
+		revKey[1] = 0x00
+		copy(revKey[2:], sum[:16])
+		if err := db.Set(revKey, []byte{0x01, 0x02, 0x03}, pebble.Sync); err != nil {
+			t.Fatalf("seed malformed revocation: %v", err)
+		}
+
+		store := auth.NewStore(db)
+		if !store.IsAdminSessionRevoked(tok) {
+			t.Fatal("IsAdminSessionRevoked returned false for malformed revocation record, want true (fail closed)")
+		}
+		if err := store.ValidateAdminSession(tok, secret); !errors.Is(err, auth.ErrSessionRevoked) {
+			t.Fatalf("ValidateAdminSession = %v, want ErrSessionRevoked", err)
+		}
+		if got := store.RevokedAdminSessionCount(); got != 1 {
+			t.Fatalf("RevokedAdminSessionCount = %d, want 1", got)
+		}
+
+		val, closer, err := db.Get(revKey)
+		if err != nil {
+			t.Fatalf("malformed revocation key was deleted or unreadable: %v", err)
+		}
+		gotBytes := append([]byte(nil), val...)
+		_ = closer.Close()
+		if len(gotBytes) != 3 {
+			t.Fatalf("malformed revocation record mutated to len %d, want 3", len(gotBytes))
+		}
+	})
+
+	t.Run("storage read error fails closed on IsAdminSessionRevoked", func(t *testing.T) {
+		var failReads atomic.Bool
+		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
+			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+				return errorfs.ErrInjected
+			}
+			return nil
+		}))
+		cache := pebble.NewCache(0)
+		defer cache.Unref()
+		db, err := pebble.Open("", &pebble.Options{
+			FS:     fs,
+			Cache:  cache,
+			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
+		})
+		if err != nil {
+			t.Fatalf("open pebble: %v", err)
+		}
+		defer db.Close()
+
+		loKey := make([]byte, 18)
+		loKey[0] = prefix.AdminUser
+		loKey[1] = 0x00
+		hiKey := make([]byte, 18)
+		hiKey[0] = prefix.AdminUser
+		hiKey[1] = 0x00
+		for i := 2; i < 18; i++ {
+			hiKey[i] = 0xFF
+		}
+		if err := db.Set(loKey, make([]byte, 8), pebble.Sync); err != nil {
+			t.Fatalf("seed loKey: %v", err)
+		}
+		if err := db.Set(hiKey, make([]byte, 8), pebble.Sync); err != nil {
+			t.Fatalf("seed hiKey: %v", err)
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatalf("db.Flush: %v", err)
+		}
+
+		store := auth.NewStore(db)
+		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
+		if err != nil {
+			t.Fatalf("NewSessionTokenWithTTL tok: %v", err)
+		}
+
+		failReads.Store(true)
+		revoked := store.IsAdminSessionRevoked(tok)
+		valErr := store.ValidateAdminSession(tok, secret)
+		failReads.Store(false)
+
+		if !revoked {
+			t.Fatal("IsAdminSessionRevoked returned false under storage read error, want true (fail closed)")
+		}
+		if !errors.Is(valErr, auth.ErrSessionRevoked) {
+			t.Fatalf("ValidateAdminSession under read error = %v, want ErrSessionRevoked", valErr)
+		}
+
+		if store.IsAdminSessionRevoked(tok) {
+			t.Fatal("IsAdminSessionRevoked returned true on genuine miss after fault cleared")
+		}
+		if err := store.ValidateAdminSession(tok, secret); err != nil {
+			t.Fatalf("ValidateAdminSession after fault cleared = %v, want nil", err)
+		}
+	})
 }

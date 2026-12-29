@@ -146,15 +146,15 @@ func (a *pluginStoreAdapter) ScanPending(ctx context.Context, span storage.Pendi
 	return a.store.ScanPending(ctx, span)
 }
 
-func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {
+func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, ref EngramRef, flag uint16) error {
 	if a.locked {
-		return a.store.SetDigestFlagLocked(ctx, id, flag)
+		return a.store.SetDigestFlagLocked(ctx, ref.WS, ref.ID, flag)
 	}
-	return a.store.SetDigestFlag(ctx, id, flag)
+	return a.store.SetDigestFlag(ctx, ref.WS, ref.ID, flag)
 }
 
-func (a *pluginStoreAdapter) GetDigestFlags(ctx context.Context, id ULID) (uint16, error) {
-	return a.store.GetDigestFlags(ctx, id)
+func (a *pluginStoreAdapter) GetDigestFlags(ctx context.Context, ref EngramRef) (uint16, error) {
+	return a.store.GetDigestFlags(ctx, ref.WS, ref.ID)
 }
 
 func (a *pluginStoreAdapter) UpdateEmbedding(ctx context.Context, ref EngramRef, vec []float32) error {

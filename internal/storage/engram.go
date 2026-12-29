@@ -603,6 +603,7 @@ func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id UL
 	batch.Delete(keys.MetaKey(ws, id), nil)
 	batch.Delete(keys.LeaseKey(ws, id), nil)
 	batch.Delete(keys.EmbeddingKey(ws, id), nil)
+	batch.Delete(keys.EnrichmentStageRevKey(ws, id), nil)
 	entityNames, err := ps.deleteEntityLinks(ws, id, batch)
 	if err != nil {
 		return nil, nil, err
@@ -1249,6 +1250,13 @@ func (ps *PebbleStore) UpdateConfidenceWithContradiction(ctx context.Context, ws
 func encodeRecordV2(eng *Engram) ([]byte, error) {
 	record := erfRecord(eng)
 	return erf.EncodeV2(&record)
+}
+
+func encodeRecordPreservingInline(eng *Engram) ([]byte, error) {
+	if len(eng.Embedding) > 0 || len(eng.Associations) > 0 {
+		return encodeRecordV1(eng)
+	}
+	return encodeRecordV2(eng)
 }
 
 func encodeRecordV1(eng *Engram) ([]byte, error) {

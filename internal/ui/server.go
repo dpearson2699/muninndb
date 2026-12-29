@@ -365,10 +365,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	emitStopReason := func(err error) {
 		reason := handle.CloseReason()
-		if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked) {
-			reason = "auth_revoked"
-		} else if reason == "" {
-			reason = "closed"
+		if reason == "" {
+			if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked) {
+				reason = "auth_revoked"
+			} else {
+				reason = "closed"
+			}
 		}
 		_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
 		flusher.Flush()
@@ -445,12 +447,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-handle.Context().Done():
-			reason := handle.CloseReason()
-			if reason == "" {
-				reason = "closed"
-			}
-			_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
-			flusher.Flush()
+			emitStopReason(context.Cause(handle.Context()))
 			return
 		default:
 		}
@@ -476,27 +473,20 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := handle.CheckAuth(); err != nil {
-				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":\"auth_revoked\"}\n\n")
-				flusher.Flush()
+				emitStopReason(err)
 				return
 			}
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 			flusher.Flush()
 		case <-ticker.C:
 			if err := handle.CheckAuth(); err != nil {
-				_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":\"auth_revoked\"}\n\n")
-				flusher.Flush()
+				emitStopReason(err)
 				return
 			}
 			_, _ = fmt.Fprintf(w, ": heartbeat\n\n")
 			flusher.Flush()
 		case <-handle.Context().Done():
-			reason := handle.CloseReason()
-			if reason == "" {
-				reason = "closed"
-			}
-			_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
-			flusher.Flush()
+			emitStopReason(context.Cause(handle.Context()))
 			return
 		}
 	}
@@ -562,7 +552,28 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
 		if s.authStore != nil && len(s.sessionSecret) > 0 {
-			if principalKey, ok := s.authStore.RevokeAdminSession(cookie.Value, s.sessionSecret); ok && s.streams != nil {
+			principalKey, ok, revErr := s.authStore.RevokeAdminSession(cookie.Value, s.sessionSecret)
+			if revErr != nil {
+				if principalKey != "" && s.streams != nil {
+					s.streams.CancelByPrincipal(principalKey, "logout")
+				}
+				if s.auditLog != nil {
+					s.auditLog.Log(audit.AuditEvent{
+						Timestamp: time.Now().UTC(),
+						EventID:   ulid.Make().String(),
+						ActorType: "admin",
+						ActorID:   "admin",
+						Action:    "auth.logout",
+						Result:    "error",
+						ClientIP:  r.RemoteAddr,
+					})
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to persist logout"})
+				return
+			}
+			if ok && s.streams != nil {
 				s.streams.CancelByPrincipal(principalKey, "logout")
 			}
 		} else if len(s.sessionSecret) > 0 {

@@ -172,7 +172,7 @@ func (e *Engine) persistInline(ctx context.Context, p *preparedWrite) {
 		flags |= plugin.DigestRelationships
 	}
 	if flags != 0 {
-		if err := e.store.SetDigestFlag(ctx, id, flags); err != nil {
+		if err := e.store.SetDigestFlag(ctx, p.ws, id, flags); err != nil {
 			slog.Warn("engine: failed to record inline enrichment", "id", id.String(), "flags", flags, "err", err)
 		}
 	}

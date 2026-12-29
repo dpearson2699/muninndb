@@ -2850,7 +2850,7 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 			}
 			fromEntity, _ := m["from_entity"].(string)
 			toEntity, _ := m["to_entity"].(string)
-			relRes, aliasErr := app.ResolveRelationAlias(m)
+			relRes, aliasErr := app.ResolveEntityPredicateAlias(m)
 			if aliasErr != nil {
 				sendArgError(w, id, argRejectConflictingAlias, fmt.Sprintf("relationships[%d]: %s", i, aliasErr.Error()))
 				return

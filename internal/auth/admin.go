@@ -64,7 +64,6 @@ func (s *Store) loadRevokedSessions() {
 		k := iter.Key()
 		v := iter.Value()
 		if len(k) != 18 || len(v) != 8 {
-			expired = append(expired, bytes.Clone(k))
 			continue
 		}
 		exp := int64(binary.BigEndian.Uint64(v))
@@ -75,6 +74,9 @@ func (s *Store) loadRevokedSessions() {
 		var hash [16]byte
 		copy(hash[:], k[2:18])
 		loaded[hash] = exp
+	}
+	if err := iter.Error(); err != nil {
+		return
 	}
 
 	s.revokedMu.Lock()
@@ -164,14 +166,14 @@ func (s *Store) ValidateAdminSession(token string, secret []byte) error {
 	return nil
 }
 
-func (s *Store) RevokeAdminSession(token string, secret []byte) (string, bool) {
+func (s *Store) RevokeAdminSession(token string, secret []byte) (string, bool, error) {
 	if s == nil || token == "" {
-		return "", false
+		return "", false, nil
 	}
 	now := s.storeNow()
 	claims, err := ParseSessionTokenAt(token, secret, now)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	hash := adminSessionTokenHash(token)
 	principal := AdminSessionPrincipal(token)
@@ -180,32 +182,46 @@ func (s *Store) RevokeAdminSession(token string, secret []byte) (string, bool) {
 
 	var expired [][16]byte
 	s.revokedMu.Lock()
-	if s.revokedSessions == nil {
-		s.revokedSessions = make(map[[16]byte]int64)
-	}
 	for h, exp := range s.revokedSessions {
 		if nowUnix >= exp {
-			delete(s.revokedSessions, h)
 			expired = append(expired, h)
 		}
 	}
-	s.revokedSessions[hash] = expUnix
 	s.revokedMu.Unlock()
 
 	if s.db != nil {
 		batch := s.db.NewBatch()
 		for _, eh := range expired {
-			_ = batch.Delete(adminSessionRevocationKey(eh[:]), nil)
+			if err := batch.Delete(adminSessionRevocationKey(eh[:]), nil); err != nil {
+				_ = batch.Close()
+				return principal, false, fmt.Errorf("delete expired admin session revocation: %w", err)
+			}
 		}
 		var expBuf [8]byte
 		binary.BigEndian.PutUint64(expBuf[:], uint64(expUnix))
-		_ = batch.Set(adminSessionRevocationKey(hash[:]), expBuf[:], nil)
-		_ = s.commit(batch)
-		_ = batch.Close()
+		if err := batch.Set(adminSessionRevocationKey(hash[:]), expBuf[:], nil); err != nil {
+			_ = batch.Close()
+			return principal, false, fmt.Errorf("stage admin session revocation: %w", err)
+		}
+		commitErr := s.commit(batch)
+		closeErr := batch.Close()
+		if err := errors.Join(commitErr, closeErr); err != nil {
+			return principal, false, fmt.Errorf("persist admin session revocation: %w", err)
+		}
 	}
 
+	s.revokedMu.Lock()
+	if s.revokedSessions == nil {
+		s.revokedSessions = make(map[[16]byte]int64)
+	}
+	for _, eh := range expired {
+		delete(s.revokedSessions, eh)
+	}
+	s.revokedSessions[hash] = expUnix
+	s.revokedMu.Unlock()
+
 	s.notifyPrincipalRevoked(principal, "logout")
-	return principal, true
+	return principal, true, nil
 }
 
 func (s *Store) IsAdminSessionRevoked(token string) bool {
@@ -217,16 +233,15 @@ func (s *Store) IsAdminSessionRevoked(token string) bool {
 
 	s.revokedMu.Lock()
 	if exp, ok := s.revokedSessions[hash]; ok {
-		if nowUnix >= exp {
-			delete(s.revokedSessions, hash)
+		if nowUnix < exp {
 			s.revokedMu.Unlock()
-			if s.db != nil {
-				_ = s.db.Delete(adminSessionRevocationKey(hash[:]), pebble.NoSync)
-			}
+			return true
+		}
+		delete(s.revokedSessions, hash)
+		if s.db == nil {
+			s.revokedMu.Unlock()
 			return false
 		}
-		s.revokedMu.Unlock()
-		return true
 	}
 	s.revokedMu.Unlock()
 
@@ -235,16 +250,21 @@ func (s *Store) IsAdminSessionRevoked(token string) bool {
 	}
 	val, closer, err := s.db.Get(adminSessionRevocationKey(hash[:]))
 	if err != nil {
-		return false
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false
+		}
+		return true
 	}
-	var exp int64
-	validLen := len(val) == 8
-	if validLen {
-		exp = int64(binary.BigEndian.Uint64(val))
+	if len(val) != 8 {
+		_ = closer.Close()
+		return true
 	}
-	closer.Close()
+	exp := int64(binary.BigEndian.Uint64(val))
+	if err := closer.Close(); err != nil {
+		return true
+	}
 
-	if !validLen || nowUnix >= exp {
+	if nowUnix >= exp {
 		_ = s.db.Delete(adminSessionRevocationKey(hash[:]), pebble.NoSync)
 		return false
 	}
@@ -272,11 +292,12 @@ func (s *Store) RevokedAdminSessionCount() int {
 			defer iter.Close()
 			var expired [][]byte
 			active := make(map[[16]byte]int64)
+			malformed := 0
 			for iter.First(); iter.Valid(); iter.Next() {
 				k := iter.Key()
 				v := iter.Value()
 				if len(k) != 18 || len(v) != 8 {
-					expired = append(expired, bytes.Clone(k))
+					malformed++
 					continue
 				}
 				exp := int64(binary.BigEndian.Uint64(v))
@@ -288,19 +309,21 @@ func (s *Store) RevokedAdminSessionCount() int {
 				copy(hash[:], k[2:18])
 				active[hash] = exp
 			}
-			if len(expired) > 0 {
-				batch := s.db.NewBatch()
-				for _, k := range expired {
-					_ = batch.Delete(k, nil)
+			if iter.Error() == nil {
+				if len(expired) > 0 {
+					batch := s.db.NewBatch()
+					for _, k := range expired {
+						_ = batch.Delete(k, nil)
+					}
+					_ = batch.Commit(pebble.NoSync)
+					_ = batch.Close()
 				}
-				_ = batch.Commit(pebble.NoSync)
-				_ = batch.Close()
+				s.revokedMu.Lock()
+				s.revokedSessions = active
+				count := len(s.revokedSessions) + malformed
+				s.revokedMu.Unlock()
+				return count
 			}
-			s.revokedMu.Lock()
-			s.revokedSessions = active
-			count := len(s.revokedSessions)
-			s.revokedMu.Unlock()
-			return count
 		}
 	}
 

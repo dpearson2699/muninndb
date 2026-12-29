@@ -1062,3 +1062,94 @@ func TestMCP_MixedCaseRelationAliasesCanonicalized(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPApplyEnrichment_PreservesCaseExactEntityPredicates(t *testing.T) {
+	env := newRealMCPEnv(t)
+	ctx := context.Background()
+	ws := env.pstore.ResolveVaultPrefix("default")
+
+	w, err := env.eng.Write(ctx, &mbp.WriteRequest{
+		Vault:   "default",
+		Concept: "case-exact-predicate",
+		Content: "Alice Owns and owns distinct relationships with ServiceA.",
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	id, err := storage.ParseULID(w.ID)
+	if err != nil {
+		t.Fatalf("ParseULID: %v", err)
+	}
+	engBefore, err := env.pstore.GetEngramUncached(ctx, ws, id)
+	if err != nil {
+		t.Fatalf("GetEngramUncached: %v", err)
+	}
+
+	applyPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "muninn_apply_enrichment",
+			"arguments": map[string]any{
+				"vault":               "default",
+				"id":                  w.ID,
+				"expected_updated_at": engBefore.UpdatedAt.UTC().Format(time.RFC3339Nano),
+				"stages_completed":    []string{"relationships"},
+				"relationships": []map[string]any{
+					{"from_entity": "Alice", "to_entity": "ServiceA", "relation": "Owns", "weight": 0.9},
+					{"from_entity": "Alice", "to_entity": "ServiceA", "rel_type": "owns", "weight": 0.8},
+				},
+			},
+		},
+	})
+	resp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", string(applyPayload)).Body.String())
+	if resp.Error != nil {
+		t.Fatalf("muninn_apply_enrichment error: %+v", resp.Error)
+	}
+
+	var preds []string
+	if err := env.pstore.ScanEngramRelationships(ctx, ws, id, func(rec storage.RelationshipRecord) error {
+		preds = append(preds, rec.RelType)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanEngramRelationships: %v", err)
+	}
+	if len(preds) != 2 {
+		t.Fatalf("expected 2 distinct case-exact relationships (Owns and owns), got %d: %v", len(preds), preds)
+	}
+	hasUpper, hasLower := false, false
+	for _, p := range preds {
+		if p == "Owns" {
+			hasUpper = true
+		}
+		if p == "owns" {
+			hasLower = true
+		}
+	}
+	if !hasUpper || !hasLower {
+		t.Fatalf("expected both \"Owns\" and \"owns\", got %v", preds)
+	}
+
+	conflictPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "muninn_apply_enrichment",
+			"arguments": map[string]any{
+				"vault":               "default",
+				"id":                  w.ID,
+				"expected_updated_at": engBefore.UpdatedAt.UTC().Format(time.RFC3339Nano),
+				"stages_completed":    []string{"relationships"},
+				"relationships": []map[string]any{
+					{"from_entity": "Alice", "to_entity": "ServiceA", "relation": "Owns", "rel_type": "owns"},
+				},
+			},
+		},
+	})
+	conflictResp := decodeResp(t, postRPCWithToken(t, env.srv, "shared-secret", string(conflictPayload)).Body.String())
+	if conflictResp.Error == nil || conflictResp.Error.Code != -32602 {
+		t.Fatalf("expected -32602 conflict error for relation=Owns vs rel_type=owns, got %+v", conflictResp)
+	}
+}

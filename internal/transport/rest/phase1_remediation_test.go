@@ -122,8 +122,8 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 		}()
 
 		start := time.Now()
-		if _, ok := env.authStore.RevokeAdminSession(tok, env.secret); !ok {
-			t.Fatal("RevokeAdminSession returned false")
+		if _, ok, err := env.authStore.RevokeAdminSession(tok, env.secret); !ok || err != nil {
+			t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 		}
 		select {
 		case body := <-done:
@@ -299,8 +299,8 @@ func TestRESTSubscribe_ImmediateRevocationOfAPIKeyAndAdminLogout(t *testing.T) {
 		}
 
 		start := time.Now()
-		if _, ok := env.authStore.RevokeAdminSession(tok, env.secret); !ok {
-			t.Fatal("RevokeAdminSession returned false")
+		if _, ok, err := env.authStore.RevokeAdminSession(tok, env.secret); !ok || err != nil {
+			t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 		}
 		select {
 		case body := <-done:
@@ -885,8 +885,8 @@ func TestRESTAdminClusterEvents_MidBatchRevocationStopsBeforeFrame2(t *testing.T
 		t.Fatal("timed out waiting for first cluster event frame")
 	}
 
-	if _, ok := env.authStore.RevokeAdminSession(tok, env.secret); !ok {
-		t.Fatal("RevokeAdminSession returned false")
+	if _, ok, err := env.authStore.RevokeAdminSession(tok, env.secret); !ok || err != nil {
+		t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 	}
 	close(bw.release)
 

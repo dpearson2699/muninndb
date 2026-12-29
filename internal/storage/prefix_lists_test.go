@@ -31,7 +31,7 @@ func TestVaultScopedSwapPrefixes_Scope(t *testing.T) {
 		prefix.AssocFwd, prefix.AssocRev, prefix.FTSPosting, prefix.Trigram, prefix.FTSStats, prefix.TermStats,
 		prefix.Contradiction, prefix.StateIndex, prefix.TagIndex, prefix.CreatorIndex, prefix.RelevanceBucket,
 		prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance, prefix.BucketMigration, prefix.Episode,
-		prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey, prefix.EnrichmentStageRev,
+		prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
 	}
 	assertPrefixListEqual(t, "vaultScopedSwapPrefixes", vaultScopedSwapPrefixes, want)
 }

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
@@ -97,12 +99,16 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 
 	// Re-check under the lock: the successor may have been hard-deleted since
 	// the scan that selected it, or (defensively) acquired links.
-	eng, err := ps.GetEngram(ctx, ws, succID)
+	rawBytes, err := ps.readEngramBytes(ws, succID)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
 		return false, fmt.Errorf("repair evolve carry: re-read successor: %w", err)
 	}
-	if eng == nil {
-		return false, nil
+	curMeta, err := erf.DecodeMeta(rawBytes)
+	if err != nil {
+		return false, fmt.Errorf("repair evolve carry: decode successor meta: %w", err)
 	}
 	hasLinks := false
 	if err := ps.ScanEngramEntities(ctx, ws, succID, func(string) error {
@@ -119,37 +125,62 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, fmt.Errorf("repair evolve carry: read digest flags: %w", err)
 	}
-	if raw&digestFlag != 0 {
+	if raw&digestEntitiesFlag != 0 || revs.Entities > 0 {
 		return false, nil
 	}
 
-	batch := ps.NewBatch()
-	defer batch.Discard()
-	pb, ok := batch.(*pebbleStoreBatch)
-	if !ok {
-		return false, fmt.Errorf("repair evolve carry: unexpected batch type %T", batch)
+	writeRels := len(rels) > 0 && raw&digestRelationshipsFlag == 0 && revs.Relationships == 0
+	if writeRels {
+		hasExistingRels := false
+		if err := ps.ScanEngramRelationships(ctx, ws, succID, func(RelationshipRecord) error {
+			hasExistingRels = true
+			return errStopRepairScan
+		}); err != nil && !errors.Is(err, errStopRepairScan) {
+			return false, fmt.Errorf("repair evolve carry: re-check relationships: %w", err)
+		}
+		if hasExistingRels {
+			writeRels = false
+		}
+	}
+
+	now := time.Now()
+	if !now.After(curMeta.UpdatedAt) {
+		now = curMeta.UpdatedAt.Add(time.Nanosecond)
+	}
+	if err := erf.PatchUpdatedAt(rawBytes, now); err != nil {
+		return false, fmt.Errorf("repair evolve carry: patch updated_at: %w", err)
+	}
+
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(keys.EngramKey(ws, succID), rawBytes, nil); err != nil {
+		return false, fmt.Errorf("repair evolve carry: set engram: %w", err)
+	}
+	if err := batch.Set(keys.MetaKey(ws, succID), erf.MetaKeySlice(rawBytes), nil); err != nil {
+		return false, fmt.Errorf("repair evolve carry: set meta: %w", err)
 	}
 	for _, name := range entityNames {
-		if err := pb.WriteEntityEngramLink(ctx, ws, succID, name); err != nil {
+		if err := writeEntityEngramLink(batch, ws, succID, name); err != nil {
 			return false, err
 		}
 	}
-	for _, rec := range rels {
-		if err := pb.WriteRelationshipRecord(ctx, ws, succID, rec); err != nil {
-			return false, err
+	if writeRels {
+		for _, rec := range rels {
+			if err := ps.writeRelationshipRecord(batch, ws, [16]byte(succID), rec); err != nil {
+				return false, err
+			}
 		}
 	}
-	nextFlags := raw | digestFlag
-	if digestFlag&digestEntitiesFlag != 0 {
-		revs.Entities++
-	}
-	if digestFlag&digestRelationshipsFlag != 0 {
+	nextFlags := raw | (digestFlag & digestEntitiesFlag) | digestEntitiesFlag
+	revs.Entities++
+	if writeRels {
+		nextFlags |= digestRelationshipsFlag
 		revs.Relationships++
 	}
-	if err := ps.writeVaultDigestState(pb.batch, ws, [16]byte(succID), nextFlags, revs); err != nil {
+	if err := ps.writeVaultDigestState(batch, ws, [16]byte(succID), nextFlags, revs); err != nil {
 		return false, fmt.Errorf("repair evolve carry: set digest flag: %w", err)
 	}
-	if err := batch.Commit(); err != nil {
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return false, fmt.Errorf("repair evolve carry: commit: %w", err)
 	}
 

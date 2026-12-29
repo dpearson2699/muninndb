@@ -14,7 +14,9 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/audit"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/logging"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -381,8 +383,8 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 			t.Fatal("timed out waiting for first log entry")
 		}
 
-		if _, ok := authStore.RevokeAdminSession(tok, secret); !ok {
-			t.Fatal("RevokeAdminSession returned false")
+		if _, ok, err := authStore.RevokeAdminSession(tok, secret); !ok || err != nil {
+			t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 		}
 		close(bw.release)
 
@@ -399,8 +401,85 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 		if strings.Contains(body, "secret-log-2") {
 			t.Fatalf("frame 2 was delivered after mid-batch session revocation: %q", body)
 		}
+		if !strings.Contains(body, `"logout"`) {
+			t.Fatalf("expected logout shutdown event, got %q", body)
+		}
+	})
+
+	t.Run("expiry after first log entry stops before entry 2 with auth_revoked", func(t *testing.T) {
+		opts := storage.DefaultOptions()
+		opts.FS = vfs.NewMem()
+		db, err := storage.OpenPebble("ui-midbatch-expiry", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		authStore := auth.NewStore(db)
+		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		var clockMu sync.Mutex
+		authStore.SetClock(func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		})
+		secret := []byte("ui-midbatch-expiry-secret-32byt!")
+		tok, err := auth.NewSessionTokenWithTTL("admin", secret, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ring := logging.NewRingBuffer(16, nil)
+		for i := 1; i <= 5; i++ {
+			ring.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: fmt.Sprintf("expiry-log-%d", i)})
+		}
+
+		srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, ring, nil, nil)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		reg := stream.NewRegistry(stream.DefaultConfig())
+		srv.SetStreamRegistry(reg)
+
+		bw := newBlockingUIWriter("expiry-log-1")
+		req := httptest.NewRequest(http.MethodGet, "/events?after_seq=0", nil)
+		req.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.ServeHTTP(bw, req)
+		}()
+
+		select {
+		case <-bw.onTrigger:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first log entry")
+		}
+
+		clockMu.Lock()
+		now = now.Add(2 * time.Hour)
+		clockMu.Unlock()
+		close(bw.release)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("UI /events handler did not stop after mid-batch session expiry")
+		}
+
+		body := bw.BodyString()
+		if !strings.Contains(body, "expiry-log-1") {
+			t.Fatalf("expected frame 1 to be delivered, got %q", body)
+		}
+		if strings.Contains(body, "expiry-log-2") {
+			t.Fatalf("frame 2 was delivered after mid-batch session expiry: %q", body)
+		}
 		if !strings.Contains(body, `"auth_revoked"`) {
-			t.Fatalf("expected auth_revoked shutdown event, got %q", body)
+			t.Fatalf("expected auth_revoked shutdown event on expiry, got %q", body)
 		}
 	})
 
@@ -451,8 +530,8 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 			t.Fatal("timed out waiting for gap frame")
 		}
 
-		if _, ok := authStore.RevokeAdminSession(tok, secret); !ok {
-			t.Fatal("RevokeAdminSession returned false")
+		if _, ok, err := authStore.RevokeAdminSession(tok, secret); !ok || err != nil {
+			t.Fatalf("RevokeAdminSession returned ok=%v err=%v", ok, err)
 		}
 		close(bw.release)
 
@@ -469,5 +548,114 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 		if strings.Contains(body, "gap-log-") {
 			t.Fatalf("log entry delivered after revocation during gap frame: %q", body)
 		}
+		if !strings.Contains(body, `"logout"`) {
+			t.Fatalf("expected logout shutdown event after gap frame, got %q", body)
+		}
 	})
+}
+
+func TestUILogout_PersistenceFailureReturns500AndDoesNotAuditOKOrClearCookie(t *testing.T) {
+	mem := vfs.NewMem()
+	seedDB, err := pebble.Open("", &pebble.Options{FS: mem})
+	if err != nil {
+		t.Fatalf("open seed pebble: %v", err)
+	}
+	seedAuth := auth.NewStore(seedDB)
+	if err := seedAuth.CreateAdmin("admin", "secret-pass-123"); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seed pebble: %v", err)
+	}
+	db, err := pebble.Open("", &pebble.Options{FS: mem, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("open readonly pebble: %v", err)
+	}
+	defer db.Close()
+
+	authStore := auth.NewStore(db)
+	secret := []byte("ui-logout-fail-secret-32-bytes!!")
+	tok, err := auth.NewSessionToken("admin", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var auditMu sync.Mutex
+	var events []audit.AuditEvent
+	auditLog := audit.New(audit.Config{}, audit.SinkFunc(func(e audit.AuditEvent) error {
+		auditMu.Lock()
+		events = append(events, e)
+		auditMu.Unlock()
+		return nil
+	}))
+
+	srv, err := NewServer(testStaticFS(), stubUIEngine{}, http.NotFoundHandler(), authStore, secret, logging.NewRingBuffer(16, nil), nil, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.SetAuditLogger(auditLog)
+	reg := stream.NewRegistry(stream.DefaultConfig())
+	srv.SetStreamRegistry(reg)
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sseReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/events", nil)
+	sseReq.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+	sseResp, err := ts.Client().Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /events: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	streamDone := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		var out strings.Builder
+		for sc.Scan() {
+			out.WriteString(sc.Text())
+			out.WriteByte('\n')
+		}
+		streamDone <- out.String()
+	}()
+
+	logoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/logout", nil)
+	logoutReq.AddCookie(&http.Cookie{Name: "muninn_session", Value: tok})
+	logoutResp, err := ts.Client().Do(logoutReq)
+	if err != nil {
+		t.Fatalf("POST /api/auth/logout: %v", err)
+	}
+	var bodyBuf bytes.Buffer
+	_, _ = bodyBuf.ReadFrom(logoutResp.Body)
+	logoutResp.Body.Close()
+
+	if logoutResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("logout status on persistence failure = %d, want 500 (body=%q)", logoutResp.StatusCode, bodyBuf.String())
+	}
+	if !strings.Contains(bodyBuf.String(), "failed to persist logout") {
+		t.Fatalf("unexpected error body: %q", bodyBuf.String())
+	}
+	for _, c := range logoutResp.Cookies() {
+		if c.Name == "muninn_session" {
+			t.Fatalf("logout cleared session cookie despite persistence failure: %+v", c)
+		}
+	}
+
+	select {
+	case sseBody := <-streamDone:
+		if !strings.Contains(sseBody, `"logout"`) {
+			t.Fatalf("expected live /events stream to cancel with logout on failed durable logout, got %q", sseBody)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("live /events stream did not close when logout persistence failed")
+	}
+
+	_ = auditLog.Close()
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	for _, e := range events {
+		if e.Action == "auth.logout" && e.Result == "ok" {
+			t.Fatalf("logout persistence failure audited Result=ok: %+v", e)
+		}
+	}
 }

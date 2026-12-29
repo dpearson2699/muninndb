@@ -173,7 +173,11 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 			// Existence, the has-links skip test, the batch write and the
 			// ledger funding all happen under the successor's stripe lock
 			// inside RepairEvolveEntityCarry, atomically per successor.
-			did, err := e.store.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, plugin.DigestEntities)
+			digestFlags := uint16(plugin.DigestEntities)
+			if len(predRels) > 0 {
+				digestFlags |= plugin.DigestRelationships
+			}
+			did, err := e.store.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, digestFlags)
 			if err != nil {
 				return err
 			}

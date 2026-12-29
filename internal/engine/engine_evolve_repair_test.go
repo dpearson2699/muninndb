@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -73,7 +74,7 @@ func TestEvolveEntityLinkRepair_HealsStrippedSuccessor(t *testing.T) {
 	require.NotEmpty(t, engramRelationships(t, eng, ws, succID),
 		"relationship records must be copied forward too")
 
-	flags, err := eng.store.GetDigestFlags(ctx, plugin.ULID(succID))
+	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(succID))
 	require.NoError(t, err)
 	require.NotZero(t, flags&plugin.DigestEntities)
 
@@ -329,7 +330,7 @@ func TestEvolveEntityLinkRepair_SkipsAlreadyDigested(t *testing.T) {
 	require.Empty(t, engramEntities(t, eng, ws, succID), "precondition: successor is stripped (no links)")
 
 	// Simulate ReplayEnrichment having already healed + marked this successor.
-	require.NoError(t, eng.store.SetDigestFlag(ctx, plugin.ULID(succID), plugin.DigestEntities))
+	require.NoError(t, eng.store.SetDigestFlag(ctx, ws, plugin.ULID(succID), plugin.DigestEntities))
 
 	mentionBefore, err := eng.store.GetEntityRecord(ctx, ws, "dana")
 	require.NoError(t, err)
@@ -344,4 +345,108 @@ func TestEvolveEntityLinkRepair_SkipsAlreadyDigested(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, mentionBefore.MentionCount, mentionAfter.MentionCount,
 		"skip must not double-fund the mention ledger")
+}
+
+func TestEvolveEntityLinkRepair_AdvancesRelationshipStageRevAndUpdatedAtForCAS(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	resp, err := eng.Write(ctx, &mbp.WriteRequest{
+		Vault: "test", Concept: "victim-rel", Content: "Carl planted rosemary in spring",
+		Entities: []mbp.InlineEntity{
+			{Name: "Carl", Type: "person"},
+			{Name: "rosemary", Type: "concept"},
+		},
+		EntityRelationships: []mbp.InlineEntityRelationship{
+			{FromEntity: "Carl", ToEntity: "rosemary", RelType: "planted", Weight: 0.9},
+		},
+	})
+	require.NoError(t, err)
+	ws := eng.store.ResolveVaultPrefix("test")
+	oldULID, err := storage.ParseULID(resp.ID)
+	require.NoError(t, err)
+
+	succID := simulateStrippedEvolve(t, eng, ws, oldULID, "Carl planted rosemary in autumn")
+	beforeSucc, err := eng.store.GetEngramUncached(ctx, ws, succID)
+	require.NoError(t, err)
+	preRepairUpdatedAt := beforeSucc.UpdatedAt
+	inputRev := enrichmentInputRev(beforeSucc)
+
+	repaired, _, err := eng.repairEvolveEntityLinksOnce(ws)
+	require.NoError(t, err)
+	require.Equal(t, 1, repaired)
+
+	afterSucc, err := eng.store.GetEngramUncached(ctx, ws, succID)
+	require.NoError(t, err)
+	require.True(t, afterSucc.UpdatedAt.After(preRepairUpdatedAt),
+		"repair must monotonically advance UpdatedAt: before=%v after=%v", preRepairUpdatedAt, afterSucc.UpdatedAt)
+
+	flags, revs, err := eng.store.GetDigestState(ctx, ws, succID)
+	require.NoError(t, err)
+	require.NotZero(t, flags&plugin.DigestEntities)
+	require.NotZero(t, flags&plugin.DigestRelationships)
+	require.Equal(t, uint64(1), revs.Entities)
+	require.Equal(t, uint64(1), revs.Relationships)
+
+	rev0 := uint64(0)
+	_, err = eng.ApplyEnrichment(ctx, "test", &EnrichmentApplyRequest{
+		ID: succID.String(),
+		Relationships: []EnrichmentApplyRelationship{
+			{FromEntity: "Carl", ToEntity: "rosemary", RelType: "stale_rel", Weight: 0.5},
+		},
+		StagesCompleted:  []string{"relationships"},
+		ExpectedInputRev: &inputRev,
+		ExpectedStageRev: &rev0,
+	})
+	require.True(t, errors.Is(err, ErrEnrichmentConflict),
+		"pre-repair relationship edit expecting stage rev 0 must conflict, got %v", err)
+
+	_, err = eng.ApplyEnrichment(ctx, "test", &EnrichmentApplyRequest{
+		ID: succID.String(),
+		Relationships: []EnrichmentApplyRelationship{
+			{FromEntity: "Carl", ToEntity: "rosemary", RelType: "stale_ts_rel", Weight: 0.5},
+		},
+		StagesCompleted:   []string{"relationships"},
+		ExpectedUpdatedAt: preRepairUpdatedAt,
+	})
+	require.True(t, errors.Is(err, ErrEnrichmentConflict),
+		"pre-repair relationship edit expecting old UpdatedAt must conflict, got %v", err)
+
+	resp2, err := eng.Write(ctx, &mbp.WriteRequest{
+		Vault: "test", Concept: "victim-existing-rel", Content: "Ada built engine",
+		Entities: []mbp.InlineEntity{
+			{Name: "Ada", Type: "person"},
+			{Name: "engine", Type: "concept"},
+		},
+		EntityRelationships: []mbp.InlineEntityRelationship{
+			{FromEntity: "Ada", ToEntity: "engine", RelType: "built", Weight: 0.9},
+		},
+	})
+	require.NoError(t, err)
+	old2, err := storage.ParseULID(resp2.ID)
+	require.NoError(t, err)
+	succ2 := simulateStrippedEvolve(t, eng, ws, old2, "Ada tuned engine")
+	succ2Before, err := eng.store.GetEngramUncached(ctx, ws, succ2)
+	require.NoError(t, err)
+	_, err = eng.ApplyEnrichment(ctx, "test", &EnrichmentApplyRequest{
+		ID: succ2.String(),
+		Relationships: []EnrichmentApplyRelationship{
+			{FromEntity: "Ada", ToEntity: "engine", RelType: "tuned", Weight: 0.95},
+		},
+		StagesCompleted:   []string{"relationships"},
+		ExpectedUpdatedAt: succ2Before.UpdatedAt,
+	})
+	require.NoError(t, err)
+
+	repaired2, _, err := eng.repairEvolveEntityLinksOnce(ws)
+	require.NoError(t, err)
+	require.Equal(t, 1, repaired2)
+	rels2 := engramRelationships(t, eng, ws, succ2)
+	require.Len(t, rels2, 1, "repair must not clobber or append over existing relationship edits")
+	require.Equal(t, "tuned", rels2[0].RelType)
+	_, revs2, err := eng.store.GetDigestState(ctx, ws, succ2)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), revs2.Entities)
+	require.Equal(t, uint64(1), revs2.Relationships)
 }

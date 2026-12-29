@@ -127,3 +127,26 @@ func TestRelationAliases_UniformLowercaseCanonicalization(t *testing.T) {
 		t.Fatalf("ResolveRelationsAlias values = %v, want [supports supersedes]", rels.Values)
 	}
 }
+
+func TestResolveEntityPredicateAlias_PreservesCaseExactPredicatesAndDetectsConflict(t *testing.T) {
+	upper, err := ResolveEntityPredicateAlias(map[string]any{"relation": " Owns "})
+	if err != nil || !upper.Found || upper.Value != "Owns" {
+		t.Fatalf("ResolveEntityPredicateAlias(Owns) = (%+v, %v), want Value=Owns", upper, err)
+	}
+	lower, err := ResolveEntityPredicateAlias(map[string]any{"rel_type": "owns"})
+	if err != nil || !lower.Found || lower.Value != "owns" || len(lower.Notes) == 0 {
+		t.Fatalf("ResolveEntityPredicateAlias(rel_type=owns) = (%+v, %v), want Value=owns with note", lower, err)
+	}
+	same, err := ResolveEntityPredicateAlias(map[string]any{"relation": "Owns", "rel_type": "Owns"})
+	if err != nil || !same.Found || same.Value != "Owns" || len(same.Notes) == 0 {
+		t.Fatalf("ResolveEntityPredicateAlias(matching) = (%+v, %v), want Value=Owns with note", same, err)
+	}
+	if _, err := ResolveEntityPredicateAlias(map[string]any{"relation": "Owns", "rel_type": "owns"}); err == nil {
+		t.Fatal("expected conflict error when relation and rel_type differ only by case for free-form entity predicates")
+	} else {
+		var appErr *Error
+		if !errors.As(err, &appErr) || appErr.Code != CodeInvalidArgument {
+			t.Fatalf("expected CodeInvalidArgument, got %v", err)
+		}
+	}
+}

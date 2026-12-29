@@ -576,6 +576,54 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	}, nil
 }
 
+func (e *Engine) RetryEnrichment(ctx context.Context, vault string, id storage.ULID, store plugin.EnrichmentStore, enricher plugin.EnrichPlugin) error {
+	if err := e.refuseWrite(ctx); err != nil {
+		return err
+	}
+	if enricher == nil {
+		enricher = e.enrichPlugin
+	}
+	if enricher == nil {
+		return errors.New("no enrich plugin configured")
+	}
+	if store == nil {
+		store = plugin.NewEnrichmentStore(e.store, "plugin:enrich")
+	}
+
+	ws, releaseRead, err := e.vaults.Begin(vault)
+	if err != nil {
+		return err
+	}
+	ref := plugin.EngramRef{WS: ws, ID: id}
+	eng, err := e.store.GetEngramUncached(ctx, ref.WS, ref.ID)
+	if err != nil {
+		releaseRead()
+		return fmt.Errorf("get engram: %w", err)
+	}
+	pending, err := plugin.PendingEnrichmentStages(ctx, store, ref, eng)
+	releaseRead()
+	if err != nil {
+		return err
+	}
+	if pending == 0 {
+		return plugin.ErrNothingToEnrich
+	}
+
+	result, enrichErr := enricher.Enrich(ctx, eng, pending)
+	if result == nil && enrichErr != nil {
+		return enrichErr
+	}
+
+	ws, releaseWrite, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return errors.Join(enrichErr, err)
+	}
+	defer releaseWrite()
+	ref.WS = ws
+
+	return errors.Join(enrichErr, plugin.PersistEnrichmentResult(ctx, store, ref, pending, result))
+}
+
 func enrichmentInputRev(eng *storage.Engram) uint64 {
 	if eng == nil {
 		return 0

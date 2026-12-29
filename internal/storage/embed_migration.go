@@ -139,13 +139,7 @@ func (ps *PebbleStore) queueEmbedReset(batch *pebble.Batch, ws [8]byte, row embe
 	testRMWPoint("ClearEmbedFlagsForVault", ws, id)
 	writeDigest := digest == nil || flags&embedMask != 0
 	if writeDigest {
-		var next []byte
-		if isVaultScopedDigestMarker(digest) {
-			next = encodeDigestFlagsWithVaultMarker(flags &^ embedMask)
-		} else {
-			next = encodeDigestFlags(flags &^ embedMask)
-		}
-		if err := batch.Set(flagKey, next, nil); err != nil {
+		if err := batch.Set(flagKey, encodeDigestFlags(flags&^embedMask), nil); err != nil {
 			return false, err
 		}
 	}
