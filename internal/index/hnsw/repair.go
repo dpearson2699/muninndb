@@ -55,12 +55,18 @@ func (idx *Index) setRepairStatus(f func(s *RebuildStatus)) {
 	f(idx.repair.status)
 }
 
-func (idx *Index) stopRepair() {
+func (idx *Index) cancelRepair() <-chan struct{} {
 	idx.repair.mu.Lock()
 	cancel, done := idx.repair.cancel, idx.repair.done
 	idx.repair.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	return done
+}
+
+func (idx *Index) stopRepair() {
+	if done := idx.cancelRepair(); done != nil {
 		<-done
 	}
 }
@@ -104,31 +110,27 @@ func (idx *Index) startRepair() error {
 			idx.mu.RLock()
 			disk := idx.diskOnly
 			idx.mu.RUnlock()
-			if disk {
-				if done := idx.budget.buildsDone(); done != nil {
-					select {
-					case <-done:
-					case <-ctx.Done():
-					}
-				}
-			}
-			var changedDuringReload bool
+			var retryDisk bool
+			var need int64
 			release, err := acquireBuilder(ctx, spaceKey{vault: idx.ws})
 			if err != nil {
 				idx.setRepairStatus(func(s *RebuildStatus) { s.State = "cancelled" })
 			} else {
 				if disk {
-					changedDuringReload = idx.reload(ctx)
+					retryDisk, need = idx.reload(ctx)
+					idx.stage("reload")
 				} else {
 					idx.rebuild(ctx)
 				}
 				release()
 			}
+			if retryDisk && need > 0 {
+				idx.budget.waitFor(ctx, need)
+			}
 			idx.mu.Lock()
-			retry := changedDuringReload || idx.RebuildStatus().State == "done" && (idx.needsBuild() || idx.exact() && idx.delta.size > 0)
-			if idx.diskOnly && !disk {
-				idx.releaseImage()
-				retry = true
+			retry := idx.RebuildStatus().State == "done" && (idx.needsBuild() || idx.exact() && idx.delta.size > 0)
+			if idx.diskOnly {
+				retry = !disk || retryDisk
 			}
 			if ctx.Err() != nil || idx.closed || !retry {
 				idx.running = false
@@ -213,7 +215,7 @@ func (idx *Index) rebuild(ctx context.Context) {
 		}
 		idx.hold.bytes -= next.bytes
 		staging.bytes += next.bytes
-		idx.hold.release()
+		idx.hold.retire()
 		idx.hold = staging
 		idx.base.Store(g)
 		idx.delta = next

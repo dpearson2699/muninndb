@@ -281,24 +281,35 @@ func (idx *Index) put(id [16]byte, vec []float32, present bool) error {
 		idx.deferred()
 		return nil
 	}
-	if present && idx.replaceExact(id, v) {
-		return nil
-	}
-	if !present && idx.appendExact(id, v) {
-		idx.count++
-		idx.sequence++
-		if idx.legacy || idx.forceGraph {
-			idx.startRepair()
+	for {
+		if present && idx.replaceExact(id, v) {
+			return nil
 		}
-		return nil
-	}
-	old, _ := idx.delta.get(id)
-	extra := deltaBytes(v)
-	if idx.hold.refs.Load() == 1 && idx.pending == nil {
-		extra -= deltaBytes(old)
-		idx.reclaim()
-	}
-	if !idx.hold.grow(extra) {
+		if !present && idx.appendExact(id, v) {
+			idx.count++
+			idx.sequence++
+			if idx.legacy || idx.forceGraph {
+				idx.startRepair()
+			}
+			return nil
+		}
+		old, _ := idx.delta.get(id)
+		extra := deltaBytes(v)
+		if idx.hold.refs.Load() == 1 && idx.pending == nil {
+			extra -= deltaBytes(old)
+			idx.reclaim()
+		}
+		ok, transient := idx.hold.tryGrow(extra)
+		if ok {
+			break
+		}
+		if idx.pending != nil {
+			done := idx.cancelRepair()
+			idx.mu.Unlock()
+			<-done
+			idx.mu.Lock()
+			continue
+		}
 		if !idx.persist {
 			return ErrMemoryBudget
 		}
@@ -307,11 +318,10 @@ func (idx *Index) put(id [16]byte, vec []float32, present bool) error {
 		}
 		idx.sequence++
 		idx.diskOnly = true
-		if idx.pending == nil {
-			idx.releaseImage()
-		}
+		pinned := idx.hold.refs.Load() > 1
+		idx.releaseImage()
 		idx.deferred()
-		if !idx.running && idx.budget.buildsDone() != nil {
+		if !idx.running && (transient || pinned) {
 			idx.startRepair()
 		}
 		return nil
@@ -348,7 +358,7 @@ func (idx *Index) appendExact(id [16]byte, v []float32) bool {
 		if hold == nil {
 			return false
 		}
-		idx.hold.release()
+		idx.hold.retire()
 		idx.hold = hold
 		next.slab = make([]float32, len(g.slab), capacity*idx.dim)
 		copy(next.slab, g.slab)
@@ -422,7 +432,7 @@ func (idx *Index) Close() {
 }
 
 func (idx *Index) releaseImage() {
-	idx.hold.release()
+	idx.hold.retire()
 	idx.hold = idx.budget.reserve(0)
 	idx.base.Store(&GraphImage{})
 	idx.delta = overlay{}

@@ -110,41 +110,59 @@ func (idx *Index) load() error {
 		hold.release()
 		return err
 	}
-	idx.hold.release()
-	idx.hold = hold
-	idx.base.Store(src)
+	v := view{graph: src, hold: hold, sequence: idx.sequence}
+	idx.restoreGraph(snap, &v)
+	idx.install(v)
+	return nil
+}
+
+func (idx *Index) install(v view) {
+	idx.hold.retire()
+	idx.hold = v.hold
+	idx.sequence = v.sequence
+	idx.delta = v.delta
+	idx.base.Store(v.graph)
+}
+
+func (idx *Index) restoreGraph(snap *pebble.Snapshot, v *view) (waitBytes int64) {
+	src := v.graph
+	n, d := len(src.ids), src.dim
 	if n == 0 || small(n, d) && !idx.forceGraph && !idx.legacy {
-		return nil
+		return 0
 	}
 	m := idx.manifest(snap)
-	if m.Count == 0 || int(m.Count) > n {
-		return nil
+	if m.Count == 0 || uint64(m.Count) > uint64(n) {
+		return 0
 	}
-	idx.sequence = max(idx.sequence, m.Sequence+1)
+	v.sequence = max(v.sequence, m.Sequence+1)
 	edgeCount := int(m.Count) * (M0 + 1)
 	p := Params{Space: idx.ws}
 	for _, id := range src.ids {
 		edgeCount += int(levelFor(p, id)) * (M + 1)
 	}
-	staging := idx.budget.reserve(loadGraphBytes(int(m.Count), n, d, edgeCount))
+	size := loadGraphBytes(int(m.Count), n, d, edgeCount)
+	staging, transient := idx.budget.tryReserve(size)
 	if staging == nil {
-		return nil
+		if transient {
+			return v.hold.bytes + size
+		}
+		return 0
 	}
 	g, delta, err := idx.readGraph(snap, src, m, edgeCount)
 	if err != nil || !staging.grow(g.bytes()+delta.bytes-staging.bytes) {
 		staging.release()
-		return nil
+		return 0
 	}
-	hold.release()
-	idx.hold = staging
-	idx.delta = delta
-	idx.base.Store(g)
-	return nil
+	v.hold.release()
+	v.hold = staging
+	v.delta = delta
+	v.graph = g
+	return 0
 }
 
-func (idx *Index) scanDisk(ctx context.Context, dim int, offer func([16]byte, []float32)) error {
+func (idx *Index) scanDisk(ctx context.Context, reader pebble.Reader, dim int, offer func([16]byte, []float32)) error {
 	lo := append([]byte{7}, idx.ws[:]...)
-	it, err := idx.db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: keys.PrefixUpperBound(lo)})
+	it, err := reader.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: keys.PrefixUpperBound(lo)})
 	if err != nil {
 		return err
 	}
@@ -175,19 +193,22 @@ func (idx *Index) scanDisk(ctx context.Context, dim int, offer func([16]byte, []
 	return it.Error()
 }
 
-func (idx *Index) reload(ctx context.Context) (retry bool) {
+func (idx *Index) reload(ctx context.Context) (retryDisk bool, waitBytes int64) {
 	idx.mu.Lock()
 	n, d, seq := idx.count, idx.dim, idx.sequence
-	hold := idx.budget.reserve(flatBytes(n, d))
+	size := flatBytes(n, d)
+	hold, transient := idx.budget.tryReserve(size)
 	if hold == nil {
 		idx.deferred()
 		idx.mu.Unlock()
-		return false
+		return transient, size
 	}
 	idx.mu.Unlock()
+	snap := idx.db.NewSnapshot()
+	defer snap.Close()
 	g := &GraphImage{sequence: seq, dim: d, ids: make([][16]byte, 0, n), slots: make(map[[16]byte]uint32, n), slab: make([]float32, n*d)}
 	overflow := false
-	err := idx.scanDisk(ctx, d, func(id [16]byte, v []float32) {
+	err := idx.scanDisk(ctx, snap, d, func(id [16]byte, v []float32) {
 		if len(g.ids) == n {
 			overflow = true
 			return
@@ -197,6 +218,10 @@ func (idx *Index) reload(ctx context.Context) (retry bool) {
 		g.ids = append(g.ids, id)
 		copy(g.vector(slot), v)
 	})
+	v := view{graph: g, hold: hold, sequence: seq}
+	if err == nil && !overflow && len(g.ids) == n {
+		waitBytes = idx.restoreGraph(snap, &v)
+	}
 	idx.writes.Lock()
 	defer idx.writes.Unlock()
 	idx.mu.Lock()
@@ -205,23 +230,32 @@ func (idx *Index) reload(ctx context.Context) (retry bool) {
 		err = ctx.Err()
 	}
 	if err == nil && seq != idx.sequence {
-		hold.release()
-		return true
+		v.release()
+		return true, 0
 	}
 	if err == nil && (overflow || len(g.ids) != n) {
 		err = errors.New("hnsw: vectors changed during reload")
 	}
 	if err != nil {
-		hold.release()
-		idx.setRepairStatus(func(s *RebuildStatus) { s.State = "failed"; s.Error = err.Error() })
-		return false
+		v.release()
+		idx.setRepairStatus(func(s *RebuildStatus) {
+			s.State = "failed"
+			if errors.Is(err, context.Canceled) {
+				s.State = "cancelled"
+			}
+			s.Error = err.Error()
+		})
+		return false, 0
 	}
-	idx.hold.release()
-	idx.hold = hold
-	idx.base.Store(g)
+	if waitBytes > 0 {
+		v.release()
+		idx.deferred()
+		return true, waitBytes
+	}
+	idx.install(v)
 	idx.diskOnly = false
 	idx.setRepairStatus(func(s *RebuildStatus) {
 		*s = RebuildStatus{State: "done", Kind: "full", Vectors: n, Done: n, Total: n}
 	})
-	return false
+	return true, 0
 }

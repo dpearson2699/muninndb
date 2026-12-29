@@ -293,7 +293,7 @@ func (view view) search(ctx context.Context, query []float32, k, ef int, retired
 	}
 	if view.disk != nil {
 		f.stats.ExactScan = true
-		if err := view.disk.scanDisk(ctx, view.dim, offer); err != nil {
+		if err := view.disk.scanDisk(ctx, view.disk.db, view.dim, offer); err != nil {
 			return nil, nil, f.stats, err
 		}
 		return w.best.results(k), w.shadows.results(shadowBudget), f.stats, nil

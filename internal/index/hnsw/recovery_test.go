@@ -3,7 +3,9 @@ package hnsw
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -54,6 +56,9 @@ func TestSmallVaultCompactsAfterPinnedWrites(t *testing.T) {
 	}
 	reg.WaitRepairs()
 	checkFlat(t, idx, 49)
+	if s := reg.RebuildStatus(ws); s.State != "done" || s.Done != 49 || s.Total != 49 {
+		t.Fatalf("compaction status %+v", s)
+	}
 	got, err := reg.Search(t.Context(), ws, q, 50)
 	if err != nil || len(got) != 49 || got[0].ID != c.ids[0] || got[0].Score != 1 {
 		t.Fatalf("updated ranking %v: %v", got, err)
@@ -181,38 +186,170 @@ func TestDiskCountsAndRecovery(t *testing.T) {
 }
 
 func TestInsertDuringTightRebuild(t *testing.T) {
+	db := memPebble(t)
+	defer db.Close()
 	ws := [8]byte{23}
-	reg, db, c, gate := repairAt(t, "built", ws)
+	c := makeCorpus("uniform", 16, 120, 23)
+	persistCorpus(t, c, db, ws, false).Close()
+	reg := graphRegistry(db)
 	defer reg.Close()
-	idx := reg.get(ws)
-	other := NewRegistryWithBudget(db, 0, 0, reg.budget)
-	defer other.Close()
-	ws2 := [8]byte{24}
-	if err := other.Insert(t.Context(), ws2, c.ids[0], c.vecs[0]); err != nil {
-		close(gate.release)
+	gate := newStageGate("built")
+	reg.repairHook = gate.hook
+	if err := reg.RebuildVault(ws); err != nil {
 		t.Fatal(err)
 	}
+	gate.wait(t)
+	idx := reg.get(ws)
+	before := idx.manifest(db).Generation
 	reg.SetMaxBytes(reg.ResidentBytes())
 	id := [16]byte{255, 255}
 	q := make([]float32, c.dim)
 	q[0] = 1
-	err := reg.Insert(t.Context(), ws, id, q)
-	err2 := other.Insert(t.Context(), ws2, id, q)
+	inserted := make(chan error, 1)
+	go func() { inserted <- reg.Insert(t.Context(), ws, id, q) }()
+	select {
+	case <-idx.repair.ctx.Done():
+		close(gate.release)
+		if err := <-inserted; err != nil {
+			t.Fatal(err)
+		}
+	case err := <-inserted:
+		close(gate.release)
+		t.Fatalf("insert returned without cancelling optional rebuild: %v", err)
+	case <-time.After(watchdog):
+		close(gate.release)
+		<-inserted
+		t.Fatal("insert blocked on optional rebuild")
+	}
+	reg.WaitRepairs()
+	got, _, stats, err := reg.SearchLive(t.Context(), ws, q, 1, nil, 0)
+	if s := reg.RebuildStatus(ws); s.State != "cancelled" || idx.manifest(db).Generation != before || stats.ExactScan || err != nil || len(got) != 1 || got[0].ID != id {
+		t.Fatalf("status=%+v stats=%+v hits=%v error=%v", s, stats, got, err)
+	}
+}
+
+func TestInsertAcrossSiblingPublication(t *testing.T) {
+	for _, timing := range []string{"before", "after"} {
+		t.Run(timing, func(t *testing.T) {
+			ws, sibling := [8]byte{26}, [8]byte{27}
+			reg, db, c, gate := repairAt(t, "built", ws)
+			defer reg.Close()
+			other := NewRegistryWithBudget(db, 0, 0, reg.budget)
+			defer other.Close()
+			attempted := make(chan struct{})
+			signal := sync.OnceFunc(func() { close(attempted) })
+			other.repairHook = func(_ [8]byte, stage string) {
+				if stage == "reload" {
+					signal()
+				}
+			}
+			publish := sync.OnceFunc(func() {
+				close(gate.release)
+				reg.WaitRepairs()
+			})
+			defer publish()
+			if err := other.Insert(t.Context(), sibling, c.ids[0], c.vecs[0]); err != nil {
+				t.Fatal(err)
+			}
+			reg.SetMaxBytes(reg.ResidentBytes())
+			id := [16]byte{255, 255}
+			var once sync.Once
+			_, _, _, err := reg.SearchLive(t.Context(), ws, c.vecs[0], 1, func([16]byte) bool {
+				once.Do(func() {
+					if timing == "after" {
+						publish()
+					}
+					if err := other.Insert(t.Context(), sibling, id, c.vecs[1]); err != nil {
+						t.Fatal(err)
+					}
+					publish()
+					select {
+					case <-attempted:
+					case <-time.After(watchdog):
+						t.Fatal("no recovery attempt while the old image was pinned")
+					}
+					if s := other.RebuildStatus(sibling); s.State != "deferred" {
+						t.Fatalf("expected deferred recovery while the search pins the old image: %+v", s)
+					}
+				})
+				return false
+			}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other.WaitRepairs()
+			checkFlat(t, other.get(sibling), 2)
+			got, err := other.Search(t.Context(), sibling, c.vecs[1], 1)
+			if err != nil || len(got) != 1 || got[0].ID != id {
+				t.Fatalf("hits=%v error=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestInsertAfterReload(t *testing.T) {
+	db := memPebble(t)
+	defer db.Close()
+	reg := NewRegistry(db)
+	defer reg.Close()
+	ws := [8]byte{32}
+	gate := newStageGate("reload")
+	pause := sync.OnceFunc(func() { gate.hook(ws, "reload") })
+	reg.repairHook = func(_ [8]byte, stage string) {
+		if stage == "reload" {
+			pause()
+		}
+	}
+	reg.SetMaxBytes(1)
+	if err := reg.Insert(t.Context(), ws, [16]byte{1}, []float32{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	reg.SetMaxBytes(0)
+	if err := reg.RebuildVault(ws); err != nil {
+		t.Fatal(err)
+	}
+	gate.wait(t)
+	idx := reg.get(ws)
+	pinned := idx.pin()
+	reg.SetMaxBytes(reg.ResidentBytes())
+	err := reg.Insert(t.Context(), ws, [16]byte{2}, []float32{0, 1})
+	reg.SetMaxBytes(0)
+	pinned.release()
 	close(gate.release)
-	if err2 != nil {
-		t.Fatal(err2)
-	}
-	other.WaitRepairs()
-	if other.get(ws2).diskOnly || other.VaultVectors(ws2) != 2 {
-		t.Fatalf("shared budget recovery failed: %+v", other.RebuildStatus(ws2))
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg.WaitRepairs()
-	got, err := reg.Search(t.Context(), ws, q, 1)
-	if idx.diskOnly || idx.Len() != len(c.ids)+1 || err != nil || len(got) != 1 || got[0].ID != id {
-		t.Fatalf("disk=%v count=%d hits=%v error=%v", idx.diskOnly, idx.Len(), got, err)
+	checkFlat(t, idx, 2)
+}
+
+func TestRestoreGraphAfterSiblingRebuild(t *testing.T) {
+	reg, db, _, gate := repairAt(t, "built", [8]byte{28})
+	defer reg.Close()
+	publish := sync.OnceFunc(func() { close(gate.release) })
+	defer publish()
+	ws := [8]byte{30}
+	c := makeCorpus("uniform", 16, 120, 23)
+	persistCorpus(t, c, db, ws, false).Close()
+	other := NewRegistryWithBudget(db, 0, 0, reg.budget)
+	other.forceGraph = true
+	defer other.Close()
+	other.VaultVectors(ws)
+	limit := reg.ResidentBytes()
+	reg.SetMaxBytes(limit)
+	id := [16]byte{255, 255}
+	q := make([]float32, c.dim)
+	q[0] = 1
+	err := other.Insert(t.Context(), ws, id, q)
+	publish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.WaitRepairs()
+	other.WaitRepairs()
+	got, _, stats, err := other.SearchLive(t.Context(), ws, q, 1, nil, 0)
+	if limit >= stagingBytes(121, c.dim) || reg.ResidentBytes() > limit || stats.ExactScan || err != nil || len(got) != 1 || got[0].ID != id {
+		t.Fatalf("limit=%d status=%+v stats=%+v hits=%v error=%v", limit, other.RebuildStatus(ws), stats, got, err)
 	}
 }
 

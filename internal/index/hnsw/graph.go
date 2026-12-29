@@ -201,7 +201,7 @@ func Build(ctx context.Context, s VectorSnapshot, p Params) (*GraphImage, error)
 
 func (g *GraphImage) Close() {
 	if !g.closed.Swap(true) && g.owned != nil {
-		g.owned.release()
+		g.owned.retire()
 	}
 }
 
@@ -242,6 +242,9 @@ func build(ctx context.Context, s VectorSnapshot, p Params, normalized, legacy b
 		}
 	}
 	if n == 0 || (small(n, g.dim) && !p.ForceGraphForTest && !legacy) {
+		if progress != nil {
+			progress.Store(int64(n))
+		}
 		return g, nil
 	}
 	g.allocateLayers(p)
