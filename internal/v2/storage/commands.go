@@ -62,7 +62,7 @@ func (s *Store) dispatchCommand(scratch *cmdScratch, grant policy.Grant, req Pre
 		return results, nil
 	}
 	if req.preparedKind() == cmdCreateVault {
-		return s.execCreateVault(scratch, physicalDatasetID, req.(*PreparedCreateVault))
+		return s.execCreateVault(scratch, physicalDatasetID, req.(*PreparedCreateVault), nowNs)
 	}
 
 	if datasetCommand(req.preparedKind()) && grant.VaultID() == [16]byte{} {
@@ -146,7 +146,7 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 	}
 }
 
-func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte, cmd *PreparedCreateVault) (CreateVaultResult, error) {
+func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte, cmd *PreparedCreateVault, nowNs int64) (CreateVaultResult, error) {
 	byIDKey := prefix.GlobalVaultNameByIDKey(physicalDatasetID, cmd.vaultID)
 	if _, found, err := scratch.Get(byIDKey); err != nil {
 		return CreateVaultResult{}, err
@@ -183,6 +183,13 @@ func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte,
 		return CreateVaultResult{}, err
 	}
 	scratch.Set(prefix.VaultStatsKey(scope), encStats)
+	if cmd.initial != nil {
+		for _, change := range cmd.initial.commands {
+			if _, err := change.(domainMutation).execute(scratch, scope, nowNs); err != nil {
+				return CreateVaultResult{}, err
+			}
+		}
+	}
 	scratch.newIncarnations[cmd.vaultID] = cmd.incarnationID
 	scratch.vaultNames[cmd.name] = cmd.vaultID
 

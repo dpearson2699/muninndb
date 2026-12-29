@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/oklog/ulid/v2"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
@@ -300,6 +301,7 @@ type EntityReader interface {
 type GrantVerifier func(g policy.Grant, nowNs int64) error
 
 type Options struct {
+	Lock                  *pebble.Lock
 	Path                  string
 	FS                    vfs.FS
 	InMemoryStaging       bool
@@ -664,6 +666,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 }
 
 type PreparedCreateVault struct {
+	initial       *PreparedBatch
 	frozen        bool
 	name          string
 	vaultID       [16]byte

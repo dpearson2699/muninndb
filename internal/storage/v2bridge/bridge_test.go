@@ -12,6 +12,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
@@ -612,5 +613,100 @@ func TestRetireForkWithDescendants(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, storage.StateSoftDeleted, e.State)
 	}
+	f.check(t)
+}
+
+func TestEngineFeedbackAndIndexMaintenance(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "orchard")
+	require.NoError(t, f.DeleteVaultNameOnly(ctx, "sample", ws))
+	require.True(t, f.VaultNameExists("sample"))
+	count, err := f.RebuildFTS(ctx, ws)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	hits, err := fts.NewV2Index(f.Store).Search(ctx, ws, "orchard", 10)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Equal(t, [16]byte(key), hits[0].ID)
+	now := time.Unix(0, f.clock.NowUnixNano())
+	day := now.Unix() / 86400
+	cred := [8]byte{1}
+	for i := range 200 {
+		_, first, bump, err := f.UpsertRecallDayMarker(ctx, ws, day, key, cred, now.UnixMilli()+int64(i), true, storage.DayMarkerPost{Positive: i%2 == 0})
+		require.NoError(t, err)
+		require.Equal(t, i == 0, first)
+		require.Equal(t, i == 0, bump)
+		f.RecordFeedback(ctx, ws, scoring.FeedbackSignal{EngramID: key, Timestamp: now.Add(time.Duration(i) * time.Second), Accessed: true})
+	}
+	weights, ok, err := f.GetVaultWeights(ctx, ws)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 1, weights.UpdateCount)
+	markers := 0
+	require.NoError(t, f.ScanRecallDayMarkers(ctx, ws, day, day, func(id storage.ULID, c [8]byte, m *storage.RecallDayMarker) error {
+		markers++
+		require.Equal(t, key, id)
+		require.Equal(t, cred, c)
+		require.EqualValues(t, 200, m.Posts)
+		require.EqualValues(t, 100, m.Positive)
+		require.EqualValues(t, 100, m.Negative)
+		return nil
+	}))
+	require.Equal(t, 1, markers)
+	f.check(t)
+}
+
+func TestEngineEnrichmentAndPending(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "orchard")
+	e, err := f.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	hash := storage.EnrichmentInputHash(e)
+	applied, err := f.ApplyEmbeddingAtomic(ctx, ws, key, []float32{0, 1}, 2, hash, nil)
+	require.NoError(t, err)
+	require.True(t, applied)
+	result, err := f.ApplyEnrichmentAtomicWithOutcome(ctx, ws, key, storage.EnrichmentBundle{RequireLive: true, ExpectedInputHash: hash, ApplySummary: true, Summary: "fruit trees"})
+	require.NoError(t, err)
+	require.EqualValues(t, 0x42, result.DigestFlags)
+	e, err = f.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	require.Equal(t, "fruit trees", e.Summary)
+	require.Equal(t, []float32{0, 1}, e.Embedding)
+	require.False(t, e.CallerVector)
+	next := f.write(t, "blossom")
+	work, err := f.PendingEngrams(ctx, 2, 10)
+	require.NoError(t, err)
+	require.Len(t, work.Ranges, 1)
+	it := f.OpenPending(ctx, work.Ranges[0])
+	require.True(t, it.Next())
+	require.Equal(t, next, it.Engram().ID)
+	require.False(t, it.Next())
+	require.NoError(t, it.Close())
+	f.check(t)
+}
+
+func TestMergeDuplicateTagsAndArchive(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	survivor := f.write(t, "tree")
+	duplicate := f.write(t, "orchard")
+	require.NoError(t, f.UpdateTags(ctx, f.ws, duplicate, []string{"fruit:apple", "ripe"}))
+	cluster := storage.DuplicateCluster{Survivor: survivor, Duplicates: []storage.ULID{survivor, duplicate, duplicate}}
+	unlock := f.LockDuplicateCluster(cluster)
+	merge, err := f.MergeDuplicatesLocked(ctx, f.ws, cluster)
+	unlock()
+	require.NoError(t, err)
+	require.Equal(t, 1, merge.Archived)
+	require.NotNil(t, merge.Tags)
+	require.Equal(t, []string{"fruit:apple"}, merge.Tags.PreviousTags)
+	require.Equal(t, []string{"fruit:apple", "ripe"}, merge.Tags.Engram.Tags)
+	got, err := f.GetEngram(ctx, f.ws, survivor)
+	require.NoError(t, err)
+	require.Equal(t, merge.Tags.Engram.Tags, got.Tags)
+	archived, err := f.GetEngram(ctx, f.ws, duplicate)
+	require.NoError(t, err)
+	require.Equal(t, storage.StateArchived, archived.State)
 	f.check(t)
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/provenance"
+	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -83,7 +84,23 @@ func (b *StoreBatch) WriteEngramOp(ctx context.Context, ws [8]byte, e *storage.E
 }
 
 func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *storage.Engram, op string, details *provenance.Details) error {
-	in, err := b.s.rememberInput(ctx, ws, e)
+	var space [32]byte
+	if e != nil && e.InitialSpace != nil && e.InitialSpace.Native != nil {
+		m := e.InitialSpace.Native
+		spec, err := rt.StorageSpec(m.Specs[m.State.Active.ID])
+		if err != nil {
+			return b.add(ctx, ws, nil, err)
+		}
+		space = spec.SpaceID()
+		register, err := v2.PrepareRegisterSpace(spec)
+		if err = b.add(ctx, ws, register, err); err != nil {
+			return err
+		}
+		if err = b.add(ctx, ws, v2.PrepareInitializeSpace(space), nil); err != nil {
+			return err
+		}
+	}
+	in, err := b.s.rememberInput(ctx, ws, e, space)
 	if err != nil {
 		return b.add(ctx, ws, nil, err)
 	}

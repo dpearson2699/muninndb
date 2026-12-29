@@ -217,7 +217,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if !merge {
 			e.AccessCount = 0
 		}
-		in, err := s.rememberInput(ctx, ws, e)
+		in, err := s.rememberInput(ctx, ws, e, [32]byte{})
 		if err != nil {
 			return result, err
 		}

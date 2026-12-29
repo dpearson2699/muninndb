@@ -11,15 +11,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/provider"
+	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,7 +130,34 @@ func spaceWait(t *testing.T, e *Engine, match func(SpaceStatus) bool) SpaceStatu
 	return status
 }
 
+func openV2SpaceEngine(t *testing.T, dir, model string, c *spaceClient, clock *spaceClock, off bool) (*Engine, func()) {
+	t.Helper()
+	wall := policy.NewManualClock(clock.Now().UnixNano())
+	budget := hnsw.NewMemoryBudget(64 << 20)
+	runtime, err := rt.Open(t.Context(), rt.Config{Storage: v2.Options{Path: dir, FS: vfs.Default, Clock: wall}, GraphBudget: budget})
+	require.NoError(t, err)
+	store := v2bridge.New(runtime, wall)
+	index := fts.NewV2Index(store)
+	reg := hnsw.NewV2Registry(store, budget)
+	spec := spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: model, Dim: c.dim, Revision: "1", Truncation: "256", Pooling: "cls", Quantization: "float32", Normalization: "l2"}
+	e := NewEngine(EngineConfig{
+		Store: store, AuthStore: auth.NewV2Store(runtime, wall), FTSIndex: index, HNSWRegistry: reg, Embedder: c,
+		ActivationEngine: activation.New(store, activation.NewFTSAdapter(index), activation.NewHNSWAdapter(reg), c),
+		Spaces:           &SpaceConfig{Clock: clock, Spec: spec, Passage: passageClient{c}, CalibrationDisabled: off},
+	})
+	stop := sync.OnceFunc(func() { e.Stop(); require.NoError(t, store.Close()) })
+	t.Cleanup(stop)
+	return e, stop
+}
+
 func TestLiveSpaceCalibrationAndRollback(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testSpaceRollback(t, openSpaceEngine) })
+	t.Run("v2", func(t *testing.T) { testSpaceRollback(t, openV2SpaceEngine) })
+}
+
+type spaceOpener func(*testing.T, string, string, *spaceClient, *spaceClock, bool) (*Engine, func())
+
+func testSpaceRollback(t *testing.T, openSpaceEngine spaceOpener) {
 	dir := t.TempDir()
 	clock := new(spaceClock)
 	first := &spaceClient{dim: 2}
@@ -198,6 +230,35 @@ func TestLiveSpaceCalibrationAndRollback(t *testing.T) {
 	clock.seconds.Add(86400)
 	_, err = e.RollbackVaultSpace(ctx, "library")
 	require.ErrorIs(t, err, spaces.ErrNoRollback)
+	if bridge, ok := e.store.(*v2bridge.Store); ok {
+		ws := bridge.ResolveVaultPrefix("library")
+		ptr, _, err := bridge.ActiveSpacePtr(ctx, ws)
+		require.NoError(t, err)
+		require.True(t, ptr.HasPrevious)
+		manifest, err := bridge.LoadManifest(ws)
+		require.NoError(t, err)
+		_, err = bridge.Submit(ctx, ws, v2.PrepareReclaimSpace(manifest.State.Active.ID))
+		require.ErrorIs(t, err, v2.ErrConflict)
+		_, found, err := bridge.CalibrationSnapshot(ctx, ws, ptr.PreviousSpaceID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.NoError(t, e.semantic.reconcile(ctx, "library", ws, nil))
+		_, found, err = bridge.CalibrationSnapshot(ctx, ws, ptr.PreviousSpaceID)
+		require.NoError(t, err)
+		require.False(t, found)
+		view, err := bridge.Pin(ctx, ws)
+		require.NoError(t, err)
+		defer view.Close()
+		deltas, err := view.Vectors().ListChangedDeltas(ptr.PreviousSpaceID)
+		require.NoError(t, err)
+		require.Empty(t, deltas)
+		deltas, err = view.Vectors().ListChangedDeltas(ptr.ServingSpaceID)
+		require.NoError(t, err)
+		require.Len(t, deltas, 66)
+		_, found, err = view.Vectors().GetVector(ptr.PreviousSpaceID, deltas[0].ID)
+		require.NoError(t, err)
+		require.False(t, found)
+	}
 }
 
 func TestLiveCalibrationOptOut(t *testing.T) {
@@ -328,7 +389,15 @@ func TestLiveSpaceInvalidCaller(t *testing.T) {
 }
 
 func TestLiveSpaceRejectedWrite(t *testing.T) {
-	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	for name, open := range map[string]spaceOpener{"legacy": openSpaceEngine, "v2": openV2SpaceEngine} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := open(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+			testRejectedSpaceWrite(t, e)
+		})
+	}
+}
+
+func testRejectedSpaceWrite(t *testing.T, e *Engine) {
 	ctx := t.Context()
 	_, err := e.Write(ctx, &mbp.WriteRequest{Vault: "ghost-dim", Concept: "orchard", Content: "pear", Embedding: []float32{1, 0, 0}})
 	require.ErrorIs(t, err, ErrInvalidRequest)
@@ -338,9 +407,16 @@ func TestLiveSpaceRejectedWrite(t *testing.T) {
 	require.Error(t, err)
 	for _, name := range []string{"ghost-dim", "ghost-sup"} {
 		assert.False(t, e.VaultNameExists(name))
-		raw, err := e.semantic.persistence.get(keys.SpaceManifestKey(e.store.ResolveVaultPrefix(name)))
-		require.NoError(t, err)
-		assert.Nil(t, raw)
+		ws := e.store.ResolveVaultPrefix(name)
+		if bridge, ok := e.store.(*v2bridge.Store); ok {
+			_, found, err := bridge.ActiveSpacePtr(ctx, ws)
+			require.NoError(t, err)
+			assert.False(t, found)
+		} else {
+			raw, err := e.semantic.persistence.get(keys.SpaceManifestKey(ws))
+			require.NoError(t, err)
+			assert.Nil(t, raw)
+		}
 	}
 	require.NoError(t, e.RegisterVaultName("src"))
 	job, err := e.StartClone(ctx, "src", "ghost-dim")
@@ -378,7 +454,15 @@ func TestLiveSpaceLegacyMerge(t *testing.T) {
 }
 
 func TestLiveSpaceFirstWrite(t *testing.T) {
-	e, _ := openSpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	for name, open := range map[string]spaceOpener{"legacy": openSpaceEngine, "v2": openV2SpaceEngine} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := open(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+			testFirstSpaceWrite(t, e)
+		})
+	}
+}
+
+func testFirstSpaceWrite(t *testing.T, e *Engine) {
 	_, err := e.Write(t.Context(), &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "apricot", Embedding: []float32{1, 0}})
 	require.NoError(t, err)
 	status, err := e.VaultSpaceStatus(t.Context(), "library")
@@ -631,4 +715,40 @@ func TestReplicatedSpaceRevisions(t *testing.T) {
 	require.NotNil(t, release)
 	release()
 	require.Equal(t, uint64(1), v.sampleRev.Load())
+}
+
+func TestV2WorkflowVaultCopyAndRetirement(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1800000000, 0).UTC()
+	clock := policy.NewManualClock(now.UnixNano())
+	budget := hnsw.NewMemoryBudget(64 << 20)
+	runtime, err := rt.Open(ctx, rt.Config{Storage: v2.Options{Path: t.TempDir(), FS: vfs.Default, Clock: clock}, GraphBudget: budget})
+	require.NoError(t, err)
+	store := v2bridge.New(runtime, clock)
+	defer func() { require.NoError(t, store.Close()) }()
+	users := auth.NewV2Store(runtime, clock)
+	index := fts.NewV2Index(store)
+	reg := hnsw.NewV2Registry(store, budget)
+	act := activation.New(store, activation.NewFTSAdapter(index), activation.NewHNSWAdapter(reg), activation.NewNoopEmbedder())
+	e := NewEngine(EngineConfig{Store: store, AuthStore: users, FTSIndex: index, HNSWRegistry: reg, ActivationEngine: act})
+	defer e.Stop()
+	token, _, err := e.CreateWorkflowVault(ctx, "wf-copy", "test", now, now.Add(time.Hour))
+	require.NoError(t, err)
+	written, err := e.Write(ctx, &mbp.WriteRequest{Vault: "wf-copy", Concept: "orchard", Content: "pear tree", Embedding: []float32{0, 1}})
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	job, err := e.StartClone(ctx, "wf-copy", "copy")
+	require.NoError(t, err)
+	snapshot := waitForJob(t, e, job.ID, 5*time.Second).Snapshot()
+	require.Equal(t, "done", snapshot.Status, snapshot.Error)
+	require.NoError(t, e.RenameVault(ctx, "wf-copy", "saved"))
+	_, err = users.ValidateCapability(token)
+	require.Error(t, err)
+	for _, name := range []string{"saved", "copy"} {
+		read, err := e.Read(ctx, &mbp.ReadRequest{Vault: name, ID: written.ID})
+		require.NoError(t, err)
+		require.Equal(t, "pear tree", read.Content)
+		require.NoError(t, e.DeleteVault(ctx, name))
+		require.False(t, store.VaultNameExists(name))
+	}
 }
