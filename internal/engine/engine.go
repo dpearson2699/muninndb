@@ -360,7 +360,8 @@ type Engine struct {
 	// several stripes at once, always taken in ascending stripe order
 	// (lockSupersedeTargets); evolve and Link hold exactly one and wait for no
 	// other evolve stripe while they do.
-	evolveLocks [upsertKeyStripes]sync.Mutex
+	evolveLocks  [upsertKeyStripes]sync.Mutex
+	lineageHeads lineageHeadCache
 
 	// dedupReinforceTimes tracks, per engram ID, the last time the content-hash
 	// dedup channel (#682) reinforced it via TouchAccess — keyed separately
@@ -1433,7 +1434,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 			return nil, splitErr
 		}
 		eng.Associations = ordinary
-		err = e.commitNewEngramSuperseding(ctx, wsPrefix, eng, declared)
+		err = e.commitNewEngramSuperseding(ctx, vaultName, wsPrefix, eng, declared)
 		eng.Associations = edges
 	} else {
 		err = e.commitAndIndex(wsPrefix, func() error {
@@ -2211,7 +2212,6 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 		// keeps them honest.
 		if (scored.SubstitutedFor != storage.ULID{}) {
 			items[i].SubstitutedFor = scored.SubstitutedFor.String()
-			items[i].ChainTruncated = scored.ChainTruncated
 			items[i].HeadNotIndexedYet = scored.HeadNotIndexedYet
 			if b := scored.SubstitutionBasis; b != nil {
 				items[i].SubstitutionBasis = &mbp.SubstitutionBasis{
@@ -2660,7 +2660,7 @@ func (e *Engine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkRespo
 		mu := e.evolveLock(wsPrefix, targetID)
 		mu.Lock()
 		defer mu.Unlock()
-		if err := e.refuseSupersededEvolveTarget(ctx, wsPrefix, targetID, sourceID); err != nil {
+		if err := e.refuseSupersededEvolveTarget(ctx, req.Vault, wsPrefix, targetID, sourceID); err != nil {
 			return nil, err
 		}
 	}
@@ -3498,7 +3498,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 
 	// Refuse to fork: a target that already has a successor gets an error
 	// naming the current head instead of a second, rival successor.
-	if err := e.refuseSupersededEvolveTarget(ctx, wsPrefix, oldULID, storage.ULID{}); err != nil {
+	if err := e.refuseSupersededEvolveTarget(ctx, vault, wsPrefix, oldULID, storage.ULID{}); err != nil {
 		return nil, err
 	}
 
@@ -3936,15 +3936,6 @@ func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, me
 		// never archived-without-an-edge. The remaining sources stay live beside
 		// the merged engram, which is exactly what a crash between the merged
 		// Write and the old archive loop already produced.
-		//
-		// A source that was ALREADY superseded gains a SECOND superseder, which
-		// the chain walk reports as a fork and refuses to resolve — the designed
-		// response to two rival replacements, and reachable only by a caller who
-		// consolidates a memory they have already evolved away. Deliberately not
-		// pre-screened: skipping such a source would report it as archived while
-		// leaving it live and unlinked, which is the response-asserts-something-
-		// untrue class the survivor guard above exists to prevent. Pinned by
-		// TestConsolidate_AlreadySupersededSourceForksAndRefuses.
 		supersedes := &storage.Association{
 			TargetID:      inputULID,
 			RelType:       storage.RelSupersedes,
@@ -3954,6 +3945,12 @@ func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, me
 			LastActivated: int32(now.Unix()),
 		}
 		supersedeErr := func() error {
+			mu := e.evolveLock(wsPrefix, inputULID)
+			mu.Lock()
+			defer mu.Unlock()
+			if err := e.refuseSupersededEvolveTarget(ctx, vault, wsPrefix, inputULID, mergedULID); err != nil {
+				return err
+			}
 			batch := e.store.NewBatch()
 			defer batch.Discard()
 			if err := batch.WriteAssociation(ctx, wsPrefix, mergedULID, inputULID, supersedes); err != nil {

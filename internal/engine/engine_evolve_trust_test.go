@@ -1029,8 +1029,7 @@ func TestSetTrust_VerifiedNeedsTheStampGate(t *testing.T) {
 // retired version changes nothing a reader sees. The write used to succeed
 // against the dead version while the live head kept its level, so a revocation
 // aimed at a stale id was silently lost. It is now refused the way an evolve of
-// a superseded target is, naming the current version — across a chain longer
-// than the 8-hop slack other walks keep.
+// a superseded target is, naming the current version.
 func TestSetTrust_SupersededTargetIsRefusedAndNamesTheHead(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
