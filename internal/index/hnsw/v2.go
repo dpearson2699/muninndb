@@ -233,28 +233,34 @@ func (r *Registry) generation(ctx context.Context, vault *vectorVault, v v2.View
 	if err != nil {
 		return nil, err
 	}
-	if base != nil {
-		if base.stamp == stamp && base.withinThreshold(nil) {
+	sameStamp := base != nil && base.stamp == stamp
+	if sameStamp {
+		if base.withinThreshold(nil) || !vault.buildMu.TryLock() {
 			return base, nil
 		}
+		defer vault.buildMu.Unlock()
+	}
+	if base != nil {
 		defer base.unpin()
 	}
 	history, excluded, err := vectorVisibility(ctx, v)
 	if err != nil {
 		return nil, err
 	}
-	if base != nil && slices.Equal(base.excluded, excluded) {
-		changes, err := v.Vectors().ScanOrderedDeltas(space, base.sequence)
-		if err != nil {
-			return nil, err
+	if !sameStamp {
+		if base != nil && slices.Equal(base.excluded, excluded) {
+			changes, err := v.Vectors().ScanOrderedDeltas(space, base.sequence)
+			if err != nil {
+				return nil, err
+			}
+			if base.withinThreshold(changes) || !vault.buildMu.TryLock() {
+				return r.overlayGeneration(ctx, vault, v, base, changes)
+			}
+		} else {
+			vault.buildMu.Lock()
 		}
-		if base.withinThreshold(changes) || !vault.buildMu.TryLock() {
-			return r.overlayGeneration(ctx, vault, v, base, changes)
-		}
-	} else {
-		vault.buildMu.Lock()
+		defer vault.buildMu.Unlock()
 	}
-	defer vault.buildMu.Unlock()
 	current, err := vault.pinCompatible(space, stamp, rebuild)
 	if err != nil {
 		return nil, err
@@ -349,7 +355,6 @@ func (r *Registry) overlayGeneration(ctx context.Context, vault *vectorVault, v 
 		next.delta.put(id, values)
 		next.sequence = change.VectorSeq
 	}
-	publish := base.withinThreshold(changes)
 	vault.mu.Lock()
 	defer vault.mu.Unlock()
 	if vault.closed {
@@ -362,7 +367,7 @@ func (r *Registry) overlayGeneration(ctx context.Context, vault *vectorVault, v 
 		}
 	}
 	next.pin()
-	if publish && vault.current == base {
+	if vault.current == base {
 		vault.replace(&next)
 	} else if next.hold != nil && next.hold != base.hold {
 		next.hold.retire()

@@ -3,6 +3,8 @@ package hnsw
 import (
 	"context"
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cockroachdb/pebble/vfs"
@@ -21,6 +23,7 @@ type vectorBackend struct {
 	grant       policy.Grant
 	duringBuild func()
 	pinned      v2.View
+	vectorReads atomic.Int32
 }
 
 func (b *vectorBackend) Pin(ctx context.Context, _ [8]byte) (v2.View, error) {
@@ -30,8 +33,11 @@ func (b *vectorBackend) Pin(ctx context.Context, _ [8]byte) (v2.View, error) {
 		return pinned, nil
 	}
 	v, err := b.db.Pin(ctx, b.grant)
-	if err != nil || b.duringBuild == nil {
-		return v, err
+	if err != nil {
+		return nil, err
+	}
+	if b.duringBuild == nil {
+		return vectorReadView{v, &b.vectorReads}, nil
 	}
 	hook := b.duringBuild
 	b.duringBuild = nil
@@ -40,6 +46,16 @@ func (b *vectorBackend) Pin(ctx context.Context, _ [8]byte) (v2.View, error) {
 
 func (b *vectorBackend) SubmitPinned(ctx context.Context, _ v2.Stamp, p v2.Prepared) (v2.Commit, error) {
 	return b.db.Submit(ctx, b.grant, p)
+}
+
+type vectorReadView struct {
+	v2.View
+	reads *atomic.Int32
+}
+
+func (v vectorReadView) Vectors() v2.VectorReader {
+	v.reads.Add(1)
+	return v.View.Vectors()
 }
 
 type buildView struct {
@@ -81,6 +97,17 @@ func (b *vectorBackend) startServing() {
 	b.submit(v2.PrepareInitializeSpace(b.space), nil)
 }
 
+func (b *vectorBackend) insert(n int, vec []float32) [16]byte {
+	b.t.Helper()
+	var id [16]byte
+	binary.BigEndian.PutUint64(id[:], uint64(n))
+	b.submit(v2.PrepareRemember(v2.RememberInput{
+		ID: id, Concept: "test", Content: "data",
+		SpaceID: b.space, Embedding: vec, VectorOrigin: codec.VectorOriginCaller,
+	}, b.clock))
+	return id
+}
+
 func TestV2CompactionDuringSearch(t *testing.T) {
 	ctx := t.Context()
 	backend := newVectorBackend(t)
@@ -98,13 +125,7 @@ func TestV2CompactionDuringSearch(t *testing.T) {
 	insert := func(vec []float32) [16]byte {
 		t.Helper()
 		count++
-		var id [16]byte
-		binary.BigEndian.PutUint64(id[:], uint64(count))
-		backend.submit(v2.PrepareRemember(v2.RememberInput{
-			ID: id, Concept: "test", Content: "data",
-			SpaceID: backend.space, Embedding: vec, VectorOrigin: codec.VectorOriginCaller,
-		}, backend.clock))
-		return id
+		return backend.insert(count, vec)
 	}
 	query := []float32{1, 0}
 	insert(query)
@@ -125,8 +146,8 @@ func TestV2CompactionDuringSearch(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, hits, 1)
 			require.Equal(t, id, hits[0].ID)
-			require.Same(t, base, vault.current)
-			require.Equal(t, resident, budget.ResidentBytes())
+			require.Same(t, base.graph, vault.current.graph)
+			require.Equal(t, resident+vault.current.delta.bytes, budget.ResidentBytes())
 		}
 		_, err = r.Search(ctx, ws, query, 1)
 		require.NoError(t, err)
@@ -142,6 +163,68 @@ func TestV2CompactionDuringSearch(t *testing.T) {
 	}
 	require.NoError(t, r.RebuildVault(ws))
 	require.Len(t, vault.current.graph.ids, count-1)
+	require.Zero(t, vault.current.delta.size)
+}
+
+func TestV2OverThresholdOverlayReuse(t *testing.T) {
+	ctx := t.Context()
+	backend := newVectorBackend(t)
+	backend.startServing()
+	budget := NewMemoryBudget(0)
+	r := NewV2Registry(backend, budget)
+	t.Cleanup(func() {
+		r.Close()
+		require.Zero(t, budget.ResidentBytes())
+	})
+	ws := [8]byte{1}
+	vault, err := r.vault(ws)
+	require.NoError(t, err)
+	query := []float32{1, 0}
+	_, err = r.Search(ctx, ws, query, 1)
+	require.NoError(t, err)
+	count := rebuildThreshold(0)
+	for i := 1; i < count; i++ {
+		backend.insert(i, []float32{0, 1})
+	}
+	want := backend.insert(count, query)
+
+	searchDuringBuild := func() {
+		vault.buildMu.Lock()
+		defer vault.buildMu.Unlock()
+		hits, err := r.Search(ctx, ws, query, 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		require.Equal(t, want, hits[0].ID)
+		backend.vectorReads.Store(0)
+		var searches sync.WaitGroup
+		for range 50 {
+			searches.Go(func() {
+				hits, err := r.Search(ctx, ws, query, 1)
+				if err != nil || len(hits) != 1 || hits[0].ID != want {
+					t.Errorf("search returned %v, %v, want %v", hits, err, want)
+				}
+			})
+		}
+		searches.Wait()
+		require.Zero(t, backend.vectorReads.Load())
+		require.Equal(t, count, vault.current.delta.size)
+
+		overlay := vault.current
+		resident := budget.ResidentBytes()
+		backend.submit(v2.PrepareRemember(v2.RememberInput{
+			ID: [16]byte{1}, Concept: "no vector", Content: "data",
+		}, backend.clock))
+		_, err = r.Search(ctx, ws, query, 1)
+		require.NoError(t, err)
+		require.Greater(t, vault.current.stamp.Seq, overlay.stamp.Seq)
+		require.Same(t, overlay.hold, vault.current.hold)
+		require.Equal(t, resident, budget.ResidentBytes())
+	}
+	searchDuringBuild()
+
+	_, err = r.Search(ctx, ws, query, 1)
+	require.NoError(t, err)
+	require.Len(t, vault.current.graph.ids, count)
 	require.Zero(t, vault.current.delta.size)
 }
 
