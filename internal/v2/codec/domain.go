@@ -515,13 +515,6 @@ func DecodeHNSWManifest(raw []byte) (HNSWManifest, error) {
 }
 
 func validateDomain(key, value []byte) error {
-	if len(value) > 2 && value[2] == KindImportedFields {
-		if key[0] == prefix.VaultLocalAccelerator || key[0] == prefix.DatasetGlobal && key[1] == prefix.KindGlobalBulkStagingJob || key[0] == prefix.VaultPrivateState && key[49] == prefix.KindPrivPendingEffectBundle {
-			return ErrPrefixKindMismatch
-		}
-		_, err := DecodeImportedFields(key, value)
-		return err
-	}
 	var s prefix.Scope
 	if key[0] == prefix.DatasetGlobal {
 		s.DatasetID = prefix.ID16(key[2:])
@@ -541,22 +534,22 @@ func validateDomain(key, value []byte) error {
 	case prefix.DatasetGlobal:
 		switch key[1] {
 		case prefix.KindGlobalAdminUser:
-			v, err := DecodeAdminUser(value)
+			v, err := DecodeDomainRow(key, value, DecodeAdminUser)
 			return match(prefix.GlobalAdminUserKey(s.DatasetID, v.Username), err)
 		case prefix.KindGlobalAPIKey:
-			v, err := DecodeAPIKey(value)
+			v, err := DecodeDomainRow(key, value, DecodeAPIKey)
 			return match(prefix.GlobalAPIKeyKey(s.DatasetID, v.KeyHash), err)
 		case prefix.KindGlobalCapability:
-			v, err := DecodeCapability(value)
+			v, err := DecodeDomainRow(key, value, DecodeCapability)
 			return match(prefix.GlobalCapabilityKey(s.DatasetID, v.KeyHash), err)
 		case prefix.KindGlobalAPIKeyVaultIdx:
-			v, err := DecodeAPIKeyVaultIdx(value)
+			v, err := DecodeDomainRow(key, value, DecodeAPIKeyVaultIdx)
 			return match(prefix.GlobalAPIKeyVaultIdxKey(s.DatasetID, v.VaultID, v.ID), err)
 		case prefix.KindGlobalCapabilityVaultIdx:
-			v, err := DecodeCapabilityVaultIdx(value)
+			v, err := DecodeDomainRow(key, value, DecodeCapabilityVaultIdx)
 			return match(prefix.GlobalCapabilityVaultIdxKey(s.DatasetID, v.VaultID, v.ID), err)
 		case prefix.KindGlobalVaultConfig:
-			v, err := DecodeVaultConfig(value)
+			v, err := DecodeDomainRow(key, value, DecodeVaultConfig)
 			return match(prefix.GlobalVaultConfigKey(s.DatasetID, v.VaultID), err)
 		case prefix.KindGlobalBulkStagingJob:
 			v, err := DecodeBulkStagingJob(value)
@@ -565,46 +558,46 @@ func validateDomain(key, value []byte) error {
 	case prefix.VaultAuthoritative:
 		switch key[49] {
 		case prefix.KindAuthContradiction:
-			v, err := DecodeContradiction(value)
+			v, err := DecodeDomainRow(key, value, DecodeContradiction)
 			return match(prefix.ContradictionKey(s, v.A, v.B), err)
 		case prefix.KindAuthPASTransition:
-			v, err := DecodePASTransition(value)
+			v, err := DecodeDomainRow(key, value, DecodePASTransition)
 			return match(prefix.PASTransitionKey(s, v.Src, v.Dst), err)
 		case prefix.KindAuthOrdinal:
-			v, err := DecodeOrdinal(value)
+			v, err := DecodeDomainRow(key, value, DecodeOrdinal)
 			return match(prefix.OrdinalKey(s, v.ParentID, v.ChildID), err)
 		case prefix.KindAuthEpisode:
-			v, err := DecodeEpisode(value)
+			v, err := DecodeDomainRow(key, value, DecodeEpisode)
 			return match(prefix.EpisodeKey(s, v.ID), err)
 		case prefix.KindAuthEpisodeFrame:
-			v, err := DecodeEpisodeFrame(value)
+			v, err := DecodeDomainRow(key, value, DecodeEpisodeFrame)
 			return match(prefix.EpisodeFrameKey(s, v.EpisodeID, v.Position), err)
 		case prefix.KindAuthCoherence:
-			_, err := DecodeCoherence(value)
+			_, err := DecodeDomainRow(key, value, DecodeCoherence)
 			return match(prefix.CoherenceKey(s), err)
 		case prefix.KindAuthVaultWeights:
-			_, err := DecodeVaultWeights(value)
+			_, err := DecodeDomainRow(key, value, DecodeVaultWeights)
 			return match(prefix.VaultWeightsKey(s), err)
 		}
 	case prefix.VaultPrivateState:
 		switch key[49] {
 		case prefix.KindPrivDreamState:
-			_, err := DecodeDreamState(value)
+			_, err := DecodeDomainRow(key, value, DecodeDreamState)
 			return match(prefix.DreamStateKey(s), err)
 		case prefix.KindPrivRecallEvent:
-			v, err := DecodeRecallEvent(value)
+			v, err := DecodeDomainRow(key, value, DecodeRecallEvent)
 			return match(prefix.RecallEventKey(s, v.ID), err)
 		case prefix.KindPrivRecallReadOnlyHeader:
-			v, err := DecodeRecallReadOnlyHeader(value)
+			v, err := DecodeDomainRow(key, value, DecodeRecallReadOnlyHeader)
 			return match(prefix.RecallReadOnlyHeaderKey(s, v.EventID), err)
 		case prefix.KindPrivRecallLabel:
-			v, err := DecodeRecallLabel(value)
+			v, err := DecodeDomainRow(key, value, DecodeRecallLabel)
 			return match(prefix.RecallLabelKey(s, v.EventID, v.EngramID, v.CredHash), err)
 		case prefix.KindPrivRecallDayMarker:
-			v, err := DecodeRecallDayMarker(value)
+			v, err := DecodeDomainRow(key, value, DecodeRecallDayMarker)
 			return match(prefix.RecallDayMarkerKey(s, v.DayID, v.EngramID, v.CredHash), err)
 		case prefix.KindPrivProspectiveIntent:
-			v, err := DecodeProspectiveIntent(value)
+			v, err := DecodeDomainRow(key, value, DecodeProspectiveIntent)
 			return match(prefix.ProspectiveIntentKey(s, v.Cue, v.ID), err)
 		case prefix.KindPrivPendingEffectBundle:
 			v, err := DecodePendingEffectBundle(value)
@@ -617,7 +610,7 @@ func validateDomain(key, value []byte) error {
 			return match(prefix.HNSWManifestKey(s, v.SpaceID), err)
 		}
 	case prefix.ProviderHealth:
-		v, err := DecodeProviderHealth(value)
+		v, err := DecodeDomainRow(key, value, DecodeProviderHealth)
 		return match(prefix.ProviderHealthKey(v.BackendID), err)
 	}
 	return ErrPrefixKindMismatch

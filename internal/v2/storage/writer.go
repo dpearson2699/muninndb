@@ -2667,7 +2667,11 @@ func (s *Store) commitStagedSnapshot(
 	batch := s.db.NewBatch()
 	defer batch.Close()
 
-	if err := dropRetiredImages(batch, baseRoot, manifest.DatasetID, staged.vaultIncarnations); err != nil {
+	retainedImages := staged.vaultIncarnations
+	if allowRollback {
+		retainedImages = nil
+	}
+	if err := dropRetiredImages(batch, baseRoot, manifest.DatasetID, retainedImages); err != nil {
 		cleanupStaged()
 		return err
 	}

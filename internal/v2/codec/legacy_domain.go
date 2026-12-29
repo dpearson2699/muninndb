@@ -147,7 +147,17 @@ func readImportedDomain(key, data []byte, target any) error {
 			m.DayID, m.EngramID, m.CredHash = id, engram, cred
 		}
 		return err
-	case *Episode, *EpisodeFrame, *VaultWeights:
+	case *Episode:
+		_, id, err := prefix.ParseEpisodeKey(key)
+		if err != nil || json.Unmarshal(data, v) != nil || v.ID != id {
+			return ErrMalformedPayload
+		}
+	case *EpisodeFrame:
+		_, id, position, err := prefix.ParseEpisodeFrameKey(key)
+		if err != nil || json.Unmarshal(data, v) != nil || v.EpisodeID != id || v.Position != position {
+			return ErrMalformedPayload
+		}
+	case *VaultWeights:
 		return json.Unmarshal(data, target)
 	default:
 		return ErrPrefixKindMismatch

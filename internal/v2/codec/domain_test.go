@@ -126,3 +126,42 @@ func TestReadImportedDomain(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestImportedDomainValidation(t *testing.T) {
+	s := prefix.Scope{DatasetID: [16]byte{1}}
+	a, b := [16]byte{1}, [16]byte{2}
+	for _, tc := range []struct {
+		key   []byte
+		value any
+	}{
+		{prefix.EpisodeKey(s, a), codec.Episode{ID: b}},
+		{prefix.EpisodeFrameKey(s, a, 1), codec.EpisodeFrame{EpisodeID: b, Position: 1, EngramID: a}},
+		{prefix.EpisodeFrameKey(s, a, 1), codec.EpisodeFrame{EpisodeID: a, Position: 2, EngramID: b}},
+	} {
+		data, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := codec.EncodeImportedFields(tc.key, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := codec.ValidateSnapshotKeyAndEnvelope(tc.key, raw); !errors.Is(err, codec.ErrMalformedPayload) {
+			t.Errorf("mismatched %v: %v", tc.value, err)
+		}
+	}
+	for _, key := range [][]byte{prefix.ProviderHealthKey([32]byte{1}), prefix.GlobalAPIKeyKey(s.DatasetID, [32]byte{1})} {
+		raw, err := codec.EncodeImportedFields(key, []byte("NOT-VALID-JSON!!!"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := codec.ValidateKeyAndEnvelope(key, raw); !errors.Is(err, codec.ErrMalformedPayload) {
+			t.Errorf("invalid imported %x: %v", key, err)
+		}
+		if key[0] == prefix.DatasetGlobal {
+			if err := codec.ValidateReplicatedKeyAndEnvelope(key, raw); !errors.Is(err, codec.ErrMalformedPayload) {
+				t.Errorf("invalid replicated API key: %v", err)
+			}
+		}
+	}
+}

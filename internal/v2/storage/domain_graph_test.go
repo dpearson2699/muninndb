@@ -105,6 +105,9 @@ func TestDomainMemoryIndexesAndTimeline(t *testing.T) {
 	submit(PrepareRestore(c))
 	submit(PrepareUpdateMeta(MetaUpdate{ID: a, State: &active}))
 	live := domainPin(t, e.store, e.full)
+	if rows, err := live.EntityTimeline(hash, 3, 0, [16]byte{}); err != nil || len(rows) != 3 || rows[0].ID != a {
+		t.Fatal(rows, err)
+	}
 	if stats, err := live.Stats(); err != nil || stats.Retired != 0 {
 		t.Fatal(stats, err)
 	}
@@ -170,25 +173,105 @@ func TestDomainAssociationUpdatesAndDecay(t *testing.T) {
 	if edge, ok, err := final.Relations().GetEdge(a, codec.RelCoActivated, b); err != nil || !ok || math.Abs(float64(edge.Weight)-.04) > 1e-6 {
 		t.Fatal(edge, err)
 	}
-	rows, err := final.ExportAuthoritative(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, row := range rows {
-		if row.Key[49] == prefix.KindAuthArchiveAssoc {
-			_, src, _, dst, err := prefix.ParseArchiveAssocKey(row.Key)
-			if err != nil || src != a || dst != c {
-				t.Fatal(src, dst, err)
-			}
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("missing archive")
+	reverse := AssociationKey{Src: c, Dst: a, RelType: codec.RelCoActivated}
+	checkArchives(t, final, other, reverse)
+	submit(PrepareUpdateAssocWeights([]AssocWeightUpdate{{AssociationKey: reverse, Weight: .4, CountDelta: 1}}))
+	revived := domainPin(t, e.store, e.full)
+	checkArchives(t, revived)
+	if edge, ok, err := revived.Relations().GetEdge(c, codec.RelCoActivated, a); err != nil || !ok || edge.CoActivationCount != 101 {
+		t.Error(edge, ok, err)
 	}
 	submit(PrepareDeleteAssociation(key))
 	if rows, err := domainPin(t, e.store, e.full).GetReverseAssociations(b, 10); err != nil || len(rows) != 1 || rows[0].Edge.RelType != codec.RelSupports {
+		t.Fatal(rows, err)
+	}
+}
+
+func checkArchives(t *testing.T, v View, want ...AssociationKey) {
+	t.Helper()
+	rows, err := v.ExportAuthoritative(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []AssociationKey
+	for _, row := range rows {
+		if row.Key[49] != prefix.KindAuthArchiveAssoc {
+			continue
+		}
+		_, src, rel, dst, err := prefix.ParseArchiveAssocKey(row.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, AssociationKey{src, dst, codec.RelType(rel)})
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("archives %v, want %v", got, want)
+	}
+}
+
+func TestArchiveAssociationDeletion(t *testing.T) {
+	for _, hardDelete := range []bool{true, false} {
+		e := newTestEnv(t)
+		submit := domainSubmit(t, e.store, e.full)
+		a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
+		for _, id := range [][16]byte{a, b, c} {
+			submit(PrepareRemember(RememberInput{ID: id, Concept: "test", Content: "data"}, e.clock))
+		}
+		forward, reverse := AssociationKey{a, b, codec.RelCoActivated}, AssociationKey{b, a, codec.RelCoActivated}
+		incoming := AssociationKey{c, a, codec.RelSupports}
+		submit(PrepareLink(LinkInput{SourceID: c, TargetID: a, RelType: codec.RelSupports, Weight: .8}, e.clock))
+		submit(PrepareUpdateAssocWeights([]AssocWeightUpdate{{AssociationKey: forward, Weight: .8, CountDelta: 10}, {AssociationKey: incoming, Weight: .8, CountDelta: 10}}))
+		e.clock.Advance(time.Hour)
+		submit(PrepareDecayAssocWeights(AssocDecay{HalfLife: time.Hour, MinWeight: .5, ArchiveThreshold: 1}))
+		checkArchives(t, domainPin(t, e.store, e.full), forward, reverse, incoming)
+		if hardDelete {
+			submit(PrepareHardDelete(a))
+			checkArchives(t, domainPin(t, e.store, e.full))
+		} else {
+			submit(PrepareDeleteAssociation(reverse))
+			checkArchives(t, domainPin(t, e.store, e.full), incoming)
+		}
+	}
+}
+
+func TestAssociationEndpointExistence(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	a, b, c := [16]byte{1}, [16]byte{2}, [16]byte{3}
+	for _, id := range [][16]byte{a, b, c} {
+		submit(PrepareRemember(RememberInput{ID: id, Concept: "test", Content: "data"}, e.clock))
+	}
+	submit(PrepareLink(LinkInput{SourceID: a, TargetID: b, RelType: codec.RelSupports, Weight: .8}, e.clock))
+	archived, soft := codec.StateArchived, codec.StateSoftDeleted
+	submit(PrepareUpdateMeta(MetaUpdate{ID: b, State: &archived}))
+	submit(PrepareUpdateMeta(MetaUpdate{ID: a, State: &soft}))
+	submit(PrepareHardDelete(c))
+	result := submit(PrepareUpdateAssocWeights([]AssocWeightUpdate{
+		{AssociationKey: AssociationKey{a, b, codec.RelSupports}, Weight: .6},
+		{AssociationKey: AssociationKey{a, c, codec.RelSupports}, Weight: .6},
+	})).Result.(AssocUpdateResult)
+	if result.Updated != 1 || !slices.Equal(result.MissingEndpoints, []int{1}) {
+		t.Error(result)
+	}
+	if edge, ok, err := domainPin(t, e.store, e.full).Relations().GetEdge(a, codec.RelSupports, b); err != nil || !ok || edge.Weight != .6 {
+		t.Fatal(edge, ok, err)
+	}
+}
+
+func TestArchivedKeywordHistory(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	id := [16]byte{1}
+	submit(PrepareRemember(RememberInput{ID: id, Concept: "orchard", Content: "unicorn"}, e.clock))
+	archived := codec.StateArchived
+	submit(PrepareUpdateMeta(MetaUpdate{ID: id, State: &archived}))
+	at := e.clock.NowUnixNano()
+	submit(PrepareSoftDelete(id, &at))
+	if rows, err := domainPin(t, e.store, e.read).Keywords().Search("unicorn", 10); err != nil || len(rows) != 1 || rows[0].ID != id {
+		t.Fatal(rows, err)
+	}
+	submit(PrepareRestore(id))
+	if rows, err := domainPin(t, e.store, e.read).Keywords().Search("unicorn", 10); err != nil || len(rows) != 0 {
 		t.Fatal(rows, err)
 	}
 }

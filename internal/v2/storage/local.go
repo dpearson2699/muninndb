@@ -37,7 +37,7 @@ func deleteLocalScope(b *pebble.Batch, dataset, vault, inc [16]byte) error {
 
 func dropRetiredImages(b *pebble.Batch, base *snapshotRoot, dataset [16]byte, next map[[16]byte][16]byte) error {
 	for vault, inc := range base.vaultIncarnations {
-		if dataset != base.datasetID || next[vault] != inc {
+		if nextInc, ok := next[vault]; !ok || dataset != base.datasetID || nextInc != inc {
 			if err := deleteLocalScope(b, base.datasetID, vault, inc); err != nil {
 				return err
 			}

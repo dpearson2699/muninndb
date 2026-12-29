@@ -16,6 +16,31 @@ type AssociationKey struct {
 	RelType  codec.RelType
 }
 
+func (k AssociationKey) archiveKeys(s prefix.Scope) [][]byte {
+	keys := [][]byte{prefix.ArchiveAssocKey(s, k.Src, uint16(k.RelType), k.Dst)}
+	if k.RelType.IsSymmetric() && k.Src != k.Dst {
+		keys = append(keys, prefix.ArchiveAssocKey(s, k.Dst, uint16(k.RelType), k.Src))
+	}
+	return keys
+}
+
+func takeArchivedEdge(w *cmdScratch, s prefix.Scope, k AssociationKey) (codec.AssocEdge, bool, error) {
+	keys := k.archiveKeys(s)
+	for _, key := range keys {
+		edge, found, err := scratchRow(w, key, codec.DecodeAssocEdge)
+		if err != nil {
+			return codec.AssocEdge{}, false, err
+		}
+		if found {
+			for _, archive := range keys {
+				w.Delete(archive)
+			}
+			return edge, true, nil
+		}
+	}
+	return codec.AssocEdge{}, false, nil
+}
+
 type AssocWeightUpdate struct {
 	AssociationKey
 	Weight            float32
@@ -91,11 +116,11 @@ func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeig
 	for i, u := range updates {
 		live := true
 		for _, id := range [][16]byte{u.Src, u.Dst} {
-			h, ok, err := readHeaderScratch(w, s, id)
+			_, ok, err := readHeaderScratch(w, s, id)
 			if err != nil {
 				return nil, err
 			}
-			if !ok || h.State.IsRetired() {
+			if !ok {
 				live = false
 				break
 			}
@@ -126,8 +151,7 @@ func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeig
 			at = now
 		}
 		if !found {
-			archive := prefix.ArchiveAssocKey(s, u.Src, uint16(u.RelType), u.Dst)
-			archived, exists, err := scratchRow(w, archive, codec.DecodeAssocEdge)
+			archived, exists, err := takeArchivedEdge(w, s, u.AssociationKey)
 			if err != nil {
 				return nil, err
 			}
@@ -135,7 +159,6 @@ func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeig
 				edge = archived
 				edge.TimePresenceMask |= codec.AssocTimeRestored
 				edge.RestoredAtNs = at
-				w.Delete(archive)
 			} else {
 				edge = codec.AssocEdge{RelType: u.RelType, CreatedAtNs: at, TimePresenceMask: codec.AssocTimeCreated, Confidence: 1}
 			}
@@ -167,7 +190,9 @@ func PrepareDeleteAssociation(k AssociationKey) (*PreparedDeleteAssociation, err
 		return nil, ErrInvalidRequest
 	}
 	return newMutation(cmdDomain, k, 0, func(w *cmdScratch, s prefix.Scope, _ int64, k AssociationKey) (any, error) {
-		w.Delete(prefix.ArchiveAssocKey(s, k.Src, uint16(k.RelType), k.Dst))
+		for _, key := range k.archiveKeys(s) {
+			w.Delete(key)
+		}
 		return nil, deleteAssocScratch(w, s, k.Src, k.RelType, k.Dst)
 	}), nil
 }
@@ -253,13 +278,16 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		}
 		days := max(1., elapsed/float64(24*time.Hour))
 		score := float64(peak) * float64(e.CoActivationCount) / days
+		e.PeakWeight = peak
 		e.Weight = min(old, max(peak*0.05, ceiling))
 		if ceiling < p.MinWeight && p.ArchiveThreshold > 0 && score > p.ArchiveThreshold {
 			raw, err := codec.EncodeAssocEdge(e)
 			if err != nil {
 				return nil, err
 			}
-			w.Set(prefix.ArchiveAssocKey(s, src, rel, dst), raw)
+			for _, key := range last.archiveKeys(s) {
+				w.Set(key, raw)
+			}
 			if err := deleteAssocScratch(w, s, src, e.RelType, dst); err != nil {
 				return nil, err
 			}
@@ -283,4 +311,23 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		result.Updated++
 	}
 	return result, it.Error()
+}
+
+func deleteArchivedAssociationsScratch(w *cmdScratch, s prefix.Scope, id [16]byte) error {
+	r := prefix.VaultKindRange(prefix.VaultAuthoritative, s, prefix.KindAuthArchiveAssoc)
+	it, err := w.base.NewIter(&pebble.IterOptions{LowerBound: r.Lower, UpperBound: r.Upper})
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	for it.First(); it.Valid(); it.Next() {
+		_, src, _, dst, err := prefix.ParseArchiveAssocKey(it.Key())
+		if err != nil {
+			return err
+		}
+		if src == id || dst == id {
+			w.Delete(it.Key())
+		}
+	}
+	return it.Error()
 }

@@ -107,7 +107,16 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 			return result.RecordRev, err
 		}
 		old := h.State
+		wasEligible := eligibleForFTS(h)
 		h.State = *u.State
+		if err := reconcileFTSScratch(w, s, h, wasEligible); err != nil {
+			return nil, err
+		}
+		if h.State.IsRetired() {
+			if err := retireWorkJobsForEngramScratch(w, s, u.ID, now, true); err != nil {
+				return nil, err
+			}
+		}
 		w.Delete(prefix.StateIdxKey(s, byte(old), u.ID))
 		w.Set(prefix.StateIdxKey(s, byte(h.State), u.ID), codec.EncodeMarker())
 		if old.IsRetired() != h.State.IsRetired() {
