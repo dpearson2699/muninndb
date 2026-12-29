@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -551,6 +552,13 @@ func decodeSpaceManifest(raw []byte) (*storage.SpaceManifest, error) {
 	}
 	if s.Previous != (spaces.Space{}) && m.Frozen[s.Previous.ID].IsZero() {
 		return nil, errors.New("missing embedding space rollback deadline")
+	}
+	if s.Cursor != "" {
+		id, err := parseSpaceULID(s.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		m.State.Cursor = hex.EncodeToString(id[:])
 	}
 	return &m, nil
 }

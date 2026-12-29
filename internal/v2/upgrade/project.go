@@ -352,29 +352,32 @@ func float32BE(data []byte) float32 { return math.Float32frombits(binary.BigEndi
 
 func (t *productionTarget) vector(v *importVault, r Record, id memoryID, data []byte, affine bool, out rowSink) error {
 	ws := [8]byte(r.Vault)
-	serving := v.manifest != nil && v.manifest.ptr.HasServing
-	if serving && r.Family != "FloatVector" {
+	hasServing := v.manifest != nil && v.manifest.ptr.HasServing
+	inline := r.Family == "Engram"
+	if hasServing && r.Family != "FloatVector" {
 		if exists, err := t.hasSourceKey(keys.HNSWNodeKey(ws, id, 0xff)); err != nil || exists {
 			return err
 		}
-		if r.Family == "Engram" {
+		if inline {
 			if exists, err := t.hasSourceKey(keys.EmbeddingKey(ws, id)); err != nil || exists {
 				return err
 			}
 		}
 	}
-	marker, err := get(t.source, keys.CallerEmbeddingKey(ws, id))
-	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-		return err
+	origin := codec.VectorOriginLegacyUnattributed
+	if !hasServing || !inline {
+		marker, err := get(t.source, keys.CallerEmbeddingKey(ws, id))
+		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+			return err
+		}
+		if bytes.Equal(marker, []byte{1}) {
+			origin = codec.VectorOriginCaller
+		} else if hasServing {
+			origin = codec.VectorOriginGenerated
+		}
 	}
 	t.vectorSeq++
-	vec := codec.Vector{Origin: codec.VectorOriginLegacyUnattributed, InputRev: 1, VectorSeq: t.vectorSeq}
-	if serving {
-		vec.Origin = codec.VectorOriginGenerated
-	}
-	if bytes.Equal(marker, []byte{1}) {
-		vec.Origin = codec.VectorOriginCaller
-	}
+	vec := codec.Vector{Origin: origin, InputRev: 1, VectorSeq: t.vectorSeq}
 	if affine {
 		if len(data) <= 8 || len(data)-8 > math.MaxUint16 {
 			return codec.ErrInvalidVector
@@ -398,18 +401,18 @@ func (t *productionTarget) vector(v *importVault, r Record, id memoryID, data []
 			vec.Float32[i] = float32BE(data[i*4:])
 		}
 	}
-	if serving {
+	if hasServing && !inline {
 		space := v.manifest.ptr.ServingSpaceID
 		if vec.Dim != v.spaces[space].Dim {
 			return codec.ErrInvalidVector
 		}
 		return t.uniqueRows(r, out).at(prefix.VectorKey(v.scope, space, id))(codec.EncodeVector(vec))
 	}
-	origin := r.Family
-	if origin == "Engram" {
-		origin = "InlineVector"
+	model := r.Family
+	if inline {
+		model = "InlineVector"
 	}
-	spec := codec.SpaceSpec{Provider: "legacy", Model: origin, Dim: vec.Dim}
+	spec := codec.SpaceSpec{Provider: "legacy", Model: model, Dim: vec.Dim}
 	space := spec.SpaceID()
 	v.spaces[space] = spec
 	return out.at(prefix.VectorKey(v.scope, space, id))(codec.EncodeVector(vec))

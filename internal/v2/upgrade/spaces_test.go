@@ -12,12 +12,14 @@ import (
 	"github.com/cockroachdb/pebble"
 	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
+	v2storage "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 func fixtureSpace(t *testing.T, model string, dim int) (spaces.Space, spaces.SpaceSpec) {
@@ -55,8 +57,23 @@ func (c checkedSpaceTarget) Put(b *pebble.Batch, r Record) error {
 	return c.Target.Put(b, r)
 }
 
-func TestSpaceUpgrade(t *testing.T) {
+func upgradeSpaceFixture(t *testing.T, setup func(*pebble.Batch)) v2storage.View {
+	t.Helper()
 	dir := t.TempDir()
+	seed(t, dir, Version{2, 7}, func(b *pebble.Batch) {
+		must(t, b.Delete([]byte{0x39, 9}, nil))
+		must(t, b.Delete([]byte("\x2f\x02repl_halt"), nil))
+		setup(b)
+	})
+	session, err := EnsureV2(dir, Options{Target: checkedSpaceTarget{NewTarget(), t}, AppliedAt: stamp})
+	must(t, err)
+	err = NewTarget().CheckIndexes(dir, session.DB)
+	must(t, session.Close())
+	must(t, err)
+	return pinConverted(t, dir, "alpha")
+}
+
+func TestSpaceUpgrade(t *testing.T) {
 	active, spec := fixtureSpace(t, "serving", 2)
 	previous, old := fixtureSpace(t, "rollback", 3)
 	desired, next := fixtureSpace(t, "shadow", 4)
@@ -75,9 +92,8 @@ func TestSpaceUpgrade(t *testing.T) {
 	snapshot := fixtureCalibration(t, active)
 	hash := storage.EnrichmentInputHash(&storage.Engram{Concept: "topic", Content: "payload"})
 	rev := binary.BigEndian.Uint64(hash[:])
-	seed(t, dir, Version{2, 7}, func(b *pebble.Batch) {
-		must(t, b.Delete([]byte{0x39, 9}, nil))
-		must(t, b.Delete([]byte("\x2f\x02repl_halt"), nil))
+	view := upgradeSpaceFixture(t, func(b *pebble.Batch) {
+		must(t, b.Set(keys.EmbeddingKey(ws, id), erf.EncodeQuantizedEmbedding([]float32{0, 1}), nil))
 		init := storage.InitialSpace{Model: spec.Model, Manifest: packed(t, m)}
 		init.Queue(b, ws)
 		must(t, b.Set(keys.CallerEmbeddingKey(ws, caller), []byte{1}, nil))
@@ -92,12 +108,6 @@ func TestSpaceUpgrade(t *testing.T) {
 		stage(active.ID, spaces.Generated, 8, 9)
 		stage(spaces.SpaceID{}, spaces.LegacyUnattributed, 10, 11)
 	})
-	session, err := EnsureV2(dir, Options{Target: checkedSpaceTarget{NewTarget(), t}, AppliedAt: stamp})
-	must(t, err)
-	err = NewTarget().CheckIndexes(dir, session.DB)
-	must(t, session.Close())
-	must(t, err)
-	view := pinConverted(t, dir, "alpha")
 	checkSpec := func(source spaces.SpaceSpec) [32]byte {
 		t.Helper()
 		want, err := rt.StorageSpec(source)
@@ -142,7 +152,13 @@ func TestSpaceUpgrade(t *testing.T) {
 			t.Fatalf("vector %+v, found %v", vec, ok)
 		}
 	}
-	checkVector(serving, id, codec.VectorOriginGenerated, 0.125, 1)
+	checkVector(serving, id, codec.VectorOriginGenerated, 0, 1)
+	inline := codec.SpaceSpec{Provider: "legacy", Model: "InlineVector", Dim: 2}
+	_, ok, err = view.Vectors().GetVector(inline.SpaceID(), id)
+	must(t, err)
+	if ok {
+		t.Fatal("inline embedding retained despite separate embedding row")
+	}
 	checkVector(serving, caller, codec.VectorOriginCaller, 0.125, 1)
 	checkVector(rollback, caller, codec.VectorOriginCaller, 1, 2, 3)
 	checkVector(shadow, caller, codec.VectorOriginGenerated, 4, 5, 6, 7)
@@ -152,6 +168,87 @@ func TestSpaceUpgrade(t *testing.T) {
 	must(t, err)
 	if ok {
 		t.Fatal("orphan caller marker created a vector")
+	}
+}
+
+func TestInlineEmbeddingAfterCutover(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		values       []float32
+		callerMarker bool
+	}{
+		{"dimension change", []float32{0, 1, 0}, true},
+		{"same dimension", []float32{0, 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active, spec := fixtureSpace(t, "model-b", len(tc.values))
+			m := storage.ActiveManifest(active, spec, active.ID)
+			liveID := id
+			liveID[1]++
+			view := upgradeSpaceFixture(t, func(b *pebble.Batch) {
+				raw, err := erf.Encode(&erf.Engram{
+					ID: id, State: uint8(storage.StateSoftDeleted), Concept: "topic", Content: "payload",
+					CreatedAt: stamp, UpdatedAt: stamp, LastAccess: stamp, Embedding: []float32{1, 0},
+				})
+				must(t, err)
+				must(t, b.Set(keys.EngramKey(ws, id), raw, nil))
+				must(t, b.Set(keys.SpaceManifestKey(ws), packed(t, m), nil))
+				if tc.callerMarker {
+					must(t, b.Set(keys.CallerEmbeddingKey(ws, id), []byte{1}, nil))
+				}
+				must(t, b.Delete(keys.HNSWNodeKey(ws, liveID, 0xff), nil))
+				must(t, b.Set(keys.EmbeddingKey(ws, liveID), erf.EncodeQuantizedEmbedding(tc.values), nil))
+			})
+			ptr, ok, err := view.ActiveSpacePtr()
+			must(t, err)
+			if !ok || !ptr.HasServing {
+				t.Fatal("missing serving space")
+			}
+			vec, ok, err := view.Vectors().GetVector(ptr.ServingSpaceID, liveID)
+			must(t, err)
+			if !ok || !slices.Equal(vec.ToFloat32(), tc.values) {
+				t.Fatalf("serving vector %+v, found %v", vec, ok)
+			}
+			vec, ok, err = view.Vectors().GetVector(ptr.ServingSpaceID, id)
+			must(t, err)
+			if ok {
+				t.Fatalf("stale inline vector in serving space: %+v", vec)
+			}
+			inline := codec.SpaceSpec{Provider: "legacy", Model: "InlineVector", Dim: 2}
+			vec, ok, err = view.Vectors().GetVector(inline.SpaceID(), id)
+			must(t, err)
+			if !ok || vec.Origin != codec.VectorOriginLegacyUnattributed || !slices.Equal(vec.ToFloat32(), []float32{1, 0}) {
+				t.Fatalf("legacy inline vector %+v, found %v", vec, ok)
+			}
+		})
+	}
+}
+
+func TestOrphanLegacySpaceVector(t *testing.T) {
+	view := upgradeSpaceFixture(t, func(b *pebble.Batch) {
+		key := append(keys.SpaceVectorPrefix(ws, spaces.SpaceID{}), types.ULID{99}.String()...)
+		vec := spaces.Vector{InputRev: 1, Origin: spaces.LegacyUnattributed, Values: []float32{1, 0}}
+		must(t, b.Set(key, packed(t, vec), nil))
+	})
+	legacy := codec.SpaceSpec{Provider: "legacy", Model: "SpaceVector", Dim: 2}
+	_, ok, err := view.Vectors().GetSpaceSpec(legacy.SpaceID())
+	must(t, err)
+	if ok {
+		t.Error("orphan staged vector registered an empty space")
+	}
+	_, ok, err = view.CalibrationSnapshot(legacy.SpaceID())
+	must(t, err)
+	if ok {
+		t.Error("orphan staged vector created a calibration snapshot")
+	}
+}
+
+func TestManifestCursorDecode(t *testing.T) {
+	active, spec := fixtureSpace(t, "serving", 2)
+	m := storage.ActiveManifest(active, spec, active.ID)
+	m.State.Cursor = "invalid"
+	if _, err := decodeSpaceManifest(packed(t, m)); err == nil {
+		t.Fatal("accepted malformed cursor")
 	}
 }
 

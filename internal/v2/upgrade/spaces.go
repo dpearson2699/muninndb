@@ -65,13 +65,6 @@ func (v *importVault) loadManifest(source pebble.Reader, ws [8]byte) error {
 		HasPrevious: s.Previous.ID != (spaces.SpaceID{}), PreviousSpaceID: dst.keys[s.Previous.ID],
 		Epoch: s.Epoch,
 	}
-	if s.Cursor != "" {
-		id, err := parseSpaceULID(s.Cursor)
-		if err != nil {
-			return err
-		}
-		s.Cursor = hex.EncodeToString(id[:])
-	}
 	frozen := make(map[string]any, len(m.Frozen))
 	for id, until := range m.Frozen {
 		frozen[hex.EncodeToString(id[:])] = until
@@ -112,6 +105,13 @@ func (v *importVault) importCalibration(r Record) error {
 
 func (t *productionTarget) spaceVector(v *importVault, r Record, out rowSink) error {
 	space, id := spaces.SpaceID(r.Fields[0]), memoryID(r.Fields[1])
+	raw, err := get(t.source, keys.EngramKey([8]byte(r.Vault), id))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return t.seal(r, out)
+	}
+	if err != nil {
+		return err
+	}
 	var src spaces.Vector
 	if err := decodeSpaceRow(r.SourceValue, &src); err != nil {
 		return err
@@ -147,13 +147,6 @@ func (t *productionTarget) spaceVector(v *importVault, r Record, out rowSink) er
 		vec.Origin = codec.VectorOriginLegacyUnattributed
 	default:
 		return codec.ErrInvalidVector
-	}
-	raw, err := get(t.source, keys.EngramKey([8]byte(r.Vault), id))
-	if errors.Is(err, pebble.ErrNotFound) {
-		return t.seal(r, out)
-	}
-	if err != nil {
-		return err
 	}
 	e, err := erf.DecodeAt(id, raw)
 	if err != nil {
