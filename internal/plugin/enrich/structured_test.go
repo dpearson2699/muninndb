@@ -1525,7 +1525,6 @@ func TestRetryEnrichment_LoopbackCanary429ReportsRateLimitAndDelay(t *testing.T)
 func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch(t *testing.T) {
 	fallbackEntered := make(chan struct{})
 	releaseFallback := make(chan struct{})
-	var phase atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req openaiChatRequest
@@ -1548,7 +1547,9 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 			})
 			return
 		}
-		if phase.Load() == 0 {
+		select {
+		case <-releaseFallback:
+		default:
 			if req.ResponseFormat != nil && req.ResponseFormat.Type == "json_schema" {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":{"message":"json_schema failed"}}`))
@@ -1615,6 +1616,10 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 	if err != nil {
 		t.Fatal(err)
 	}
+	original, err := store.GetEngramUncached(ctx, ws, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	adapter := plugin.NewStoreAdapter(store, nil)
 	rp := plugin.NewRetroactiveProcessor(adapter, svc, plugin.DigestEnrich)
@@ -1653,11 +1658,7 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 		t.Fatalf("WaitIdle: %v", err)
 	}
 
-	eng, err := store.GetEngramUncached(ctx, ws, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	failedMask, err := adapter.(plugin.StageFailureStore).FailedStagesForEngram(ctx, ws, eng)
+	failedMask, err := adapter.(plugin.StageFailureStore).FailedStagesForEngram(ctx, ws, original)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1665,8 +1666,7 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 		t.Fatalf("FailedStagesForEngram = %d, want 0 (stale pre-outage 400 latched permanently)", failedMask)
 	}
 
-	phase.Store(1)
-	res, err := svc.Enrich(ctx, eng, plugin.DigestSummarized)
+	res, err := svc.Enrich(ctx, original, plugin.DigestSummarized)
 	if err != nil || res == nil || res.Summary != "clean summary" {
 		t.Fatalf("resubmission Enrich = (%+v, %v), want clean summary", res, err)
 	}
