@@ -14,8 +14,9 @@ func readDuplicate(v v2.View, key id) (*storage.Engram, v2.DuplicateVersion, err
 		return nil, v2.DuplicateVersion{}, err
 	}
 	row := record(h, body)
-	if !v2.EligibleForDedup(h) {
-		return row, v2.DuplicateVersion{}, nil
+	eligible, err := v.Memories().EligibleForDedup(h, body)
+	if err != nil || !eligible {
+		return row, v2.DuplicateVersion{}, err
 	}
 	vec, found, err := servingVector(v, key)
 	if err != nil {

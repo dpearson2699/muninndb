@@ -25,6 +25,7 @@ import (
 )
 
 type transferRecord struct {
+	implicitStart bool
 	memory        *storage.Engram
 	stages        []codec.DigestState
 	upsert        *transferredUpsert
@@ -67,7 +68,7 @@ type transfer struct {
 	ordinals func([16]byte) ([]codec.Ordinal, error)
 }
 
-func transferEngram(v v2.View, key id) (*storage.Engram, *codec.HeaderV2, error) {
+func transferEngram(v v2.View, key id) (*transferRecord, *codec.HeaderV2, error) {
 	e, err := readEngram(v, key)
 	if err != nil {
 		return nil, nil, err
@@ -79,14 +80,19 @@ func transferEngram(v v2.View, key id) (*storage.Engram, *codec.HeaderV2, error)
 	if !ok || e == nil {
 		return nil, nil, v2.ErrNotFound
 	}
-	if e.DedupMode == storage.DedupByContent {
-		from, present, err := v.Memories().ContentValidFrom(h, e.Content)
-		if err != nil {
-			return nil, nil, err
-		}
-		e.ValidFrom = timestamp(from, present)
+	r := &transferRecord{memory: e}
+	_, explicit, err := v.Memories().ContentValidFrom(h, e.Content)
+	if err != nil {
+		return nil, nil, err
 	}
-	return e, h, nil
+	if !explicit && h.HasValidFrom() {
+		if e.ValidFrom.Equal(e.CreatedAt) {
+			e.ValidFrom = time.Time{}
+		} else {
+			r.implicitStart = true
+		}
+	}
+	return r, h, nil
 }
 
 func pinnedTransfer(v v2.View) (transfer, error) {
@@ -113,11 +119,11 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 	t.edges = func(key id) ([]v2.AssocRecord, error) { return v.Relations().GetForward(key, 0) }
 	t.ordinals = v.ListOrdinals
 	t.read = func(key id) (*transferRecord, error) {
-		e, h, err := transferEngram(v, key)
+		r, h, err := transferEngram(v, key)
 		if err != nil {
 			return nil, err
 		}
-		r := &transferRecord{memory: e}
+		e := r.memory
 		r.edges, err = t.edges(key)
 		if err != nil {
 			return nil, err
@@ -261,11 +267,11 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if _, found, err := target.Memories().GetHeader(key); err != nil {
 			return result, err
 		} else if found {
-			rows, err := target.Memories().ListProvenance(key)
+			marker, err := target.Memories().PendingImportLinks(key)
 			if err != nil {
 				return result, err
 			}
-			if marker := pendingLinks(rows); marker != "" {
+			if marker != "" {
 				pending[key] = marker
 				resume = append(resume, key)
 			}
@@ -367,8 +373,9 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		e := r.memory
 		if reset {
-			if e.IsExpired(now) {
-				e.ValidFrom = e.EffectiveValidFrom()
+			if e.ValidFrom.IsZero() && !e.CreatedAt.Equal(now) {
+				e.ValidFrom = e.CreatedAt
+				r.implicitStart = !e.ValidFrom.IsZero()
 			}
 			e.CreatedAt = now
 			e.UpdatedAt = now
@@ -384,7 +391,11 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		in.Entities = r.entities
 		in.Relationships = r.relationships
-		meta := recordMetadata(e, codec.ProvenanceRecord{Event: "copy", Actor: e.CreatedBy})
+		event := v2.CopyEvent
+		if r.implicitStart {
+			event = v2.CopyImplicitStartEvent
+		}
+		meta := recordMetadata(e, codec.ProvenanceRecord{Event: event, Actor: e.CreatedBy})
 		meta.Stages = r.stages
 		meta.Superseded = superseded[key]
 		p, err := v2.PrepareRecord(in, meta, s.clock)
@@ -438,15 +449,6 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	return result, nil
-}
-
-func pendingLinks(rows []codec.ProvenanceRecord) string {
-	for _, row := range rows {
-		if row.Event == "copy" && strings.HasPrefix(row.Detail, v2.PendingLinkPrefix) {
-			return row.Detail
-		}
-	}
-	return ""
 }
 
 type transferLinks struct {
@@ -610,11 +612,11 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			e, _, err := transferEngram(v, key)
+			r, _, err := transferEngram(v, key)
 			if err != nil {
 				return err
 			}
-			raw, err := storage.EncodeArchiveEngram(e)
+			raw, err := storage.EncodeArchiveEngram(r.memory, r.implicitStart)
 			if err != nil {
 				return err
 			}
@@ -735,12 +737,14 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 		switch k[0] {
 		case prefix.Engram:
 			key := id(k[9:])
-			e, err := storage.DecodeArchiveEngram(key, raw)
+			e, implicit, err := storage.DecodeArchiveEngram(key, raw)
 			if err != nil {
 				return err
 			}
 			e.Associations = nil
-			get(key).memory = e
+			rec := get(key)
+			rec.memory = e
+			rec.implicitStart = implicit
 			t.ids = append(t.ids, key)
 		case prefix.Embedding:
 			e := get(id(k[9:])).memory

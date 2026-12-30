@@ -246,6 +246,8 @@ type MemoryReader interface {
 	GetLease(id [16]byte) (codec.AdvisoryLease, bool, error)
 	GetDigestState(id [16]byte, stage uint8, spaceID [32]byte) (codec.DigestState, bool, error)
 	ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error)
+	PendingImportLinks(id [16]byte) (string, error)
+	EligibleForDedup(h *codec.HeaderV2, content string) (bool, error)
 	IsRetired(id [16]byte) (bool, error)
 	IsHardDeleted(id [16]byte) (bool, error)
 	ListByState(state codec.LifecycleState) ([][16]byte, error)

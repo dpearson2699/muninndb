@@ -219,47 +219,6 @@ func EligibleContentOwner(h *codec.HeaderV2, nowNs int64) bool {
 	return h.Ownership == codec.OwnershipContent && !h.State.IsRetired() && !h.IsExpired(nowNs)
 }
 
-func (m *viewMemories) ContentValidFrom(h *codec.HeaderV2, content string) (int64, bool, error) {
-	from, present, err := contentValidFrom(h, m.firstProvenance)
-	source := m.store.importedValidity
-	if err != nil || source == nil || !present || !h.HasCreatedAt() || from != h.CreatedAtNs {
-		return from, present, err
-	}
-	omitted, err := source.OmittedStart((*pinnedView)(m).Stamp(), h, content)
-	if err != nil || omitted {
-		return 0, false, err
-	}
-	return from, present, nil
-}
-
-func contentValidFrom(h *codec.HeaderV2, first func([16]byte) (codec.ProvenanceRecord, error)) (int64, bool, error) {
-	if h.LineageID != [16]byte{} && h.HasValidFrom() && h.HasCreatedAt() && h.ValidFromNs == h.CreatedAtNs {
-		row, err := first(h.ID)
-		if err != nil || row.Event == "evolve" {
-			return 0, false, err
-		}
-	}
-	return h.ValidFromNs, h.HasValidFrom(), nil
-}
-
-func (r *viewMemories) firstProvenance(id [16]byte) (codec.ProvenanceRecord, error) {
-	lo := prefix.ProvenanceEngramPrefix(r.scope, id)
-	rows, err := listRows((*pinnedView)(r), lo, 1, codec.DecodeProvenance)
-	if err != nil || len(rows) == 0 {
-		return codec.ProvenanceRecord{}, err
-	}
-	return rows[0], nil
-}
-
-func (r *scratchLineageReader) firstProvenance(id [16]byte) (codec.ProvenanceRecord, error) {
-	lo := prefix.ProvenanceEngramPrefix(r.scope, id)
-	rows, err := r.scratch.scanWindow(lo, prefix.PrefixUpperBound(lo), 1)
-	if err != nil || len(rows) == 0 {
-		return codec.ProvenanceRecord{}, err
-	}
-	return codec.DecodeProvenance(rows[0].Value)
-}
-
 func IsCurrentHead(view View, id [16]byte) (bool, error) {
 	superseded, err := view.Relations().HasSuperseder(id)
 	if err != nil || superseded {
@@ -310,11 +269,11 @@ func contentWindowHash(hash [32]byte, from int64, hasFrom bool, until int64, has
 }
 
 func (r *scratchLineageReader) ownerWindow(h *codec.HeaderV2) ([32]byte, error) {
-	from, hasFrom, err := contentValidFrom(h, r.firstProvenance)
+	hasFrom, err := r.scratch.validity(r.scope).explicitStart(h, "")
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return contentWindowHash(h.OwnerHash, from, hasFrom, h.ValidUntilNs, h.HasValidUntil()), nil
+	return contentWindowHash(h.OwnerHash, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()), nil
 }
 
 func (r *scratchLineageReader) liveContentOwner(hash [32]byte, key []byte, nowNs int64) (*codec.HeaderV2, error) {
@@ -540,12 +499,16 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	}
 
 	var slot contentOwnerSlot
-	copying := cmd.initial != nil && cmd.initial.Provenance.Event == "copy"
-	evolving := cmd.initial != nil && cmd.initial.Provenance.Event == "evolve"
+	var event string
+	if cmd.initial != nil {
+		event = cmd.initial.Provenance.Event
+	}
+	copying := isCopy(event)
+	evolving := event == "evolve"
 	historical := cmd.initial != nil && (cmd.initial.Superseded || cmd.initial.State.IsRetired())
 	if cmd.dedupByContent && (!copying || !historical) {
-		implicitStart := evolving && cmd.hasCreatedAt && cmd.validFromNs == cmd.createdAtNs
-		window := contentWindowHash(cmd.contentHash, cmd.validFromNs, cmd.hasValidFrom && !implicitStart, cmd.validUntilNs, cmd.hasValidUntil)
+		explicit := cmd.hasValidFrom && !implicitStart(event, cmd.hasCreatedAt && cmd.validFromNs == cmd.createdAtNs)
+		window := contentWindowHash(cmd.contentHash, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
 		reader := scratchLineageReader{scratch: scratch, scope: scope}
 		var err error
 		slot, err = reader.contentOwnerSlot(cmd.contentHash, window, nowNs)
@@ -566,7 +529,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		}
 	}
 
-	if cmd.initial != nil && cmd.initial.Provenance.Event == "create" && len(cmd.associations) > 0 && (grant.Mode() == policy.ModeFull || grant.Mode() == policy.ModeAdmin) {
+	if event == "create" && len(cmd.associations) > 0 && (grant.Mode() == policy.ModeFull || grant.Mode() == policy.ModeAdmin) {
 		existing, found, err := readHeaderScratch(scratch, scope, cmd.id)
 		if err != nil {
 			return RememberResult{}, err

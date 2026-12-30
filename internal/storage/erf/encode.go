@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -185,20 +186,29 @@ func encodeMetadata(data []byte, eng *Engram) {
 	encodeValidityAndImportance(data, eng)
 }
 
-// encodeValidityAndImportance writes the valid-time fields and Importance into
-// the formerly-reserved metadata area (bytes 72-91).
-// Zero values encode as raw zeros — byte-identical to legacy records — so a
-// record with no validity set keeps the legacy decode semantics
-// (ValidFrom = CreatedAt, ValidUntil open). See decodeValidity.
 func encodeValidityAndImportance(buf []byte, eng *Engram) {
-	var rawFrom, rawUntil uint64
+	var rawFrom uint64
 	if !eng.ValidFrom.IsZero() {
 		rawFrom = uint64(eng.ValidFrom.UnixNano())
-	}
-	if !eng.ValidUntil.IsZero() {
-		rawUntil = uint64(eng.ValidUntil.UnixNano())
+		if eng.ImplicitStart {
+			buf[OffsetValidityFlags] = implicitStartFlag
+		} else if rawFrom == 0 {
+			buf[OffsetValidityFlags] = epochStartFlag
+		}
 	}
 	binary.BigEndian.PutUint64(buf[OffsetValidFrom:OffsetValidFrom+8], rawFrom)
-	binary.BigEndian.PutUint64(buf[OffsetValidUntil:OffsetValidUntil+8], rawUntil)
+	encodeValidUntil(buf, eng.ValidUntil)
 	binary.BigEndian.PutUint32(buf[OffsetImportance:OffsetImportance+4], math.Float32bits(eng.Importance))
+}
+
+func encodeValidUntil(buf []byte, until time.Time) {
+	buf[OffsetValidityFlags] &^= epochEndFlag
+	var raw uint64
+	if !until.IsZero() {
+		raw = uint64(until.UnixNano())
+		if raw == 0 {
+			buf[OffsetValidityFlags] |= epochEndFlag
+		}
+	}
+	binary.BigEndian.PutUint64(buf[OffsetValidUntil:], raw)
 }

@@ -7,9 +7,16 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
-func EligibleForDedup(h *codec.HeaderV2) bool {
-	return !h.State.IsRetired() && !h.HasValidFrom() && !h.HasValidUntil() &&
-		h.LineageID == [16]byte{} && h.Ownership != codec.OwnershipUpsert
+func (m *viewMemories) EligibleForDedup(h *codec.HeaderV2, content string) (bool, error) {
+	return m.validity().eligibleForDedup(h, content)
+}
+
+func (r validityReader) eligibleForDedup(h *codec.HeaderV2, content string) (bool, error) {
+	if h.State.IsRetired() || h.HasValidUntil() || h.LineageID != [16]byte{} || h.Ownership == codec.OwnershipUpsert {
+		return false, nil
+	}
+	explicit, err := r.explicitStart(h, content)
+	return !explicit, err
 }
 
 type DuplicateVersion struct {
@@ -22,7 +29,14 @@ func (d DuplicateVersion) check(w *cmdScratch, scope prefix.Scope) (*codec.Heade
 	if err != nil {
 		return nil, err
 	}
-	if !found || !EligibleForDedup(h) || h.RecordRev != d.RecordRev {
+	if !found || h.RecordRev != d.RecordRev {
+		return nil, ErrConflict
+	}
+	eligible, err := w.validity(scope).eligibleForDedup(h, "")
+	if err != nil {
+		return nil, err
+	}
+	if !eligible {
 		return nil, ErrConflict
 	}
 	reader := &scratchLineageReader{scratch: w, scope: scope}

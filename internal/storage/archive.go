@@ -370,12 +370,12 @@ func ReadVaultArchive(ctx context.Context, ws [8]byte, opts ImportOpts, r io.Rea
 	}
 	return a.manifest, space, err
 }
-func DecodeArchiveEngram(key ULID, raw []byte) (*Engram, error) {
+func DecodeArchiveEngram(key ULID, raw []byte) (*Engram, bool, error) {
 	e, err := erf.DecodeForImportAt(key, raw)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return fromERFEngram(e), nil
+	return fromERFEngram(e), e.ImplicitStart, nil
 }
 func DecodeArchiveAssociation(raw []byte) Association {
 	var a Association

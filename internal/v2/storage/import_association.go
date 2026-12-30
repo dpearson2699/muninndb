@@ -105,29 +105,29 @@ func PrepareAdvanceImportLinks(id [16]byte, marker string, completed, next int, 
 	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImportLinks), nil
 }
 
+func (m *viewMemories) PendingImportLinks(id [16]byte) (string, error) {
+	_, row, err := m.validity().origin(id)
+	if err != nil || !isCopy(row.Event) || !strings.HasPrefix(row.Detail, PendingLinkPrefix) {
+		return "", err
+	}
+	return row.Detail, nil
+}
+
 func advanceImportLinks(w *cmdScratch, s prefix.Scope, _ int64, p importLinkProgress) (any, error) {
-	lo := prefix.ProvenanceEngramPrefix(s, p.id)
-	rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+	key, record, err := w.validity(s).origin(p.id)
 	if err != nil {
 		return nil, err
 	}
-	for _, row := range rows {
-		record, err := codec.DecodeProvenance(row.Value)
-		if err != nil {
-			return nil, err
-		}
-		if record.Event != "copy" || record.Detail != p.expected {
-			continue
-		}
-		record.Detail = p.next
-		raw, err := codec.EncodeProvenance(record)
-		if err != nil {
-			return nil, err
-		}
-		w.Set(row.Key, raw)
-		return nil, nil
+	if !isCopy(record.Event) || record.Detail != p.expected {
+		return nil, ErrConflict
 	}
-	return nil, ErrConflict
+	record.Detail = p.next
+	raw, err := codec.EncodeProvenance(record)
+	if err != nil {
+		return nil, err
+	}
+	w.Set(key, raw)
+	return nil, nil
 }
 
 type historicalLineage struct{ *scratchLineageReader }

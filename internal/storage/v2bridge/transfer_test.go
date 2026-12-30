@@ -320,7 +320,7 @@ func TestArchiveUpsertMetadata(t *testing.T) {
 			var buf bytes.Buffer
 			_, err := storage.WriteVaultArchive("sample", storage.ExportOpts{}, at, &buf, func(visit func([]byte, []byte) error) error {
 				for _, owner := range []storage.ULID{id, second} {
-					raw, err := storage.EncodeArchiveEngram(&storage.Engram{ID: owner, CreatedAt: at, Concept: "fruit", Content: "plum", State: storage.StateActive})
+					raw, err := storage.EncodeArchiveEngram(&storage.Engram{ID: owner, CreatedAt: at, Concept: "fruit", Content: "plum", State: storage.StateActive}, false)
 					if err != nil {
 						return err
 					}
@@ -614,11 +614,72 @@ func TestTransferResetValidity(t *testing.T) {
 			for _, key := range live {
 				got, err = f.GetEngram(ctx, dst, key)
 				require.NoError(t, err)
-				assert.Zero(t, got.ValidFrom)
+				if mode == "ordinary" {
+					assert.Equal(t, created, got.CreatedAt)
+					assert.Zero(t, got.ValidFrom)
+				} else {
+					assert.Equal(t, now, got.CreatedAt)
+				}
+				assert.Equal(t, created, got.EffectiveValidFrom())
+				assert.True(t, got.ValidAt(created))
 				assert.True(t, got.ValidAt(now))
+				match := storage.ContentMatch{Content: got.Content, ValidUntil: got.ValidUntil}
+				repeated, err := f.FindDuplicate(ctx, dst, match, now)
+				require.NoError(t, err)
+				require.NotNil(t, repeated)
+				assert.Equal(t, key, repeated.ID)
 			}
 		})
 	}
+}
+
+func TestResetThenCopyPreservesContentWindows(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	start := time.Unix(0, f.clock.NowUnixNano()).UTC()
+	write := func(ws [8]byte, from time.Time) storage.ULID {
+		t.Helper()
+		key, err := f.WriteEngram(ctx, ws, &storage.Engram{
+			Concept: "fruit", Content: "apple", ValidFrom: from, DedupMode: storage.DedupByContent,
+			Embedding: []float32{1, 0}, CallerVector: true,
+		})
+		require.NoError(t, err)
+		return key
+	}
+	implicit, explicit := write(f.ws, time.Time{}), write(f.ws, start)
+	require.NotEqual(t, implicit, explicit)
+	copyArchive := func(src, dst string, reset bool) [8]byte {
+		t.Helper()
+		var archive bytes.Buffer
+		_, err := f.ExportVaultData(ctx, f.VaultPrefix(src), src, storage.ExportOpts{}, &archive)
+		require.NoError(t, err)
+		ws := f.VaultPrefix(dst)
+		_, err = f.ImportVaultData(ctx, ws, dst, storage.ImportOpts{ResetMetadata: reset}, &archive)
+		require.NoError(t, err)
+		return ws
+	}
+	f.clock.Advance(time.Hour)
+	reset := copyArchive("sample", "reset", true)
+	f.clock.Advance(-time.Minute)
+	require.NoError(t, f.UpdateTags(ctx, reset, implicit, []string{"orchard"}))
+	dst := copyArchive("reset", "second", false)
+	for _, key := range []storage.ULID{implicit, explicit} {
+		got, err := f.GetEngram(ctx, dst, key)
+		require.NoError(t, err)
+		assert.Equal(t, start.Add(time.Hour), got.CreatedAt)
+		assert.True(t, got.ValidAt(start))
+		assert.False(t, got.ValidAt(start.Add(-time.Nanosecond)))
+	}
+	assert.Equal(t, implicit, write(dst, time.Time{}))
+	assert.Equal(t, explicit, write(dst, start))
+	var eligible []storage.ULID
+	require.NoError(t, f.ScanDedupEngrams(ctx, dst, func(e *storage.Engram) error {
+		if len(e.Embedding) != 0 {
+			eligible = append(eligible, e.ID)
+		}
+		return nil
+	}))
+	assert.Equal(t, []storage.ULID{implicit}, eligible)
 }
 
 func TestTransferInterruptedHub(t *testing.T) {

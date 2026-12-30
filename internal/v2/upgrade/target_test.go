@@ -380,7 +380,8 @@ func TestImportedContentValidity(t *testing.T) {
 	dir := t.TempDir()
 	until := stamp.Add(time.Hour)
 	omitted, explicit, edited := memoryID{40}, memoryID{41}, memoryID{42}
-	ids := []memoryID{omitted, explicit, edited}
+	toEdit := memoryID{43}
+	ids := []memoryID{omitted, explicit, edited, toEdit}
 	seed(t, dir, Version{2, 7}, func(b *pebble.Batch) {
 		must(t, b.Delete([]byte("\x2f\x02repl_halt"), nil))
 		must(t, b.Delete(keys.VaultMetaKey(ws), nil))
@@ -436,18 +437,31 @@ func TestImportedContentValidity(t *testing.T) {
 	must(t, err)
 	_, err = db.Submit(t.Context(), grant, rename)
 	must(t, err)
+	mutate, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeFull, Principal: "writer", DatasetID: db.DatasetID(), VaultID: scope.VaultID, Incarnation: scope.IncarnationID, OpClass: policy.OpMutate})
+	must(t, err)
+	edit, err := storage.PrepareEditInput(toEdit, 1, "fruit", "pear")
+	must(t, err)
+	_, err = db.Submit(t.Context(), mutate, edit)
+	must(t, err)
 	check := func(view storage.View, retained bool) {
 		t.Helper()
 		defer view.Close()
 		for _, key := range ids {
 			h, content, found, err := view.Memories().Get(key)
 			must(t, err)
-			if !found || !h.HasValidFrom() || h.ValidFromNs != stamp.UnixNano() || !h.HasValidUntil() || h.ValidUntilNs != until.UnixNano() {
+			if !found || !h.HasValidUntil() || h.ValidUntilNs != until.UnixNano() {
 				t.Fatal("historical header changed", h)
+			}
+			if key == toEdit {
+				if content != "pear" || h.HasValidFrom() {
+					t.Fatal("edit lost the omitted start", h)
+				}
+			} else if !h.HasValidFrom() || h.ValidFromNs != stamp.UnixNano() {
+				t.Fatal("historical start changed", h)
 			}
 			from, present, err := view.Memories().ContentValidFrom(h, content)
 			must(t, err)
-			wantExplicit := key != omitted || !retained
+			wantExplicit := key != toEdit && (key != omitted || !retained)
 			if present != wantExplicit || present && from != stamp.UnixNano() {
 				t.Errorf("historical import %d, retained %t: start %d, explicit %t", key[0], retained, from, present)
 			}

@@ -17,6 +17,8 @@ type retiredPageKey struct {
 }
 
 type cmdScratch struct {
+	importedValidity  ImportedValidity
+	logicalDataset    [16]byte
 	base              *pebble.Batch
 	sets              map[string][]byte
 	deletes           map[string]struct{}

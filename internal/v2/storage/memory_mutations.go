@@ -338,6 +338,14 @@ func (s *Store) editInput(w *cmdScratch, scope prefix.Scope, cmd *PreparedRememb
 		return result, ErrConflict
 	}
 	if h.Ownership == codec.OwnershipContent {
+		omitted, err := w.validity(scope).importedOmittedStart(h, "")
+		if err != nil {
+			return result, err
+		}
+		if omitted {
+			h.TimePresenceMask &^= codec.TimeMaskValidFrom
+			h.ValidFromNs = 0
+		}
 		if err := releaseContentOwnerScratch(w, scope, h); err != nil {
 			return result, err
 		}

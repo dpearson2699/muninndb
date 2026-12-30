@@ -30,14 +30,10 @@ type Engram struct {
 	Trust          uint8 // TrustLevel; 0x00=unset(inferred), 0x01=verified, 0x02=inferred, 0x03=external, 0x04=untrusted
 
 	// Valid-time (application-time) axis. Half-open [ValidFrom, ValidUntil).
-	// On disk both live in the formerly-reserved metadata area with a zero
-	// default: raw 0 at OffsetValidFrom decodes to CreatedAt ("valid from
-	// creation"), raw 0 at OffsetValidUntil decodes to the zero time ("open /
-	// still current"). Legacy records therefore decode as "valid from creation,
-	// still true" with no version bump or rewrite.
-	ValidFrom  time.Time
-	ValidUntil time.Time
-	Importance float32 // 0 = unset (legacy default); OffsetImportance
+	ImplicitStart bool
+	ValidFrom     time.Time
+	ValidUntil    time.Time
+	Importance    float32 // 0 = unset (legacy default); OffsetImportance
 }
 
 // EngramMeta is the erf-package local representation of the 100-byte fixed metadata section.

@@ -74,18 +74,11 @@ func PatchRestore(raw []byte, updatedAt time.Time, state, dedupMode uint8) error
 	return PatchValidUntil(raw, time.Time{})
 }
 
-// GetValidUntil reads the ValidUntil field from a raw ERF record without a
-// full decode. Returns the zero time (open / "current") when the raw field is
-// zero — the legacy default — or when the record is too short.
 func GetValidUntil(raw []byte) time.Time {
 	if len(raw) < VariableDataStart+TrailerSize {
 		return time.Time{}
 	}
-	rawUntil := binary.BigEndian.Uint64(raw[OffsetValidUntil : OffsetValidUntil+8])
-	if rawUntil == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, int64(rawUntil))
+	return decodeValidUntil(raw)
 }
 
 // PatchValidUntil updates the ValidUntil field in a raw ERF record in-place and
@@ -96,11 +89,7 @@ func PatchValidUntil(raw []byte, until time.Time) error {
 	if len(raw) < VariableDataStart+TrailerSize {
 		return errors.New("erf: record too short for PatchValidUntil")
 	}
-	var rawUntil uint64
-	if !until.IsZero() {
-		rawUntil = uint64(until.UnixNano())
-	}
-	binary.BigEndian.PutUint64(raw[OffsetValidUntil:OffsetValidUntil+8], rawUntil)
+	encodeValidUntil(raw, until)
 	crc32val := ComputeCRC32(raw[:len(raw)-TrailerSize])
 	binary.BigEndian.PutUint32(raw[len(raw)-TrailerSize:], crc32val)
 	return nil

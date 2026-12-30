@@ -9,11 +9,6 @@ type TagChange struct {
 	PreviousTags []string
 }
 
-func encodeRecordV2(eng *Engram) ([]byte, error) {
-	record := erfRecord(eng)
-	return erf.EncodeV2(&record)
-}
-
 func erfRecord(eng *Engram) erf.Engram {
 	return erf.Engram{
 		ID:             [16]byte(eng.ID),

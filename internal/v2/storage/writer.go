@@ -2017,6 +2017,8 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 
 	for i, env := range envelopes {
 		scratch := newCmdScratch(indexedBatch)
+		scratch.importedValidity = s.importedValidity
+		scratch.logicalDataset = baseRoot.datasetID
 		res, err := s.executeCommand(scratch, env.grant, env.prepared, nowNs, baseRoot.datasetID, baseRoot.physicalDataset, workingIncarnations)
 		if err != nil {
 			if errors.Is(err, codec.ErrPayloadTooLarge) {
