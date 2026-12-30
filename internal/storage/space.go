@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -23,6 +24,17 @@ type SpaceManifest struct {
 }
 
 type InitialSpace struct{ Native *SpaceManifest }
+
+func (m SpaceManifest) Progress() *codec.SpaceProgress {
+	configured := make(codec.ConfiguredSpaces, len(m.Configured))
+	for id, config := range m.Configured {
+		configured[id] = config
+	}
+	return &codec.SpaceProgress{
+		Total: m.Total, Completed: m.Completed, SampleRev: m.SampleRev,
+		RolledBackFrom: m.RolledBackFrom, RepairMissing: m.RepairMissing, Configured: configured,
+	}
+}
 
 func ActiveManifest(active spaces.Space, spec spaces.SpaceSpec, configured spaces.SpaceID) SpaceManifest {
 	return SpaceManifest{

@@ -108,11 +108,7 @@ func (s *Store) SaveManifest(ctx context.Context, ws [8]byte, m storage.SpaceMan
 		}
 		commands = append(commands, change)
 	}
-	info := &codec.SpaceProgress{Total: m.Total, Completed: m.Completed, SampleRev: m.SampleRev, RepairMissing: m.RepairMissing, RolledBackFrom: m.RolledBackFrom, Configured: map[[32]byte][32]byte{}}
-	for sid, configured := range m.Configured {
-		info.Configured[sid] = configured
-	}
-	cursor := v2.SpaceTransitionCursor{After: state.Cursor, Enumerated: state.Enumerated, Frozen: map[string]time.Time{}, Progress: info}
+	cursor := v2.SpaceTransitionCursor{After: state.Cursor, Enumerated: state.Enumerated, Frozen: map[string]time.Time{}, Progress: m.Progress()}
 	for sid, until := range m.Frozen {
 		if sid == (spaces.SpaceID{}) && m.Legacy && state.Previous.ID == sid && ptr.HasServing && active != ptr.ServingSpaceID {
 			sid = ptr.ServingSpaceID

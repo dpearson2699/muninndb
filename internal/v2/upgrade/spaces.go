@@ -71,7 +71,7 @@ func (v *importVault) loadManifest(source pebble.Reader, ws [8]byte) error {
 	}
 	var buf bytes.Buffer
 	enc := msgpack.NewEncoder(&buf).SetSortMapKeys(true)
-	if err := enc.Encode(map[string]any{"After": s.Cursor, "Enumerated": s.Enumerated, "Frozen": frozen}); err != nil {
+	if err := enc.Encode(map[string]any{"After": s.Cursor, "Enumerated": s.Enumerated, "Frozen": frozen, "Progress": m.Progress()}); err != nil {
 		return err
 	}
 	dst.cursor = buf.Bytes()
