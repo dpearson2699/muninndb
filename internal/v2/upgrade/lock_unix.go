@@ -12,8 +12,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func lockFile(path string, info os.FileInfo) (*os.File, error) {
+func lockFile(path string, info os.FileInfo, readOnly bool) (*os.File, error) {
 	flags := os.O_RDWR | unix.O_NOFOLLOW
+	lock := unix.Flock_t{Type: unix.F_WRLCK}
+	if readOnly {
+		flags = os.O_RDONLY | unix.O_NOFOLLOW
+		lock.Type = unix.F_RDLCK
+	}
 	if info == nil {
 		flags |= os.O_CREATE | os.O_EXCL
 	} else {
@@ -44,7 +49,7 @@ func lockFile(path string, info os.FileInfo) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK}); err != nil {
+	if err = unix.FcntlFlock(file.Fd(), unix.F_SETLK, &lock); err != nil {
 		file.Close()
 		return nil, err
 	}
