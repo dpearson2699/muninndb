@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,40 @@ import (
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/require"
 )
+
+func TestConsolidateEndpointRetry(t *testing.T) {
+	eng := newRESTEngine(t)
+	srv := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	ctx := t.Context()
+	store := eng.Store()
+	ws := store.ResolveVaultPrefix("default")
+	a, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "signals", Content: "The signal is red."})
+	require.NoError(t, err)
+	b, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "tracks", Content: "The track is closed."})
+	require.NoError(t, err)
+	check := func(ctx context.Context, first, second string, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"ids":[%q,%q],"merged_content":"Stop at the closed track."}`, first, second)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/consolidate", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.mux.ServeHTTP(rec, withFullCtx(req))
+		if rec.Code != want {
+			t.Errorf("want HTTP %d, got %d: %s", want, rec.Code, rec.Body)
+		}
+	}
+	check(ctx, "01J0000000000000000000007Y", "01J0000000000000000000007Z", http.StatusBadRequest)
+	race := v2test.BeforeBatch(ctx, func() {
+		require.NoError(t, store.UpdateTrust(ctx, ws, b, storage.TrustUntrusted))
+	})
+	check(race, a.String(), b.String(), http.StatusConflict)
+	require.EqualValues(t, 2, store.GetVaultCount(ctx, ws))
+	check(ctx, a.String(), b.String(), http.StatusOK)
+	eng.WaitWriteTimeIdle()
+	check(ctx, a.String(), b.String(), http.StatusConflict)
+}
 
 func TestConsolidateEndpointRejectsMalformedRequests(t *testing.T) {
 	const first = "01J0000000000000000000007Y"
