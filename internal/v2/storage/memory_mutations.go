@@ -87,18 +87,39 @@ func (p *pinnedView) LookupUpsertKey(hash [32]byte) ([16]byte, error) {
 	return owner.OwnerID, err
 }
 
+type upsertAction uint8
+
+const (
+	repointUpsert upsertAction = iota
+	claimFreeUpsert
+	recordFormerUpsert
+)
+
 type upsertOwner struct {
-	id   [16]byte
-	hash [32]byte
+	id     [16]byte
+	hash   [32]byte
+	action upsertAction
 }
 
 type PreparedRepointUpsertKey = mutation[upsertOwner]
 
 func PrepareRepointUpsertKey(hash [32]byte, id [16]byte) (*PreparedRepointUpsertKey, error) {
-	if id == [16]byte{} {
+	return prepareUpsertOwner(upsertOwner{id, hash, repointUpsert})
+}
+
+func PrepareImportUpsertKey(hash [32]byte, id [16]byte, current bool) (Prepared, error) {
+	action := recordFormerUpsert
+	if current {
+		action = claimFreeUpsert
+	}
+	return prepareUpsertOwner(upsertOwner{id, hash, action})
+}
+
+func prepareUpsertOwner(owner upsertOwner) (*PreparedRepointUpsertKey, error) {
+	if owner.id == [16]byte{} {
 		return nil, ErrInvalidRequest
 	}
-	return newMutation(cmdDomain, upsertOwner{id, hash}, 0, func(w *cmdScratch, s prefix.Scope, _ int64, u upsertOwner) (any, error) {
+	return newMutation(cmdDomain, owner, 0, func(w *cmdScratch, s prefix.Scope, _ int64, u upsertOwner) (any, error) {
 		h, ok, err := readHeaderScratch(w, s, u.id)
 		if err != nil {
 			return nil, err
@@ -106,15 +127,27 @@ func PrepareRepointUpsertKey(hash [32]byte, id [16]byte) (*PreparedRepointUpsert
 		if !ok {
 			return nil, ErrNotFound
 		}
-		if h.HasOwnerHash && (h.Ownership != codec.OwnershipUpsert || h.OwnerHash != u.hash) {
+		if h.HasOwnerHash && (u.action != repointUpsert || h.Ownership != codec.OwnershipUpsert || h.OwnerHash != u.hash) {
 			return nil, ErrConflict
 		}
-		raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: u.id})
-		if err != nil {
-			return nil, err
+		key := prefix.UpsertOwnerKey(s, u.hash)
+		assign := u.action == repointUpsert
+		if u.action == claimFreeUpsert {
+			_, found, err := scratchRow(w, key, codec.DecodeOwnerPointer)
+			if err != nil {
+				return nil, err
+			}
+			assign = !found
 		}
-		w.Set(prefix.UpsertOwnerKey(s, u.hash), raw)
-		h.Ownership = codec.OwnershipUpsert
+		h.Ownership = codec.OwnershipFormer
+		if assign {
+			raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: u.id})
+			if err != nil {
+				return nil, err
+			}
+			w.Set(key, raw)
+			h.Ownership = codec.OwnershipUpsert
+		}
 		h.HasOwnerHash = true
 		h.OwnerHash = u.hash
 		h.RecordRev++

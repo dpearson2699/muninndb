@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWrite_UpsertMode_CreateThenEvolve(t *testing.T) {
@@ -531,6 +533,65 @@ func TestWriteUpsert_ExpiredHeadTakesCreateBranch(t *testing.T) {
 			if head.IsExpired(time.Now()) {
 				t.Errorf("re-sync head is still expired — default recall remains permanently blind to this key")
 			}
+		})
+	}
+}
+
+func TestUpsertRecreationAfterTransfer(t *testing.T) {
+	for _, mode := range []string{"clone", "merge", "import", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			h, cleanup := newVersionHeadHarness(t)
+			defer cleanup()
+			eng, store, ctx := h.eng, h.eng.store, h.ctx
+			target := h.write(wheelConcept, wheelOld)
+			write := func(vault, key, content string) (*mbp.WriteResponse, error) {
+				req := supersedingReq(viaRelationships, wheelConcept, content, target)
+				req.Vault, req.UpsertMode, req.IdempotentID = vault, true, key
+				return eng.Write(ctx, req)
+			}
+			first, err := write("default", "manual", wheelNew)
+			require.NoError(t, err)
+			head, err := write("default", "manual", "Check the belt every week.")
+			require.NoError(t, err)
+			require.Equal(t, "upsert-evolved", head.Hint)
+			eng.WaitWriteTimeIdle()
+
+			hash := sha256.Sum256([]byte("manual"))
+			dst := store.ResolveVaultPrefix(mode)
+			switch mode {
+			case "missing":
+				_, err = eng.Forget(ctx, &mbp.ForgetRequest{Vault: "default", ID: head.ID, Hard: true})
+				require.NoError(t, err)
+				fallthrough
+			case "clone":
+				_, err = store.CloneVaultData(ctx, h.ws, dst, nil)
+			case "merge":
+				_, err = store.MergeVaultData(ctx, h.ws, dst, nil)
+			case "import":
+				var buf bytes.Buffer
+				_, err = eng.ExportVault(ctx, "default", "", 0, false, &buf)
+				require.NoError(t, err)
+				_, err = store.ImportVaultData(ctx, dst, mode, storage.ImportOpts{}, &buf)
+			}
+			require.NoError(t, err)
+			if mode != "missing" {
+				owner, err := store.GetUpsertKey(ctx, dst, hash)
+				require.NoError(t, err)
+				require.Equal(t, head.ID, owner.String())
+				_, err = eng.Forget(ctx, &mbp.ForgetRequest{Vault: mode, ID: head.ID, Hard: true})
+				require.NoError(t, err)
+			}
+			owner, err := store.GetUpsertKey(ctx, dst, hash)
+			require.NoError(t, err)
+			require.Zero(t, owner)
+			_, err = write(mode, "rival", "Inspect the belt daily.")
+			require.ErrorIs(t, err, ErrEvolveTargetSuperseded)
+			again, err := write(mode, "manual", "Inspect the belt every month.")
+			require.NoError(t, err)
+			require.Equal(t, "upsert-created", again.Hint)
+			successors, err := store.SupersedersOf(ctx, dst, h.mustParse(target))
+			require.NoError(t, err)
+			require.Equal(t, []storage.ULID{h.mustParse(first.ID)}, successors)
 		})
 	}
 }

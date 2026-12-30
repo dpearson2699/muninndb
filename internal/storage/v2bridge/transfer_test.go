@@ -2,12 +2,14 @@ package v2bridge_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -229,6 +231,122 @@ func TestTransferExistingTarget(t *testing.T) {
 		})
 	}
 	f.check(t)
+}
+
+func TestTransferUpsertOwner(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	in := v2.RememberInput{Concept: "fruit", Content: "plum", UpsertKey: "recipe"}
+	hash := sha256.Sum256([]byte(in.UpsertKey))
+	first, err := f.Remember(ctx, ws, in)
+	require.NoError(t, err)
+	f.clock.Advance(time.Hour)
+	in.Content = "pear"
+	head, err := f.Remember(ctx, ws, in)
+	require.NoError(t, err)
+	require.True(t, head.UpsertUpdated)
+
+	for _, mode := range []string{"existing", "during"} {
+		t.Run(mode, func(t *testing.T) {
+			dst := f.VaultPrefix(mode)
+			var winner storage.ULID
+			claim := func() {
+				got, err := f.Remember(ctx, dst, v2.RememberInput{Concept: "fruit", Content: "apple", UpsertKey: in.UpsertKey})
+				require.NoError(t, err)
+				winner = got.ID
+			}
+			if mode == "existing" {
+				claim()
+			}
+			n, err := f.MergeVaultData(ctx, ws, dst, func(n int64) {
+				if mode == "during" && n == 1 {
+					claim()
+				}
+			})
+			require.NoError(t, err)
+			require.Equal(t, int64(2), n)
+			owner, err := f.GetUpsertKey(ctx, dst, hash)
+			require.NoError(t, err)
+			require.Equal(t, winner, owner)
+		})
+	}
+
+	_, err = f.DeleteEngram(ctx, ws, head.ID)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	_, err = f.ExportVaultData(ctx, ws, "sample", storage.ExportOpts{}, &buf)
+	require.NoError(t, err)
+	dst := f.VaultPrefix("history")
+	_, err = f.ImportVaultData(ctx, dst, "history", storage.ImportOpts{}, &buf)
+	require.NoError(t, err)
+	owner, err := f.GetUpsertKey(ctx, dst, hash)
+	require.NoError(t, err)
+	require.Zero(t, owner)
+	v, err := f.Pin(ctx, dst)
+	require.NoError(t, err)
+	defer v.Close()
+	h, found, err := v.Memories().GetHeader(first.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, codec.OwnershipFormer, h.Ownership)
+	require.Equal(t, hash, h.OwnerHash)
+}
+
+func TestArchiveUpsertMetadata(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	id, second := storage.ULID{1}, storage.ULID{2}
+	at := time.Unix(0, f.clock.NowUnixNano())
+	hash := sha256.Sum256([]byte("recipe"))
+	key := keys.UpsertKeyKey(ws, hash)
+	former := append(key, second[:]...)
+	for _, tc := range []struct {
+		name       string
+		key, value []byte
+	}{
+		{"legacy", nil, nil},
+		{"conflict", append(key, id[:]...), []byte{'f'}},
+		{"two-owners", key, second[:]},
+		{"bad-marker", former, []byte{'?'}},
+		{"truncated", former[:len(former)-1], []byte{'f'}},
+		{"unknown-owner", append(key, make([]byte, 16)...), []byte{'f'}},
+		{"another-key", keys.UpsertKeyKey(ws, [32]byte{1}), id[:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			_, err := storage.WriteVaultArchive("sample", storage.ExportOpts{}, at, &buf, func(visit func([]byte, []byte) error) error {
+				for _, owner := range []storage.ULID{id, second} {
+					raw, err := storage.EncodeArchiveEngram(&storage.Engram{ID: owner, CreatedAt: at, Concept: "fruit", Content: "plum", State: storage.StateActive})
+					if err != nil {
+						return err
+					}
+					if err := visit(keys.EngramKey(ws, owner), raw); err != nil {
+						return err
+					}
+				}
+				if err := visit(key, id[:]); err != nil {
+					return err
+				}
+				if tc.key != nil {
+					return visit(tc.key, tc.value)
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			dst := f.VaultPrefix(tc.name)
+			_, err = f.ImportVaultData(ctx, dst, tc.name, storage.ImportOpts{}, &buf)
+			if tc.key != nil {
+				require.ErrorIs(t, err, v2.ErrInvalidRequest)
+				_, _, exists := f.db.LookupVault(tc.name)
+				require.False(t, exists)
+				return
+			}
+			require.NoError(t, err)
+			owner, err := f.GetUpsertKey(ctx, dst, hash)
+			require.NoError(t, err)
+			require.Equal(t, id, owner)
+		})
+	}
 }
 
 func TestTransferMinimalSpace(t *testing.T) {

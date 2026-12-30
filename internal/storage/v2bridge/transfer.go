@@ -22,11 +22,33 @@ import (
 type transferRecord struct {
 	memory        *storage.Engram
 	stages        []codec.DigestState
-	upsert        *[32]byte
+	upsert        *transferredUpsert
 	edges         []v2.AssocRecord
 	ordinals      []storage.OrdinalEntry
 	entities      []v2.InlineEntityInput
 	relationships []v2.InlineRelationshipInput
+}
+
+type transferredUpsert struct {
+	hash    [32]byte
+	current bool
+}
+
+const formerUpsertMarker = 'f'
+
+func transferUpsert(v v2.View, h *codec.HeaderV2) (*transferredUpsert, error) {
+	if !h.HasOwnerHash || (h.Ownership != codec.OwnershipUpsert && h.Ownership != codec.OwnershipFormer) {
+		return nil, nil
+	}
+	u := &transferredUpsert{hash: h.OwnerHash}
+	if h.Ownership == codec.OwnershipUpsert {
+		owner, err := v.LookupUpsertKey(h.OwnerHash)
+		if err != nil {
+			return nil, err
+		}
+		u.current = owner == h.ID
+	}
+	return u, nil
 }
 
 type transfer struct {
@@ -79,14 +101,9 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 				r.stages = append(r.stages, row)
 			}
 		}
-		if h.Ownership == codec.OwnershipUpsert && h.HasOwnerHash {
-			owner, err := v.LookupUpsertKey(h.OwnerHash)
-			if err != nil {
-				return nil, err
-			}
-			if owner == key {
-				r.upsert = &h.OwnerHash
-			}
+		r.upsert, err = transferUpsert(v, h)
+		if err != nil {
+			return nil, err
 		}
 		if t.space.Dim > 0 {
 			vec, ok, err := v.Vectors().GetVector(ptr.ServingSpaceID, key)
@@ -248,13 +265,10 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		b := batch()
 		b.commands = []v2.Prepared{p}
-		if r.upsert != nil {
-			owner, err := target.LookupUpsertKey(*r.upsert)
-			if err != nil {
+		if u := r.upsert; u != nil {
+			p, err := v2.PrepareImportUpsertKey(u.hash, key, u.current)
+			if err := b.add(ctx, ws, p, err); err != nil {
 				return result, err
-			}
-			if owner == (id{}) {
-				b.RepointUpsertKey(ws, *r.upsert, key)
 			}
 		}
 		c, err := b.submit()
@@ -448,16 +462,22 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 			if err != nil {
 				return err
 			}
-			if ok && h.HasOwnerHash && h.Ownership == codec.OwnershipUpsert {
-				owner, err := v.LookupUpsertKey(h.OwnerHash)
-				if err != nil {
-					return err
-				}
-				if owner == key {
-					if err = visit(keys.UpsertKeyKey(ws, h.OwnerHash), key[:]); err != nil {
-						return err
-					}
-				}
+			if !ok {
+				return v2.ErrNotFound
+			}
+			u, err := transferUpsert(v, h)
+			if err != nil {
+				return err
+			}
+			if u == nil {
+				continue
+			}
+			k, value := keys.UpsertKeyKey(ws, u.hash), key[:]
+			if !u.current {
+				k, value = append(k, key[:]...), []byte{formerUpsertMarker}
+			}
+			if err = visit(k, value); err != nil {
+				return err
 			}
 		}
 		if manifest != nil {
@@ -506,6 +526,7 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 	}
 	var t transfer
 	records := make(map[id]*transferRecord)
+	claimed := make(map[[32]byte]bool)
 	get := func(key id) *transferRecord {
 		if records[key] == nil {
 			records[key] = &transferRecord{}
@@ -558,11 +579,28 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 			rec := get(id(k[9:25]))
 			rec.ordinals = append(rec.ordinals, storage.OrdinalEntry{ChildID: id(k[25:]), Ordinal: int32(binary.BigEndian.Uint32(raw))})
 		case prefix.UpsertKey:
-			if len(k) != 41 || len(raw) != 16 {
+			var owner id
+			u := &transferredUpsert{}
+			switch {
+			case len(k) == 41 && len(raw) == 16:
+				owner = id(raw)
+				u.hash = [32]byte(k[9:])
+				if claimed[u.hash] {
+					return v2.ErrInvalidRequest
+				}
+				claimed[u.hash] = true
+				u.current = true
+			case len(k) == 57 && len(raw) == 1 && raw[0] == formerUpsertMarker:
+				owner = id(k[41:])
+				u.hash = [32]byte(k[9:41])
+			default:
 				return v2.ErrInvalidRequest
 			}
-			hash := [32]byte(k[9:])
-			get(id(raw)).upsert = &hash
+			rec := records[owner]
+			if owner == (id{}) || rec == nil || rec.memory == nil || rec.upsert != nil || rec.memory.DedupMode == storage.DedupByContent {
+				return v2.ErrInvalidRequest
+			}
+			rec.upsert = u
 		}
 		return nil
 	})
