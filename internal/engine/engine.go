@@ -644,12 +644,24 @@ func (e *Engine) flushCoherence() {
 	if e.coherence == nil || e.refuseNonLeaderWrite() != nil {
 		return
 	}
-	for name, data := range e.coherence.SerializeAll() {
-		prefix := e.store.ResolveVaultPrefix(name)
-		if err := e.store.WriteCoherence(prefix, data); err != nil {
+	for _, name := range e.coherence.Names() {
+		if err := e.flushVaultCoherence(name); err != nil && !errors.Is(err, auth.ErrVaultBusy) {
 			slog.Warn("engine: failed to flush coherence", "vault", name, "error", err)
 		}
 	}
+}
+
+func (e *Engine) flushVaultCoherence(name string) error {
+	ws, release, err := e.vaults.BeginWrite(name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	counters := e.coherence.Get(name)
+	if counters == nil || !e.store.VaultNameExists(name) {
+		return nil
+	}
+	return e.store.WriteCoherence(ws, counters.Serialize())
 }
 
 // Stop gracefully shuts down all background workers.

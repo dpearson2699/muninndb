@@ -1013,7 +1013,7 @@ func TestCoherenceRegistryAfterWrite(t *testing.T) {
 // TestEngineStopFlushesCoherence verifies that Stop() doesn't deadlock or panic
 // even when the coherence flush goroutine is running.
 func TestEngineStopFlushesCoherence(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, store, cleanup := testEnvWithStore(t)
 	defer func() {
 		cleanup()
 	}()
@@ -1026,6 +1026,7 @@ func TestEngineStopFlushesCoherence(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
+	eng.coherence.GetOrCreate("unregistered").RecordWrite(0.5)
 
 	// Stop() must complete without hanging (timeout covered by test's default timeout).
 	done := make(chan struct{})
@@ -1039,6 +1040,75 @@ func TestEngineStopFlushesCoherence(t *testing.T) {
 		// Good — Stop() returned.
 	case <-time.After(5 * time.Second):
 		t.Fatal("eng.Stop() did not return within 5s — possible deadlock in coherence flush")
+	}
+	data, found, err := store.ReadCoherence(store.ResolveVaultPrefix("flush-test"))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, int64(1), data[0])
+	require.False(t, eng.VaultNameExists("unregistered"))
+}
+
+type coherenceFlushStore struct {
+	storage.EngineStore
+	once        sync.Once
+	beforeWrite func([8]byte)
+}
+
+func (s *coherenceFlushStore) WriteCoherence(ws [8]byte, data [7]int64) error {
+	s.once.Do(func() { s.beforeWrite(ws) })
+	return s.EngineStore.WriteCoherence(ws, data)
+}
+
+func TestCoherenceFlushDuringVaultChanges(t *testing.T) {
+	for _, change := range []string{"delete", "replace", "rename", "clear"} {
+		t.Run(change, func(t *testing.T) {
+			wrapped := &coherenceFlushStore{}
+			eng, store, cleanup := testEnvWithEngineStore(t, v2test.New(t), func(s *v2bridge.Store) storage.EngineStore {
+				wrapped.EngineStore = s
+				return wrapped
+			})
+			defer cleanup()
+			current, pending := "first", "second"
+			var clearErr error
+			wrapped.beforeWrite = func(ws [8]byte) {
+				if ws == store.ResolveVaultPrefix(pending) {
+					current, pending = pending, current
+				}
+				clearErr = eng.ClearVault(t.Context(), current)
+				switch change {
+				case "delete", "replace":
+					require.NoError(t, eng.DeleteVault(t.Context(), pending))
+					if change == "replace" {
+						require.NoError(t, eng.RegisterVaultName(pending))
+					}
+				case "rename":
+					require.NoError(t, eng.RenameVault(t.Context(), pending, "moved"))
+				case "clear":
+					require.NoError(t, eng.ClearVault(t.Context(), pending))
+				}
+			}
+			for _, name := range []string{current, pending} {
+				require.NoError(t, eng.RegisterVaultName(name))
+				eng.coherence.GetOrCreate(name).RecordWrite(0.5)
+			}
+			eng.flushCoherence()
+			_, found, err := store.ReadCoherence(store.ResolveVaultPrefix(pending))
+			require.NoError(t, err)
+			require.False(t, found, "old counters persisted after %s", change)
+			require.Equal(t, change == "replace" || change == "clear", eng.VaultNameExists(pending))
+			require.ErrorIs(t, clearErr, auth.ErrVaultBusy)
+			data, found, err := store.ReadCoherence(store.ResolveVaultPrefix(current))
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, int64(1), data[0])
+			if change == "rename" {
+				eng.Stop()
+				data, found, err := store.ReadCoherence(store.ResolveVaultPrefix("moved"))
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, int64(1), data[0])
+			}
+		})
 	}
 }
 
