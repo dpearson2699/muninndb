@@ -65,7 +65,7 @@ Use `created_at` to record when you created a memory. Retention uses this date. 
 
 Use `valid_from` and `valid_until` to describe when a fact holds. An `as_of` query includes the start and excludes the end. Default recall excludes expired facts but can return future facts. A future start does not schedule a reminder.
 
-Ordinary writes can reuse a current memory with the same content and validity bounds. Different bounds keep the records separate, even within a batch. An ordinary retry with a known `idempotent_id` returns the original ID. Key-based upserts follow the key instead.
+Ordinary writes can reuse a current memory with the same content and validity bounds. Different bounds keep the records separate, even within a batch. An ordinary retry with a known `idempotent_id` returns the original ID. With `upsert_mode`, an unchanged document keeps its ID. Editing the content creates a new version. If the key points to a missing, inactive or expired record, the next write creates a new record. A concurrent change to the key or a restored owner can cause a conflict. Reload the current version before retrying.
 
 ### What happens on write (automatically):
 
@@ -347,9 +347,9 @@ The result and the history links commit together. Searching for the old wording 
 
 ### Preview near-duplicates offline
 
-Dreaming is opt-in. Stop the server, then run `muninn dream --dry-run --scope work` to preview one vault. The preview reads an existing v2 database without changing it. To preview a v2 backup while the server runs, use `muninn dream --dry-run --data-dir /path/to/backup --scope work`. To apply the pass, run `muninn dream --scope work`. Omitting `--scope` selects all vaults. Embedded callers can use `DB.Dream` and check each vault's `Errors` in the report.
+Dreaming is opt-in. Stop the server, then run `muninn dream --dry-run --scope work` to preview one vault. The preview reads an existing v2 database without changing it. To preview a v2 backup while the server runs, use `muninn dream --dry-run --data-dir /path/to/backup --scope work`. Older backups without a `pebble-v2/LOCK` file cannot be previewed directly. Create a fresh backup before previewing. To apply the pass, run `muninn dream --scope work`. Omitting `--scope` selects all vaults. Embedded callers can use `DB.Dream` and check each vault's `Errors` in the report.
 
-Dream uses stored embeddings. It skips protected legal vaults and requires at least 20 eligible memories with embeddings per vault. It excludes archived and deleted records, version histories, key-based upserts and memories with explicit validity bounds. For identical text, dream keeps distinct concepts separate. It ignores case and surrounding whitespace when comparing these names. A pass can archive up to 100 near-duplicates per vault. Similarity and text checks can miss paraphrases or differences in meaning.
+Dream uses stored embeddings. It skips protected legal vaults and requires at least 20 eligible memories with embeddings per vault. It excludes archived and deleted records, version histories, key-based upserts and memories with explicit validity bounds. When different concepts share the same wording, dream keeps them separate even if a third memory paraphrases both. The comparison ignores case and surrounding whitespace. A pass can archive up to 100 near-duplicates per vault. Similarity and text checks can miss paraphrases or differences in meaning.
 
 ---
 
@@ -475,11 +475,9 @@ The calling LLM already has full conversation context when it decides to remembe
 - **summary** — one-line summary (skips background summarization)
 - **entities** — `[{"name": "PostgreSQL", "type": "database"}]` (skips entity extraction)
 - **relationships** — `[{"target_id": "01ABC...", "relation": "depends_on", "weight": 0.9}]`.
-  On a write that creates a memory, a `supersedes` relationship is a declaration, not only an
-  edge: it does what `muninn_link(relation="supersedes")` does — the target is retired from
-  present-tense recall, atomically with the write — and the write is refused (nothing stored)
-  if the target is missing, forgotten, or already has a successor (the error names the current
-  version), or if the credential is append-mode.
+  A new memory can declare that it `supersedes` an existing one. An ordinary create closes the target's open validity window in the same commit. A keyed create records the edge and leaves the window unchanged. Use `muninn_link` with the same pair to close it explicitly.
+  A target can have only one successor. An existing key or a `duplicate_content` result ignores new declarations. Recreating a stale key skips a declaration already made by that key's history.
+  Missing, forgotten or archived targets, competing successors and append credentials cause a refusal. A vault using `background_only` refuses a new memory with a named `supersedes` relationship because it would discard that field.
 - **type** / **type_label** — memory classification
 
 ### Inline Enrichment Modes (per vault)
