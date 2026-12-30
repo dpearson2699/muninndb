@@ -250,15 +250,31 @@ func (r *scratchLineageReader) firstProvenance(id [16]byte) (codec.ProvenanceRec
 }
 
 func IsCurrentHead(view View, id [16]byte) (bool, error) {
-	return isCurrentHead((*viewLineage)(view.(*pinnedView)), id)
+	superseded, err := view.Relations().HasSuperseder(id)
+	if err != nil || superseded {
+		return false, err
+	}
+	reader := view.Lineage()
+	return currentLineageHead(id, reader.GetMember, reader.GetHead)
 }
 
-func isCurrentHead(reader lineage.StoreReader, id [16]byte) (bool, error) {
-	member, ok, err := reader.GetLineageMember(id)
+func (r *scratchLineageReader) isCurrentHead(id [16]byte) (bool, error) {
+	superseded, err := r.hasSuperseder(id)
+	if err != nil || superseded {
+		return false, err
+	}
+	return currentLineageHead(id, r.GetLineageMember, r.GetLineageHead)
+}
+
+func currentLineageHead(id [16]byte,
+	getMember func([16]byte) (*codec.LineageMember, bool, error),
+	getHead func([16]byte) (*codec.LineageHead, bool, error),
+) (bool, error) {
+	member, ok, err := getMember(id)
 	if err != nil || !ok {
 		return !ok, err
 	}
-	head, ok, err := reader.GetLineageHead(member.LineageID)
+	head, ok, err := getHead(member.LineageID)
 	if err != nil {
 		return false, err
 	}
@@ -286,7 +302,7 @@ func (cmd *PreparedRemember) duplicateOwner(scratch *cmdScratch, scope prefix.Sc
 		h.HasValidUntil() != cmd.hasValidUntil || h.ValidUntilNs != cmd.validUntilNs {
 		return nil, nil
 	}
-	current, err := isCurrentHead(reader, h.ID)
+	current, err := reader.isCurrentHead(h.ID)
 	if err != nil || !current {
 		return nil, err
 	}
@@ -1334,6 +1350,15 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 		return ConsolidateResult{}, err
 	}
 	lr := &scratchLineageReader{scratch: scratch, scope: scope}
+	for _, id := range slices.Concat(cmd.sourceIDs, [][16]byte{cmd.mergedID}) {
+		superseded, err := lr.hasSuperseder(id)
+		if err != nil {
+			return ConsolidateResult{}, err
+		}
+		if superseded {
+			return ConsolidateResult{}, ErrConflict
+		}
+	}
 	gate := buildGate(cmd.viewPolicy, lr, nowNs)
 	plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
 		Kind:           codec.SupersedeKindConsolidate,

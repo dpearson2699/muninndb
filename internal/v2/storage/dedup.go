@@ -25,6 +25,14 @@ func (d DuplicateVersion) check(w *cmdScratch, scope prefix.Scope) (*codec.Heade
 	if !found || !EligibleForDedup(h) || h.RecordRev != d.RecordRev {
 		return nil, ErrConflict
 	}
+	reader := &scratchLineageReader{scratch: w, scope: scope}
+	current, err := reader.isCurrentHead(d.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !current {
+		return nil, ErrConflict
+	}
 	ptr, ok, err := scratchRow(w, prefix.ActiveSpacePtrKey(scope), codec.DecodeActiveSpacePtr)
 	if err != nil {
 		return nil, err

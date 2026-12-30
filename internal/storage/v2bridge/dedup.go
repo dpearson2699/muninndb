@@ -22,6 +22,10 @@ func readDuplicate(v v2.View, key id) (*storage.Engram, v2.DuplicateVersion, err
 		return nil, v2.DuplicateVersion{}, err
 	}
 	if found {
+		current, err := v2.IsCurrentHead(v, key)
+		if err != nil || !current {
+			return row, v2.DuplicateVersion{}, err
+		}
 		row.Embedding = vec.Float32
 		if vec.Codec == codec.VectorCodecLegacyInt8Affine {
 			row.Embedding = vec.ToFloat32()

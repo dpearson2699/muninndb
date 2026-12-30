@@ -258,6 +258,7 @@ type RelationReader interface {
 	GetEdge(src [16]byte, relType codec.RelType, dst [16]byte) (codec.AssocEdge, bool, error)
 	GetForward(src [16]byte, limit int) ([]AssocRecord, error)
 	GetReverse(dst [16]byte, limit int) ([]AssocRecord, error)
+	HasSuperseder(dst [16]byte) (bool, error)
 	GetRankingNeighbors(id [16]byte, limit int) ([]AssocRecord, error)
 }
 
