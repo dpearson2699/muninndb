@@ -44,6 +44,7 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 			return nil, ErrNotFound
 		}
 		eligible := eligibleForFTS(h)
+		wasExpired := h.IsExpired(now)
 		if u.until == nil {
 			if u.onlyIfOpen || !h.HasValidUntil() {
 				return false, nil
@@ -64,6 +65,11 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 		}
 		if err := writeHeaderScratch(w, s, h); err != nil {
 			return nil, err
+		}
+		if wasExpired {
+			if err := claimContentOwnerScratch(w, s, h, now, claimOnRestore); err != nil {
+				return nil, err
+			}
 		}
 		return true, appendProvenance(w, s, u.id, codec.ProvenanceRecord{Event: "stamp-valid-until", RecordedAtNs: now, LineageID: h.LineageID})
 	}), nil
@@ -331,21 +337,11 @@ func (s *Store) editInput(w *cmdScratch, scope prefix.Scope, cmd *PreparedRememb
 		return result, ErrConflict
 	}
 	if h.Ownership == codec.OwnershipContent {
-		key := prefix.ContentOwnerKey(scope, cmd.contentHash)
-		owner, found, err := scratchRow(w, key, codec.DecodeOwnerPointer)
-		if err != nil {
-			return result, err
-		}
-		if found && owner.OwnerID != h.ID {
-			return result, ErrConflict
-		}
 		deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, h.OwnerHash), h.ID)
-		raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: h.ID})
-		if err != nil {
+		h.OwnerHash = cmd.contentHash
+		if err := claimContentOwnerScratch(w, scope, h, now, claimOnEdit); err != nil {
 			return result, err
 		}
-		w.Set(key, raw)
-		h.OwnerHash = cmd.contentHash
 	}
 	if err := retireWorkJobsForEngramScratch(w, scope, h.ID, now, false); err != nil {
 		return result, err

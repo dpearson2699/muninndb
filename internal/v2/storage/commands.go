@@ -285,16 +285,66 @@ func currentLineageHead(id [16]byte,
 	return head.State == codec.LineageStateClean && head.CanonicalHead == id, nil
 }
 
-func (cmd *PreparedRemember) duplicateOwner(scratch *cmdScratch, scope prefix.Scope, nowNs int64) (*codec.HeaderV2, error) {
-	ptr, found, err := scratchRow(scratch, prefix.ContentOwnerKey(scope, cmd.contentHash), codec.DecodeOwnerPointer)
+func (r *scratchLineageReader) liveContentOwner(hash [32]byte, nowNs int64) (*codec.HeaderV2, error) {
+	ptr, found, err := scratchRow(r.scratch, prefix.ContentOwnerKey(r.scope, hash), codec.DecodeOwnerPointer)
 	if err != nil || !found {
 		return nil, err
 	}
-	h, found, err := readHeaderScratch(scratch, scope, ptr.OwnerID)
+	h, found, err := r.GetHeader(ptr.OwnerID)
 	if err != nil || !found || !EligibleContentOwner(h, nowNs) {
 		return nil, err
 	}
+	current, err := r.isCurrentHead(h.ID)
+	if err != nil || !current {
+		return nil, err
+	}
+	return h, nil
+}
+
+type contentClaim uint8
+
+const (
+	claimOnCreate contentClaim = iota
+	claimOnRestore
+	claimOnEdit
+)
+
+func claimContentOwnerScratch(scratch *cmdScratch, scope prefix.Scope, h *codec.HeaderV2, nowNs int64, claim contentClaim) error {
+	eligible := EligibleContentOwner(h, nowNs)
+	if !eligible && claim != claimOnEdit {
+		return nil
+	}
+	if claim != claimOnCreate {
+		reader := &scratchLineageReader{scratch: scratch, scope: scope}
+		owner, err := reader.liveContentOwner(h.OwnerHash, nowNs)
+		if err != nil {
+			return err
+		}
+		if owner != nil && claim == claimOnEdit && owner.ID != h.ID {
+			return ErrConflict
+		}
+		if owner != nil || !eligible {
+			return nil
+		}
+		current, err := reader.isCurrentHead(h.ID)
+		if err != nil || !current {
+			return err
+		}
+	}
+	raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: h.ID})
+	if err != nil {
+		return err
+	}
+	scratch.Set(prefix.ContentOwnerKey(scope, h.OwnerHash), raw)
+	return nil
+}
+
+func (cmd *PreparedRemember) duplicateOwner(scratch *cmdScratch, scope prefix.Scope, nowNs int64) (*codec.HeaderV2, error) {
 	reader := &scratchLineageReader{scratch: scratch, scope: scope}
+	h, err := reader.liveContentOwner(cmd.contentHash, nowNs)
+	if err != nil || h == nil {
+		return nil, err
+	}
 	from, hasFrom, err := contentValidFrom(h, reader.firstProvenance)
 	if err != nil {
 		return nil, err
@@ -302,10 +352,6 @@ func (cmd *PreparedRemember) duplicateOwner(scratch *cmdScratch, scope prefix.Sc
 	if hasFrom != cmd.hasValidFrom || from != cmd.validFromNs ||
 		h.HasValidUntil() != cmd.hasValidUntil || h.ValidUntilNs != cmd.validUntilNs {
 		return nil, nil
-	}
-	current, err := reader.isCurrentHead(h.ID)
-	if err != nil || !current {
-		return nil, err
 	}
 	return h, nil
 }
@@ -606,13 +652,11 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		return RememberResult{}, err
 	}
 
-	historical := copying && (cmd.initial.Superseded || cmd.initial.State.IsRetired())
-	if cmd.dedupByContent && !historical {
-		encPtr, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: hdr.ID})
-		if err != nil {
+	historical := cmd.initial != nil && (cmd.initial.Superseded || cmd.initial.State.IsRetired())
+	if !historical {
+		if err := claimContentOwnerScratch(scratch, scope, hdr, nowNs, claimOnCreate); err != nil {
 			return RememberResult{}, err
 		}
-		scratch.Set(prefix.ContentOwnerKey(scope, cmd.contentHash), encPtr)
 	}
 	if cmd.hasUpsertKey {
 		encPtr, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: hdr.ID})
@@ -1072,6 +1116,9 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 	}
 
 	if err := syncLineagePathHeaderScratch(scratch, scope, hdr); err != nil {
+		return RestoreResult{}, err
+	}
+	if err := claimContentOwnerScratch(scratch, scope, hdr, nowNs, claimOnRestore); err != nil {
 		return RestoreResult{}, err
 	}
 

@@ -139,6 +139,10 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 			if err := retireWorkJobsForEngramScratch(w, s, u.ID, now, true); err != nil {
 				return nil, err
 			}
+		} else if old == codec.StateArchived {
+			if err := claimContentOwnerScratch(w, s, h, now, claimOnRestore); err != nil {
+				return nil, err
+			}
 		}
 		w.Delete(prefix.StateIdxKey(s, byte(old), u.ID))
 		w.Set(prefix.StateIdxKey(s, byte(h.State), u.ID), codec.EncodeMarker())
