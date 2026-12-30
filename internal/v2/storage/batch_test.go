@@ -61,6 +61,25 @@ func TestBatchStagedAssociationCollision(t *testing.T) {
 	require.Equal(t, codec.RelSupports, rows[0].Edge.RelType)
 }
 
+func TestBatchSupersededContentOwner(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	in := RememberInput{Concept: "location", Content: "Workshop upstairs", DedupByContent: true}
+	original := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	update, err := PrepareRecord(RememberInput{
+		Concept: "location", Content: "Workshop downstairs",
+		Associations: []InlineAssocInput{{TargetID: original, RelType: codec.RelSupersedes, Weight: .01}},
+	}, RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: "create"}}, e.clock)
+	require.NoError(t, err)
+	repeat, err := PrepareRemember(in, e.clock)
+	require.NoError(t, err)
+	result := submit(PrepareBatch(update, repeat)).Result.([]any)
+	require.NotEqual(t, original, result[1].(RememberResult).ID)
+	current, err := IsCurrentHead(domainPin(t, e.store, e.read), original)
+	require.NoError(t, err)
+	require.False(t, current)
+}
+
 func TestSupersessionImportRequiresClock(t *testing.T) {
 	a := AssocRecord{SourceID: [16]byte{1}, TargetID: [16]byte{2}}
 	a.Edge.RelType = codec.RelSupersedes
