@@ -143,9 +143,14 @@ type guard struct {
 	dir            string
 	outer          *os.File
 	source, target *frozen
+	readOnly       bool
 }
 
 func exclusive(dir string) (*guard, error) {
+	return lockDataDir(dir, false)
+}
+
+func lockDataDir(dir string, readOnly bool) (*guard, error) {
 	ok, err := directory(dir)
 	if err != nil {
 		return nil, err
@@ -153,11 +158,11 @@ func exclusive(dir string) (*guard, error) {
 	if !ok {
 		return nil, os.ErrNotExist
 	}
-	file, err := acquire(filepath.Join(dir, outer), true)
+	file, err := acquire(filepath.Join(dir, outer), !readOnly)
 	if err != nil {
 		return nil, err
 	}
-	return &guard{dir: dir, outer: file}, nil
+	return &guard{dir: dir, outer: file, readOnly: readOnly}, nil
 }
 
 func (g *guard) close() error {

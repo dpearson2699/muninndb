@@ -2,13 +2,13 @@ package main
 
 import (
 	"crypto/sha256"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
 	muninn "github.com/scrypster/muninndb"
+	"github.com/scrypster/muninndb/internal/v2/prefix"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +16,6 @@ import (
 func dreamCLI(dir string, args ...string) (stdout, stderr string, code int) {
 	oldExit := osExit
 	defer func() { osExit = oldExit }()
-	defer slog.SetDefault(slog.Default())
 	osExit = func(c int) { code = c }
 	stderr = captureStderr(func() {
 		stdout = captureStdout(func() {
@@ -27,11 +26,14 @@ func dreamCLI(dir string, args ...string) (stdout, stderr string, code int) {
 }
 
 func TestDreamRejectsAmbiguousArgumentsBeforeOpen(t *testing.T) {
+	t.Chdir(t.TempDir())
 	for _, args := range [][]string{
 		{"--force", "true", "--scope", "chosen", "--dry-run"},
 		{"--scope="},
 		{"--scope", " "},
 		{"--scope", "--dry-run"},
+		{"--data-dir", "--dry-run"},
+		{"--data-dir", " "},
 	} {
 		dir := filepath.Join(t.TempDir(), "missing")
 		_, stderr, code := dreamCLI(dir, args...)
@@ -40,6 +42,9 @@ func TestDreamRejectsAmbiguousArgumentsBeforeOpen(t *testing.T) {
 		}
 		assert.NoDirExists(t, dir, "arguments %q", args)
 	}
+	entries, err := os.ReadDir(".")
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestDreamPreviewRequiresExistingV2(t *testing.T) {
@@ -78,6 +83,36 @@ func TestDreamScopedPreviewLeavesDatabaseUnchanged(t *testing.T) {
 	require.Contains(t, stdout, "scanned 1 engrams")
 	require.NotContains(t, stdout, "other")
 	require.Equal(t, before, dreamFiles(t, dir))
+}
+
+func TestDreamReportsVaultFailureAndReleasesLock(t *testing.T) {
+	dir := t.TempDir()
+	db, err := muninn.Open(dir)
+	require.NoError(t, err)
+	_, err = db.Remember(t.Context(), "chosen", "orchard", "The orchard opens in May.")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	raw, err := pebble.Open(filepath.Join(dir, "pebble-v2"), nil)
+	require.NoError(t, err)
+	it, err := raw.NewIter(nil)
+	require.NoError(t, err)
+	for valid := it.First(); valid; valid = it.Next() {
+		if _, _, err := prefix.ParseHeaderV2Key(it.Key()); err == nil {
+			require.NoError(t, raw.Set(it.Key(), []byte("invalid"), pebble.Sync))
+			break
+		}
+	}
+	require.NoError(t, it.Close())
+	require.NoError(t, raw.Close())
+
+	for _, args := range [][]string{{"--dry-run"}, {}} {
+		stdout, stderr, code := dreamCLI(dir, args...)
+		require.NotZero(t, code)
+		require.Contains(t, stderr, "chosen")
+		require.Contains(t, stderr, "phase0_orient")
+		require.NotContains(t, stdout, "Dream completed")
+	}
 }
 
 func dreamFiles(t *testing.T, dir string) map[string][sha256.Size]byte {

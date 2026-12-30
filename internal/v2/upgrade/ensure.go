@@ -131,6 +131,35 @@ func (g *guard) validate(t Target) (state, error) {
 	return s, err
 }
 
+type ReadOnlyStore struct {
+	*storage.Store
+	guard *guard
+}
+
+func (s *ReadOnlyStore) Close() error {
+	return errors.Join(s.Store.Close(), s.guard.close())
+}
+
+func OpenReadOnly(dir string, clock policy.Clock) (*ReadOnlyStore, error) {
+	g, err := lockDataDir(dir, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read-only open requires an existing v2 database in %q: %w", dir, err)
+		}
+		return nil, err
+	}
+	if _, err := g.ensure(Options{Target: NewTarget()}); err != nil {
+		return nil, errors.Join(err, g.close())
+	}
+	store, err := storage.Open(storage.Options{
+		Path: g.target.path, Lock: g.target.lock, Clock: clock, ReadOnly: true,
+	})
+	if err != nil {
+		return nil, errors.Join(err, g.close())
+	}
+	return &ReadOnlyStore{Store: store, guard: g}, nil
+}
+
 func EnsureV2(dir string, opt Options) (*Session, error) {
 	if opt.Target == nil {
 		return nil, errors.New("missing v2 target")
@@ -173,8 +202,10 @@ func (g *guard) ensure(opt Options) (state, error) {
 	if err := g.resume(); err != nil {
 		return zero, err
 	}
-	if err := sweep(g.dir, imports); err != nil {
-		return zero, err
+	if !g.readOnly {
+		if err := sweep(g.dir, imports); err != nil {
+			return zero, err
+		}
 	}
 	exists, err := directory(filepath.Join(g.dir, live))
 	if err != nil {
@@ -189,6 +220,9 @@ func (g *guard) ensure(opt Options) (state, error) {
 	}
 	if !exists && recorded {
 		return zero, errors.New("v2 database missing after cutover: restore from backup")
+	}
+	if g.readOnly && !recorded {
+		return zero, errors.New("read-only open requires a completed v2 cutover")
 	}
 	old, err := directory(filepath.Join(g.dir, legacy))
 	if err != nil {
@@ -227,6 +261,9 @@ func (g *guard) ensure(opt Options) (state, error) {
 	}
 	if _, err = g.drift(s, false); err != nil {
 		return zero, err
+	}
+	if g.readOnly && uint64(len(s.Ledger)) < BuildMigrationHead() {
+		return zero, errors.New("pending migrations require writable startup")
 	}
 	if !recorded {
 		if err = syncPath(g.dir); err != nil {
