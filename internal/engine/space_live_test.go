@@ -359,6 +359,20 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 	vec, err := e.store.GetEmbedding(ctx, ws, id)
 	require.NoError(t, err)
 	require.InDeltaSlice(t, []float32{1, 0}, vec, 0.01)
+
+	added, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "peach blossom", Embedding: []float32{1, 0}})
+	require.NoError(t, err)
+	key, err := storage.ParseULID(added.ID)
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	spaceWait(t, e, func(SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	_, err = e.RollbackVaultSpace(ctx, "library")
+	require.NoError(t, err)
+	spaceWait(t, e, func(SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	row, err := e.store.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	require.True(t, row.CallerVector)
+	require.Equal(t, []float32{1, 0}, row.Embedding)
 }
 
 func TestLiveSpaceInvalidCaller(t *testing.T) {

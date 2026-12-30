@@ -340,6 +340,21 @@ func (b *spaceBatch) resetEnumeration() {
 	b.Total, b.Completed = 0, 0
 }
 
+func (b *spaceBatch) carryCallers(target spaces.Space) {
+	for _, id := range b.ids {
+		row := b.rows[id]
+		if !row.CallerVector || len(row.Embedding) != target.Dim {
+			continue
+		}
+		if vec, ok := b.Vector(target.ID, id); ok && vec.Origin == spaces.Caller && slices.Equal(vec.Values, row.Embedding) {
+			continue
+		}
+		rev, _ := b.SearchableRevision(id)
+		b.PutVector(target.ID, id, spaces.Vector{Origin: spaces.Caller, InputRev: rev, Values: row.Embedding})
+		b.callers = append(b.callers, id)
+	}
+}
+
 func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vaultjob.Job) error {
 	if err := s.scan(ctx, b); err != nil {
 		return err
@@ -351,18 +366,7 @@ func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vault
 	state := b.State()
 	clear(b.jobs)
 	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) || b.Specs[state.Active.ID] == spaces.EmbeddedSpec(state.Active.Dim) {
-		for _, id := range b.ids {
-			row := b.rows[id]
-			if !row.CallerVector || len(row.Embedding) != state.Desired.Dim {
-				continue
-			}
-			if target, ok := b.Vector(state.Desired.ID, id); ok && target.Origin == spaces.Caller && slices.Equal(target.Values, row.Embedding) {
-				continue
-			}
-			rev, _ := b.SearchableRevision(id)
-			b.PutVector(state.Desired.ID, id, spaces.Vector{Origin: spaces.Caller, InputRev: rev, Values: row.Embedding})
-			b.callers = append(b.callers, id)
-		}
+		b.carryCallers(state.Desired)
 	}
 	for !b.State().Enumerated {
 		if err := ctx.Err(); err != nil {
@@ -473,6 +477,9 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 		if err := s.transitions.Rollback(b); err != nil {
 			return err
 		}
+		if err := s.stageNative(ctx, b, target.ID, b.callers); err != nil {
+			return err
+		}
 		b.RolledBackFrom = b.Configured[state.Active.ID]
 		b.RepairMissing = len(vectors) != len(b.ids)
 		b.resetEnumeration()
@@ -531,9 +538,6 @@ func (s *semanticEngine) repairRollback(ctx context.Context, b *spaceBatch) erro
 			return err
 		}
 		s.vault(b.ws).revision.Add(1)
-		if e.hnswRegistry != nil {
-			return e.hnswRegistry.InsertMissing(ctx, b.ws, eng.ID, rows[0])
-		}
 		return nil
 	})
 	if err != nil {

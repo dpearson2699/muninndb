@@ -147,6 +147,9 @@ func (e *Engine) RollbackVaultSpace(ctx context.Context, name string) (SpaceStat
 	if err := s.readVectors(ctx, b, m.State.Previous.ID); err != nil {
 		return SpaceStatus{}, err
 	}
+	if m.Configured[m.State.Active.ID] == m.Configured[m.State.Previous.ID] {
+		b.carryCallers(m.State.Previous)
+	}
 	if err := s.activate(ctx, b, true); err != nil {
 		return SpaceStatus{}, err
 	}
