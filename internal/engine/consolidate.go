@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,7 +76,9 @@ func (e *Engine) consolidateAt(ctx context.Context, vault string, ws [8]byte, ta
 			return nil, nil, err
 		}
 		if err := consolidationSourceError(source, current, at); err != nil {
-			refused = append(refused, err)
+			if !slices.ContainsFunc(refused, func(prev error) bool { return prev.Error() == err.Error() }) {
+				refused = append(refused, err)
+			}
 			result.Warnings = append(result.Warnings, fmt.Sprintf("failed to supersede %s: %v", names[id], err))
 			continue
 		}
