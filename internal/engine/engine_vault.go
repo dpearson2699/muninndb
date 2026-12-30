@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -240,6 +239,7 @@ func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]by
 		releases = append(releases, func() { e.hnswRegistry.EndClear(ws) })
 	}
 	if scope == clearAllData {
+		releases = append(releases, e.noveltyLocks.Lock(ws))
 		e.dropLabelPartition(ws)
 	}
 	return finish, nil
@@ -263,7 +263,7 @@ func (e *Engine) evictVault(vaultName string, ws [8]byte) {
 		e.activation.ResetLog(wsVaultID(ws))
 	}
 	if e.noveltyDet != nil {
-		e.noveltyDet.PurgeVault(binary.BigEndian.Uint32(ws[:4]))
+		e.noveltyDet.PurgeVault(ws)
 	}
 	if e.coherence != nil {
 		e.coherence.DeleteVault(vaultName)
@@ -411,6 +411,8 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	if inUse {
 		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
 	}
+	unlock := e.noveltyLocks.Lock(ws)
+	defer unlock()
 	var retiredPrincipals []string
 	retiredPrincipals, err = e.retireVault(ctx, oldName, newName)
 	if err != nil {
@@ -423,6 +425,9 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	newWS := e.store.ResolveVaultPrefix(newName)
 	e.declaredScanCache.Delete(ws)
 	e.declaredScanCache.Delete(newWS)
+	if e.noveltyDet != nil && newWS != ws {
+		e.noveltyDet.PurgeVault(ws)
+	}
 	if e.hnswRegistry != nil && newWS != ws {
 		e.hnswRegistry.ResetVault(ws)
 	}

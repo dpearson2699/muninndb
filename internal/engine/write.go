@@ -10,6 +10,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/engine/autoassoc"
+	"github.com/scrypster/muninndb/internal/engine/coherence"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -265,10 +266,9 @@ func (e *Engine) finishWrite(ctx context.Context, p *preparedWrite) {
 	}
 	eng := p.eng
 	e.submitContradictions(p.ws, eng)
-	if e.coherence != nil {
-		e.coherence.GetOrCreate(p.vault).RecordWrite(eng.Confidence)
-	}
-	e.enqueueNovelty(p)
+	counters := e.coherence.GetOrCreate(p.vault)
+	counters.RecordWrite(eng.Confidence)
+	e.enqueueNovelty(p, counters)
 	e.enqueueAssociations(p.ws, eng)
 	if e.triggers != nil {
 		e.triggers.NotifyWrite(wsVaultID(p.ws), eng, true)
@@ -310,12 +310,12 @@ func (e *Engine) submitContradictions(ws [8]byte, eng *storage.Engram) {
 	})
 }
 
-func (e *Engine) enqueueNovelty(p *preparedWrite) {
+func (e *Engine) enqueueNovelty(p *preparedWrite, counters *coherence.VaultCounters) {
 	if e.noveltyDet == nil {
 		return
 	}
 	job := noveltyJob{
-		wsPrefix: p.ws, id: p.eng.ID, vaultID: wsVaultID(p.ws),
+		wsPrefix: p.ws, id: p.eng.ID, counters: counters,
 		concept: p.eng.Concept, content: p.eng.Content, vaultName: p.vault,
 	}
 	e.noveltyPending.Add(1)

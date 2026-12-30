@@ -150,7 +150,8 @@ type Engine struct {
 	neighborWorker *autoassoc.NeighborWorker // semantic neighbor auto-linking
 	goalLinkWorker *autoassoc.GoalLinkWorker // goal-aware semantic auto-linking
 	noveltyDet     *novelty.Detector         // write-time near-duplicate detection
-	noveltyJobs    chan noveltyJob           // async novelty work queue
+	noveltyLocks   keylock.Set[[8]byte]
+	noveltyJobs    chan noveltyJob // async novelty work queue
 	// noveltyPending counts novelty jobs that are queued or running, so a test
 	// can drain the worker (WaitWriteTimeIdle) the way it drains the others.
 	// The worker writes `refines` edges; a test that asserts on a vault's edges
@@ -491,10 +492,10 @@ func (e *Engine) getChildMutex(parentID string) *sync.Mutex {
 type noveltyJob struct {
 	wsPrefix  [8]byte
 	id        storage.ULID
-	vaultID   uint32
+	counters  *coherence.VaultCounters
 	concept   string
 	content   string
-	vaultName string // for coherence label
+	vaultName string
 }
 
 // NewEngine creates a new Engine.
@@ -2846,6 +2847,11 @@ func (e *Engine) hardDelete(ctx context.Context, ws [8]byte, id storage.ULID) (*
 }
 
 func (e *Engine) tombstoneDeleted(ws [8]byte, id storage.ULID) {
+	if e.noveltyDet != nil {
+		unlock := e.noveltyLocks.Lock(ws)
+		e.noveltyDet.Remove(ws, id.String())
+		unlock()
+	}
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.TombstoneNode(ws, id)
 	}
@@ -4412,7 +4418,15 @@ func (e *Engine) runNoveltyJob(job noveltyJob) {
 	if e.noveltyJobHook != nil {
 		e.noveltyJobHook()
 	}
-	m := e.noveltyDet.Check(job.vaultID, job.id.String(), job.concept, job.content)
+	unlock := e.noveltyLocks.Lock(job.wsPrefix)
+	defer unlock()
+	if e.coherence.Get(job.vaultName) != job.counters {
+		return
+	}
+	if err := e.store.RequireEngram(job.wsPrefix, job.id); err != nil {
+		return
+	}
+	m := e.noveltyDet.Check(job.wsPrefix, job.id.String(), job.concept, job.content)
 	if m == nil {
 		return
 	}
@@ -4427,9 +4441,8 @@ func (e *Engine) runNoveltyJob(job noveltyJob) {
 		Confidence: 1.0,
 		CreatedAt:  time.Now(),
 	}
-	_ = e.store.WriteAssociation(e.stopCtx, job.wsPrefix, job.id, targetID, refinesAssoc)
-	if e.coherence != nil {
-		e.coherence.GetOrCreate(job.vaultName).RecordLinkCreated(true, true)
+	if err := e.store.WriteAssociation(e.stopCtx, job.wsPrefix, job.id, targetID, refinesAssoc); err == nil {
+		job.counters.RecordLinkCreated(true, true)
 	}
 }
 

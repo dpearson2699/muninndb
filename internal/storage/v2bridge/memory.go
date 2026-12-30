@@ -99,7 +99,18 @@ func (s *Store) GetEngramUncached(ctx context.Context, ws [8]byte, key id) (*sto
 }
 
 func (s *Store) RequireEngram(ws [8]byte, key id) error {
-	_, err := s.GetEngram(context.Background(), ws, key)
+	v, err := s.Pin(context.Background(), ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return storage.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	_, found, err := v.Memories().GetHeader(key)
+	if err == nil && !found {
+		return storage.ErrNotFound
+	}
 	return err
 }
 
