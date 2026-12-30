@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,6 +435,34 @@ func TestDuplicateWriteReinforcesAccessCount(t *testing.T) {
 	}
 	if !engAfter.LastAccess.After(lastAccessBefore) {
 		t.Error("LastAccess should be updated after duplicate write")
+	}
+}
+
+func TestDuplicateReinforcementExpiry(t *testing.T) {
+	var e Engine
+	now := time.Unix(1700000000, 0)
+	first := dedupReinforceKey{incarnation: "one", id: storage.ULID{1}}
+	second := dedupReinforceKey{incarnation: "one", id: storage.ULID{2}}
+	require.True(t, e.shouldDedupReinforce(first, now))
+	require.True(t, e.shouldDedupReinforce(second, now.Add(23*time.Hour)))
+	for day := 1; day <= 32; day++ {
+		boundary := now.Add(time.Duration(day) * 24 * time.Hour)
+		var allowed atomic.Int32
+		var group sync.WaitGroup
+		start := make(chan struct{})
+		for range 16 {
+			group.Go(func() {
+				<-start
+				if e.shouldDedupReinforce(first, boundary) {
+					allowed.Add(1)
+				}
+			})
+		}
+		close(start)
+		group.Wait()
+		require.EqualValues(t, 1, allowed.Load())
+		require.False(t, e.shouldDedupReinforce(second, boundary.Add(23*time.Hour-time.Nanosecond)))
+		require.True(t, e.shouldDedupReinforce(second, boundary.Add(23*time.Hour)))
 	}
 }
 

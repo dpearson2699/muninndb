@@ -345,7 +345,7 @@ type Engine struct {
 	evolveLocks  [upsertKeyStripes]sync.Mutex
 	lineageHeads lineageHeadCache
 
-	dedupReinforceTimes sync.Map
+	reinforcements reinforcementWindow
 }
 
 const upsertKeyStripes = 256
@@ -355,16 +355,33 @@ type dedupReinforceKey struct {
 	id          storage.ULID
 }
 
+type reinforcementWindow struct {
+	mu       sync.Mutex
+	start    time.Time
+	current  map[dedupReinforceKey]time.Time
+	previous map[dedupReinforceKey]time.Time
+}
+
 func (e *Engine) shouldDedupReinforce(key dedupReinforceKey, now time.Time) bool {
-	v, loaded := e.dedupReinforceTimes.LoadOrStore(key, now)
-	if !loaded {
-		return true
+	w := &e.reinforcements
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if age := now.Sub(w.start); w.current == nil || age >= dedupReinforceCap {
+		w.previous = w.current
+		if age >= 2*dedupReinforceCap {
+			w.previous = nil
+		}
+		w.current = make(map[dedupReinforceKey]time.Time)
+		w.start = now
 	}
-	last := v.(time.Time)
-	if now.Sub(last) < dedupReinforceCap {
+	last, ok := w.current[key]
+	if !ok {
+		last, ok = w.previous[key]
+	}
+	if ok && now.Sub(last) < dedupReinforceCap {
 		return false
 	}
-	e.dedupReinforceTimes.Store(key, now)
+	w.current[key] = now
 	return true
 }
 
