@@ -181,10 +181,12 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 			t.Fatalf("warm lookup: %+v, checked %d versions", walk, checked)
 		}
 	}
-	requireWarmHead()
 	if _, err := h.eng.Claim(h.ctx, "default", head, "another-crew", 300); err != nil {
 		t.Fatal(err)
 	}
+	gate.req.CallerOwner = "another-crew"
+	requireWarmHead()
+	gate.req.CallerOwner = ""
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockHidden {
 		t.Fatalf("leased head: %+v", walk)
 	}
