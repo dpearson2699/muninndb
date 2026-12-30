@@ -549,6 +549,41 @@ func TestEngineGetVaultJob_ReturnsJob(t *testing.T) {
 	cleanup()
 }
 
+func TestMergePreservesContentOwner(t *testing.T) {
+	e, store, done := testEnvWithStore(t)
+	defer done()
+	ctx := t.Context()
+	from := time.Date(2018, 1, 1, 0, 0, 0, 0, time.UTC)
+	write := func(vault string, year int, start *time.Time) string {
+		t.Helper()
+		created := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+		req := writeReq(vault, "ferry", "Pier one")
+		req.CreatedAt, req.ValidFrom = &created, start
+		row, err := e.Write(ctx, req)
+		require.NoError(t, err)
+		return row.ID
+	}
+	open := write("harbor", 2020, nil)
+	dated := write("harbor", 2020, &from)
+	copyID := write("river", 2021, nil)
+	write("river", 2021, &from)
+	e.WaitWriteTimeIdle()
+	job, err := e.StartMerge(ctx, "river", "harbor", false)
+	require.NoError(t, err)
+	job = waitForJob(t, e, job.ID, 5*time.Second)
+	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	require.EqualValues(t, 4, store.GetVaultCount(ctx, store.VaultPrefix("harbor")))
+	require.Equal(t, open, write("harbor", 2022, nil))
+	req := writeReq("harbor", "crossing", "Pier one")
+	req.ValidFrom = &from
+	rows, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{req})
+	require.NoError(t, errs[0])
+	require.Equal(t, dated, rows[0].ID)
+	_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: "harbor", ID: open, Hard: true})
+	require.NoError(t, err)
+	require.Equal(t, copyID, write("harbor", 2022, nil))
+}
+
 func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {
 	env := openRCEnv(t, vfs.NewMem())
 	defer env.stop()

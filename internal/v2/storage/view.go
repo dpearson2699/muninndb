@@ -148,6 +148,22 @@ func (m *viewMemories) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error) {
 	return h, decErr == nil, decErr
 }
 
+func (m *viewMemories) OwnsContentWindow(h *codec.HeaderV2, from int64, hasFrom bool) (bool, error) {
+	owns := func(hash [32]byte) (bool, error) {
+		key := prefix.ContentOwnerKey(m.scope, hash)
+		ptr, found, err := readRow((*pinnedView)(m), key, codec.DecodeOwnerPointer)
+		return found && ptr.OwnerID == h.ID, err
+	}
+	if primary, err := owns(h.OwnerHash); err != nil || primary {
+		return primary, err
+	}
+	window := contentWindowHash(h.OwnerHash, from, hasFrom, h.ValidUntilNs, h.HasValidUntil())
+	if window == h.OwnerHash {
+		return false, nil
+	}
+	return owns(window)
+}
+
 func (m *viewMemories) ScanBodies(visit func([16]byte, string) (bool, error)) error {
 	r := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthBodyV2)
 	return scanView((*pinnedView)(m), r.Lower, r.Upper, true, func(key, raw []byte) (bool, error) {

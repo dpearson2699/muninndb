@@ -280,12 +280,20 @@ func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storag
 		if err != nil || !current {
 			return false, err
 		}
+		owner, err := v.Memories().OwnsContentWindow(h, from, hasFrom)
+		if err != nil {
+			return false, err
+		}
+		if owner {
+			delete(pending, match)
+		} else if found[match] != nil {
+			return false, nil
+		}
 		e, err := readEngram(v, k)
 		if err != nil {
 			return false, err
 		}
 		found[match] = e
-		delete(pending, match)
 		return len(pending) == 0, nil
 	})
 	return found, err

@@ -412,8 +412,13 @@ const (
 
 func claimContentOwnerScratch(scratch *cmdScratch, scope prefix.Scope, h *codec.HeaderV2, nowNs int64, claim contentClaim) error {
 	eligible := EligibleContentOwner(h, nowNs)
-	if !eligible && claim != claimOnEdit {
-		return nil
+	if !eligible {
+		if claim != claimOnEdit {
+			return nil
+		}
+		restored := *h
+		restored.ClearValidUntil()
+		h = &restored
 	}
 	reader := scratchLineageReader{scratch: scratch, scope: scope}
 	window, err := reader.ownerWindow(h)
@@ -424,7 +429,7 @@ func claimContentOwnerScratch(scratch *cmdScratch, scope prefix.Scope, h *codec.
 	if err != nil {
 		return err
 	}
-	if claim == claimOnEdit && (slot.primary != nil || slot.match != nil) {
+	if claim == claimOnEdit && slot.match != nil {
 		return ErrConflict
 	}
 	if slot.match != nil || !eligible {

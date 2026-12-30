@@ -150,6 +150,36 @@ func TestUnarchiveContentOwner(t *testing.T) {
 	require.Equal(t, id, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
 }
 
+func TestEditContentOwnerPerWindow(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	remember := func(text string, from, until *int64) [16]byte {
+		t.Helper()
+		in := RememberInput{Concept: "ferry", Content: text, DedupByContent: true, ValidFromNs: from, ValidUntilNs: until}
+		return submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	}
+	now := e.clock.NowUnixNano()
+	end := now + int64(time.Hour)
+	first := remember("Pier one", nil, &end)
+	second := remember("Pier two", &now, nil)
+	submit(PrepareEditInput(second, 1, "ferry", "Pier one"))
+	submit(PrepareEditInput(second, 2, "ferry", "Pier one"))
+	require.Equal(t, first, remember("Pier one", nil, &end))
+	require.Equal(t, second, remember("Pier one", &now, nil))
+
+	third := remember("Pier three", &now, nil)
+	e.clock.Advance(time.Minute)
+	expired := e.clock.NowUnixNano()
+	submit(PrepareStampValidUntil(third, &expired, false))
+	edit, err := PrepareEditInput(third, 1, "ferry", "Pier one")
+	require.NoError(t, err)
+	_, err = e.store.Submit(t.Context(), e.full, edit)
+	require.ErrorIs(t, err, ErrConflict)
+	submit(PrepareStampValidUntil(second, &expired, false))
+	submit(edit, nil)
+	require.NotEqual(t, third, remember("Pier one", &now, nil))
+}
+
 func TestEditContentOwner(t *testing.T) {
 	e := newTestEnv(t)
 	submit := domainSubmit(t, e.store, e.full)
