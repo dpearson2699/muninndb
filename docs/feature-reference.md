@@ -12,20 +12,22 @@ A cognitive memory database for AI agents. Stores memories ("engrams"), retrieve
 
 ## Transport Protocols (4 ways to talk to it)
 
-| Protocol | Port | Use Case |
-|----------|------|----------|
-| **REST/HTTP** | `:8740` (default) | Standard JSON API, SSE subscriptions, admin UI |
-| **gRPC** | `:8745` (default) | High-performance binary protocol, server-streaming Activate, bidirectional Subscribe |
-| **MBP** (MuninnDB Binary Protocol) | `:8748` (default) | Custom MessagePack-over-TCP framing with zstd compression, designed for persistent agent connections |
-| **MCP** (Model Context Protocol) | `127.0.0.1:8750` (default, localhost only) | JSON-RPC 2.0 over HTTP — designed for LLM tool use (Claude, GPT, etc.) |
+| Protocol                           | Port                                       | Use Case                                                                                             |
+| ---------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| **REST/HTTP**                      | `:8740` (default)                          | Standard JSON API, SSE subscriptions, admin UI                                                       |
+| **gRPC**                           | `:8745` (default)                          | High-performance binary protocol, server-streaming Activate, bidirectional Subscribe                 |
+| **MBP** (MuninnDB Binary Protocol) | `:8748` (default)                          | Custom MessagePack-over-TCP framing with zstd compression, designed for persistent agent connections |
+| **MCP** (Model Context Protocol)   | `127.0.0.1:8750` (default, localhost only) | JSON-RPC 2.0 over HTTP — designed for LLM tool use (Claude, GPT, etc.)                               |
 
 ### SSE Push (Server-Sent Events)
+
 - `GET /api/subscribe` opens a long-lived SSE connection over REST
 - gRPC has bidirectional streaming `Subscribe` RPC
 - MBP does not deliver push events: a `SUBSCRIBE` over MBP is refused with an error that names the two above
 - REST and gRPC deliver real-time `ActivationPush` events
 
 ### Push Trigger Types
+
 - `new_write` — a new engram was written that matches your subscription context
 - `threshold_crossed` — a cognitive value (Hebbian weight, confidence) crossed your delta threshold
 - `contradiction_detected` — two memories were found to contradict each other
@@ -41,6 +43,7 @@ A cognitive memory database for AI agents. Stores memories ("engrams"), retrieve
 **MCP:** `muninn_remember` (single) · `muninn_remember_batch` (bulk, max 50)
 
 A memory consists of:
+
 - **concept** — short label (max 512 bytes), required
 - **content** — the actual information (max 16KB), required
 - **tags** — topic tags for auto-association
@@ -57,12 +60,15 @@ A memory consists of:
 - **relationships** — caller-provided links to existing memories
 
 #### Can you write historical memories?
+
 **Yes.** Pass `created_at` with a past ISO 8601 timestamp. The ULID is still generated with current time (for ordering), but the engram's `CreatedAt` field stores the historical date. This affects temporal scoring — a memory from 2 years ago will score differently than one from today. Use case: seeding an agent's memory with historical knowledge.
 
 #### Can you write future memories?
+
 **Yes.** Pass `created_at` with a future timestamp. Use case: recording planned events, scheduled tasks, or anticipated deadlines. ACT-R temporal scoring will give them high activation until that time passes and access frequency determines their ongoing weight.
 
 ### What happens on write (automatically):
+
 1. Persisted to Pebble (durable immediately)
 2. Indexed in BM25 FTS (async, ~100ms lag)
 3. Indexed in HNSW vector index (if embedding exists)
@@ -87,23 +93,25 @@ A memory consists of:
 
 The ACTIVATE pipeline has **6 phases**:
 
-| Phase | Name | What It Does |
-|-------|------|-------------|
-| **Phase 1** | Embed + Tokenize | Embeds the query context into a vector, tokenizes for FTS |
-| **Phase 2** | Parallel Candidate Retrieval | Runs FTS (BM25), HNSW (vector), and decay pool in parallel. Also fetches PAS transition candidates and time-bounded candidates |
-| **Phase 3** | RRF Fusion | Reciprocal Rank Fusion merges all candidate lists into a unified scored set |
-| **Phase 4** | Hebbian Boost | Boosts candidates that were co-activated with previous results (learned associations) |
-| **Phase 4.5** | PAS Transition Boost | Boosts candidates that sequentially followed previous activations (predictive) |
-| **Phase 5** | BFS Traversal | Walks the association graph from top candidates, discovering related memories up to N hops deep. **Currently inert:** its hop threshold has been above the mechanism's own score ceiling since the initial commit, so on real corpora it discovers nothing (measured, #801 — see `docs/internals/decision-record.md`). The association graph reaches your results through Phase 4, not through hops. |
-| **Phase 6** | Final Scoring + Filter | Applies the selected scorer and filters, ranks candidates, then limits the results |
+| Phase         | Name                         | What It Does                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Phase 1**   | Embed + Tokenize             | Embeds the query context into a vector, tokenizes for FTS                                                                                                                                                                                                                                                                                                                                            |
+| **Phase 2**   | Parallel Candidate Retrieval | Runs FTS (BM25), HNSW (vector), and decay pool in parallel. Also fetches PAS transition candidates and time-bounded candidates                                                                                                                                                                                                                                                                       |
+| **Phase 3**   | RRF Fusion                   | Reciprocal Rank Fusion merges all candidate lists into a unified scored set                                                                                                                                                                                                                                                                                                                          |
+| **Phase 4**   | Hebbian Boost                | Boosts candidates that were co-activated with previous results (learned associations)                                                                                                                                                                                                                                                                                                                |
+| **Phase 4.5** | PAS Transition Boost         | Boosts candidates that sequentially followed previous activations (predictive)                                                                                                                                                                                                                                                                                                                       |
+| **Phase 5**   | BFS Traversal                | Walks the association graph from top candidates, discovering related memories up to N hops deep. **Currently inert:** its hop threshold has been above the mechanism's own score ceiling since the initial commit, so on real corpora it discovers nothing (measured, #801 — see `docs/internals/decision-record.md`). The association graph reaches your results through Phase 4, not through hops. |
+| **Phase 6**   | Final Scoring + Filter       | Applies the selected scorer and filters, ranks candidates, then limits the results                                                                                                                                                                                                                                                                                                                   |
 
 #### Scoring Models
+
 - **ACT-R** (default) orders results by `min(ContentMatch, 1) × Confidence` (COG-35). The diagnostic `raw` value includes a contextual prior that does not determine the order. Age and access history leave the score unchanged.
 - **Weighted sum** multiplies the weighted combination of signals by confidence. An explicit `semantic` request without custom weights uses this scorer unless the vault uses RRF.
 - **Reciprocal rank fusion (RRF)** combines list ranks, applies association boosts, and multiplies by confidence.
 - **CGDN** (Cognitive-Gated Divisive Normalization) — experimental, and **currently inert at any positive activation threshold**: its component producer never sets the field the abstention gate reads, so `absolute` is 0.0 for every non-tag-pool candidate and every threshold above zero drops the whole result set (measured, #768 — see `docs/internals/decision-record.md`). Requires `experimental_cgdn: true` in vault plasticity config
 
 #### Score Components
+
 - Semantic Similarity (cosine similarity adjusted for the semantic noise floor)
 - Full-Text Relevance (query coverage from the BM25 index)
 - Decay Factor (temporal, ACT-R power-law)
@@ -115,7 +123,7 @@ The ACTIVATE pipeline has **6 phases**:
 
 #### Traversal Profiles (for Phase 5 BFS)
 
-*Phase 5 emits no candidates on real corpora today (#801), so a profile choice currently has no observable effect on recall. Documented as configured, not as effective.*
+_Phase 5 emits no candidates on real corpora today (#801), so a profile choice currently has no observable effect on recall. Documented as configured, not as effective._
 
 - **default** — balanced, contradiction edges dampened
 - **causal** — follow cause/effect/dependency chains
@@ -125,6 +133,7 @@ The ACTIVATE pipeline has **6 phases**:
 - Auto-inferred from query context if not specified
 
 #### Recall Modes (MCP shortcuts)
+
 - `semantic` — emphasizes vector similarity and still [applies confidence before the result limit](#how-confidence-affects-recall) (preset threshold 0.3)
 - `recent` — alias of `balanced`: engine-default scoring and threshold. Like any mode passed on a request, it replaces (ignores) the vault's default recall mode. It declares session-orientation intent only (on MCP it attaches the unresolved-contradiction readout); it does not list recent memories or favour recency beyond the default ranking. For topic-free orientation use `muninn_where_left_off` (single-user) or `tags_any` with your per-user tag (shared vault)
 - `balanced` — engine defaults
@@ -136,10 +145,10 @@ Omit `threshold` to use the mode preset or the vault's scoring default.
 ACT-R uses 0.1, weighted sum uses 0.5, and reciprocal rank fusion (RRF) uses 0.001.
 RRF ignores preset thresholds because its rank scores are smaller.
 
-| Request | Meaning of `threshold: 0` |
-|---|---|
-| MCP `muninn_recall` | Accept scores down to and including zero. This overrides the preset and includes weak results. |
-| REST `POST /api/activate`, gRPC `Activate`, MBP `ACTIVATE` | Use the same default as omission. Existing clients send zero for an unset threshold. |
+| Request                                                    | Meaning of `threshold: 0`                                                                      |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| MCP `muninn_recall`                                        | Accept scores down to and including zero. This overrides the preset and includes weak results. |
+| REST `POST /api/activate`, gRPC `Activate`, MBP `ACTIVATE` | Use the same default as omission. Existing clients send zero for an unset threshold.           |
 
 For example, `{"query":"harbor navigation","mode":"recent","threshold":0,"read_only":true}` can return candidates with no content match.
 The score cutoff does not change which candidates the indexes retrieve, the vault's semantic calibration, visibility rules, filters, or the result limit.
@@ -172,27 +181,29 @@ The `filters` array accepts `created_after`, `created_before`, `tags_all`, `tags
 **MCP:** `muninn_link`
 
 #### Relationship Types (16 built-in)
-| Type | Description |
-|------|-------------|
-| `supports` | Evidence or backing |
-| `contradicts` | Conflicts with or refutes |
-| `depends_on` | Requires the other to be understood |
-| `supersedes` | Replaces or updates (other is outdated) |
-| `relates_to` | General association (safe default) |
-| `is_part_of` | Component or section of the other |
-| `causes` | Cause or contributing factor |
-| `preceded_by` | Chronologically follows the other |
-| `followed_by` | Chronologically precedes the other |
-| `created_by_person` | Authored by the person |
-| `belongs_to_project` | Belongs to a project/context |
-| `references` | Cites or links to |
-| `implements` | Concrete realization (e.g. code for a spec) |
-| `blocks` | Obstacle preventing progress |
-| `resolves` | Solution or fix |
-| `refines` | Near-duplicate refinement |
-| `user_defined` | Custom (0x8000+) |
+
+| Type                 | Description                                 |
+| -------------------- | ------------------------------------------- |
+| `supports`           | Evidence or backing                         |
+| `contradicts`        | Conflicts with or refutes                   |
+| `depends_on`         | Requires the other to be understood         |
+| `supersedes`         | Replaces or updates (other is outdated)     |
+| `relates_to`         | General association (safe default)          |
+| `is_part_of`         | Component or section of the other           |
+| `causes`             | Cause or contributing factor                |
+| `preceded_by`        | Chronologically follows the other           |
+| `followed_by`        | Chronologically precedes the other          |
+| `created_by_person`  | Authored by the person                      |
+| `belongs_to_project` | Belongs to a project/context                |
+| `references`         | Cites or links to                           |
+| `implements`         | Concrete realization (e.g. code for a spec) |
+| `blocks`             | Obstacle preventing progress                |
+| `resolves`           | Solution or fix                             |
+| `refines`            | Near-duplicate refinement                   |
+| `user_defined`       | Custom (0x8000+)                            |
 
 #### How associations are created
+
 1. **Manually** — via `Link` / `muninn_link` with explicit source, target, relation, weight
 2. **On write** — auto-association finds memories with overlapping tags
 3. **On write** — semantic neighbor worker finds vector-similar memories via HNSW
@@ -201,6 +212,7 @@ The `filters` array accepts `created_after`, `created_before`, `tags_all`, `tags
 6. **During consolidation** — transitive inference (A→B, B→C ⇒ A→C)
 
 #### How associations are strengthened
+
 - **Hebbian learning** (automatic) — when two memories are co-activated in the same query, their association weight increases. "Neurons that fire together wire together." Managed by the HebbianWorker background goroutine
 - **Manual weight update** — set weight 0.0–1.0 when creating a link
 - **Consolidation** — transitive inference can create and strengthen edges
@@ -223,32 +235,32 @@ The `filters` array accepts `created_after`, `created_before`, `tags_all`, `tags
 
 ### 5. Other Core Operations
 
-| Operation | REST | gRPC | MCP |
-|-----------|------|------|-----|
-| Read a single memory by ID | `GET /api/engrams/{id}` | `Read()` | `muninn_read` |
-| Soft-delete (recoverable) | `DELETE /api/engrams/{id}` | `Forget()` | `muninn_forget` |
-| Hard-delete (permanent) | `DELETE /api/engrams/{id}?hard=true` | `Forget(hard=true)` | — |
-| Restore soft-deleted | — | — | `muninn_restore` |
-| List deleted (recovery window) | — | — | `muninn_list_deleted` |
-| Evolve (update + archive old) | — | — | `muninn_evolve` |
-| Consolidate (merge N into 1) | — | — | `muninn_consolidate` |
-| Record a decision | — | — | `muninn_decide` |
-| Change lifecycle state | — | — | `muninn_state` |
-| Traverse graph (BFS) | — | — | `muninn_traverse` |
-| Explain score breakdown | — | — | `muninn_explain` |
-| Retry enrichment | — | — | `muninn_retry_enrich` |
-| Get usage guide | — | — | `muninn_guide` |
-| Get session activity | `GET /api/session` | — | `muninn_session` |
-| Get activity counts | `GET /api/activity-counts?days=N&until=YYYY-MM-DD&tz=IANA` | — | — |
-| Get contradictions | — | — | `muninn_contradictions` |
-| Stats + coherence | `GET /api/stats` | `Stat()` | `muninn_status` |
-| List engrams | `GET /api/engrams` | — | — |
-| Get engram links | `GET /api/engrams/{id}/links` | — | — |
-| List vaults | `GET /api/vaults` | — | — |
-| Subscribe (SSE) | `GET /api/subscribe` | `Subscribe()` (bidi stream) | — |
-| Health check | `GET /api/health` | — | — |
-| Readiness probe | `GET /api/ready` | — | — |
-| Worker stats | `GET /api/workers` | — | — |
+| Operation                      | REST                                                       | gRPC                        | MCP                     |
+| ------------------------------ | ---------------------------------------------------------- | --------------------------- | ----------------------- |
+| Read a single memory by ID     | `GET /api/engrams/{id}`                                    | `Read()`                    | `muninn_read`           |
+| Soft-delete (recoverable)      | `DELETE /api/engrams/{id}`                                 | `Forget()`                  | `muninn_forget`         |
+| Hard-delete (permanent)        | `DELETE /api/engrams/{id}?hard=true`                       | `Forget(hard=true)`         | —                       |
+| Restore soft-deleted           | —                                                          | —                           | `muninn_restore`        |
+| List deleted (recovery window) | —                                                          | —                           | `muninn_list_deleted`   |
+| Evolve (update + archive old)  | —                                                          | —                           | `muninn_evolve`         |
+| Consolidate (merge N into 1)   | —                                                          | —                           | `muninn_consolidate`    |
+| Record a decision              | —                                                          | —                           | `muninn_decide`         |
+| Change lifecycle state         | —                                                          | —                           | `muninn_state`          |
+| Traverse graph (BFS)           | —                                                          | —                           | `muninn_traverse`       |
+| Explain score breakdown        | —                                                          | —                           | `muninn_explain`        |
+| Retry enrichment               | —                                                          | —                           | `muninn_retry_enrich`   |
+| Get usage guide                | —                                                          | —                           | `muninn_guide`          |
+| Get session activity           | `GET /api/session`                                         | —                           | `muninn_session`        |
+| Get activity counts            | `GET /api/activity-counts?days=N&until=YYYY-MM-DD&tz=IANA` | —                           | —                       |
+| Get contradictions             | —                                                          | —                           | `muninn_contradictions` |
+| Stats + coherence              | `GET /api/stats`                                           | `Stat()`                    | `muninn_status`         |
+| List engrams                   | `GET /api/engrams`                                         | —                           | —                       |
+| Get engram links               | `GET /api/engrams/{id}/links`                              | —                           | —                       |
+| List vaults                    | `GET /api/vaults`                                          | —                           | —                       |
+| Subscribe (SSE)                | `GET /api/subscribe`                                       | `Subscribe()` (bidi stream) | —                       |
+| Health check                   | `GET /api/health`                                          | —                           | —                       |
+| Readiness probe                | `GET /api/ready`                                           | —                           | —                       |
+| Worker stats                   | `GET /api/workers`                                         | —                           | —                       |
 
 `GET /api/workers` returns the three configured background-worker slots
 (`hebbian`, `contradict`, and `confidence`). Each retains the existing numeric
@@ -264,9 +276,11 @@ scoring is query-time and is not a worker entry.
 ## Cognitive Features (what makes it "think")
 
 ### Hebbian Learning
+
 Co-activated memories have their association weights strengthened automatically. Background `HebbianWorker` processes co-activation events from an in-memory ring buffer (`ActivationLog`).
 
 ### ACT-R Scoring
+
 The default scoring. A memory's score is its content match × confidence, and results are ordered by it ("content-first", COG-35). Association evidence — rare named entities shared with the top matches, learned Hebbian co-activation, PAS transitions — is still learned, still reported per row (`entity_boost`, `hebbian_boost`, `transition_boost`) and still injects associated memories the query did not match (with score 0, after every matched row), but it no longer changes the order except to break an exact content tie — and with a real embedder matched rows practically never tie exactly (0 in 27,000 adjacent top-10 pairs measured), so on embedder vaults it does not change their order at all; ties occur on keyword-only vaults. A row's score equals its absolute score except where a declared contradiction (0.9x demotion) or declared supersession (head raised to its chain's best score, superseded row 0.01 below it) moved it. The first N results do not depend on `limit`. The ACT-R base level is neutral for every memory. **Guaranteed:** age and access history do not change whether a memory is found, its absolute score or its relevance band, and neither does cache state, uptime or a restart — a freshly restarted server finds exactly what a long-running one does — and matched results with different content scores keep their order across other recalls and restarts. **Not guaranteed:** the order of memories whose content scores are EXACTLY equal: that tie is broken by association evidence, and the Hebbian/PAS halves read an in-memory activation log that a restart clears (a known residual, pinned by `TestContentFirst_KnownResidual_TieOrderReadsTheInMemoryLog`). Remaining ties go to the newer memory. `scoring_fusion: rrf` and `weighted_sum` keep association boosts in their score. `actr_decay` is accepted but currently inert (it WARNs once per vault); it is reserved for a planned earned-use salience term. Memories retire through `valid_until`, `muninn_evolve`/`muninn_forget`, `retention_days` or `max_engrams` — not age. `scoring_fusion: weighted_sum` keeps additive recency/decay terms.
 
 ### Bayesian Confidence
@@ -287,25 +301,33 @@ To adjust an existing memory in place, call [`muninn.v1.MuninnDB/AdjustConfidenc
 The server adds the signed `delta` and clamps the result to [0, 1]. Starting at 0.5, this request returns `new_confidence` of 0.75 and preserves the ID and creation time. Repeating it raises confidence to 1.0, so check the stored value before retrying an uncertain call.
 
 ### Contradiction Detection
+
 Background `ContradictWorker` analyzes new writes for semantic conflicts with existing memories. When detected:
+
 - Creates `contradicts` association
 - Reduces confidence of both memories
 - Fires `contradiction_detected` trigger event
 
 ### Predictive Activation Signal (PAS)
+
 Sequential activation tracking: records which memories appeared in activation N and then activation N+1 for the same vault. Builds a transition probability table.
+
 - **TransitionWorker** — background goroutine processes transition events
 - **Tiered storage** — hot tier (in-memory `sync.Map`) with periodic flush to Pebble (warm tier)
 - **Retrieval integration** — Phase 4.5 boosts candidates predicted by transition patterns; Phase 2 can inject transition-predicted candidates
 - **Configurable per vault** — `predictive_activation` (bool), `pas_max_injections` (0–10)
 
 ### Novelty Detection
+
 Write-time near-duplicate detection using Jaccard similarity. When a near-duplicate is found:
+
 - Creates a `refines` relationship
 - Does NOT block the write (async, off hot path)
 
 ### Coherence Tracking
+
 Per-vault metrics tracking memory graph health:
+
 - Orphan ratio (memories with no associations)
 - Contradiction density
 - Duplication pressure
@@ -318,13 +340,13 @@ Per-vault metrics tracking memory graph health:
 
 Runs every 6 hours (configurable). 5-phase pipeline per vault:
 
-| Phase | Name | What It Does |
-|-------|------|-------------|
-| 1 | Activation Replay | Replays recent activation patterns to reinforce Hebbian weights |
-| 2 | Semantic Dedup | Finds near-duplicate memories, merges them (max 100 per run) |
-| 3 | Schema Promotion | Promotes frequently-referenced concepts to schema nodes |
-| 4 | Decay Acceleration | *(Disabled)* — ACT-R handles temporal scoring at query time |
-| 5 | Transitive Inference | Infers new edges: if A→B and B→C, create A→C (max 1000 per run) |
+| Phase | Name                 | What It Does                                                    |
+| ----- | -------------------- | --------------------------------------------------------------- |
+| 1     | Activation Replay    | Replays recent activation patterns to reinforce Hebbian weights |
+| 2     | Semantic Dedup       | Finds near-duplicate memories, merges them (max 100 per run)    |
+| 3     | Schema Promotion     | Promotes frequently-referenced concepts to schema nodes         |
+| 4     | Decay Acceleration   | _(Disabled)_ — ACT-R handles temporal scoring at query time     |
+| 5     | Transitive Inference | Infers new edges: if A→B and B→C, create A→C (max 1000 per run) |
 
 ---
 
@@ -344,20 +366,20 @@ Default on write: `active`
 
 Auto-classified by the enrichment pipeline, or set explicitly by the caller.
 
-| Type | Enum | Description |
-|------|------|-------------|
-| `fact` | 0 | Factual information, data points |
-| `decision` | 1 | Choices made with rationale |
-| `observation` | 2 | Something noticed, insights |
-| `preference` | 3 | Opinions, personal choices |
-| `issue` | 4 | Bugs, problems, defects |
-| `task` | 5 | Action items, to-dos |
-| `procedure` | 6 | How-to, workflows, processes |
-| `event` | 7 | Something that happened, temporal |
-| `goal` | 8 | Objectives, targets, intentions |
-| `constraint` | 9 | Rules, limitations, requirements |
-| `identity` | 10 | About a person, role, entity |
-| `reference` | 11 | Documentation, specifications |
+| Type          | Enum | Description                       |
+| ------------- | ---- | --------------------------------- |
+| `fact`        | 0    | Factual information, data points  |
+| `decision`    | 1    | Choices made with rationale       |
+| `observation` | 2    | Something noticed, insights       |
+| `preference`  | 3    | Opinions, personal choices        |
+| `issue`       | 4    | Bugs, problems, defects           |
+| `task`        | 5    | Action items, to-dos              |
+| `procedure`   | 6    | How-to, workflows, processes      |
+| `event`       | 7    | Something that happened, temporal |
+| `goal`        | 8    | Objectives, targets, intentions   |
+| `constraint`  | 9    | Rules, limitations, requirements  |
+| `identity`    | 10   | About a person, role, entity      |
+| `reference`   | 11   | Documentation, specifications     |
 
 In addition to the enum, each memory can have a free-form **TypeLabel** (e.g. `architectural_decision`, `coding_pattern`, `meeting_note`). The enum provides structured filtering; the label provides specificity. Both are set automatically by the enrichment pipeline or provided by the caller at write time.
 
@@ -373,34 +395,36 @@ Backward compatible: `bugfix` is accepted as an alias for `issue`.
 - Vaults are isolated: memories, associations, indexes, coherence, PAS transitions
 
 ### Per-Vault Plasticity Config
+
 Every cognitive behavior is tunable per vault:
 
-| Setting | Default | Range | Description |
-|---------|---------|-------|-------------|
-| `preset` | `"default"` | default/reference/scratchpad/knowledge-graph/working | Base behavior template |
-| `hebbian_enabled` | true | bool | Hebbian co-activation learning. Governs the WHOLE loop (COG-32): weight updates, association decay, **and** the read-side phase-4 boost during recall. `false` means recall is never scored by association weights. |
-| `temporal_enabled` | true | bool | Accepted and stored, but no runtime path reads it — changing it has no effect (temporal decay is not switched by this flag) |
-| `auto_link_neighbors` | true | bool | Accepted and stored, but no runtime path reads it — changing it has no effect |
-| `hop_depth` | 2 | 0–8 | BFS traversal depth. Accepted and stored, but Phase 5 emits nothing on real corpora (#801), so this value does not currently change any recall result |
-| `semantic_weight` | 0.6 | 0–1 | Vector similarity weight |
-| `fts_weight` | 0.3 | 0–1 | BM25 full-text weight |
-| `relevance_floor` | 0.05 | 0–1 | Accepted and stored, but no runtime path reads it — changing it has no effect |
-| `temporal_halflife` | 30 | days | Accepted and stored, but no runtime path reads it — changing it has no effect |
-| `traversal_profile` | auto | string | Default traversal profile |
-| `actr_decay` | 0.5 | 0.01–2.0 | ACT-R power-law exponent — currently inert in recall scoring (WARNs once per vault when set) |
-| `actr_heb_scale` | 4.0 | 0–50 | Hebbian amplifier in ACT-R |
-| `experimental_cgdn` | false | bool | Enable experimental CGDN scorer. Accepted and stored, but the scorer is inert at any positive activation threshold (#768), so on the surface default (0.5) it returns nothing — see below |
-| `predictive_activation` | true | bool | Enable PAS |
-| `pas_max_injections` | 5 | 0–10 | Max PAS candidates to inject |
-| `behavior_mode` | `"autonomous"` | autonomous/prompted/selective/custom | How the AI should use memory (see below) |
-| `behavior_instructions` | `""` | string | Custom instructions for "custom" mode |
-| `multi_user` | false | bool | Vault is shared by multiple users/agents: guide + recall hints steer clients to per-user scoped recall; `muninn_where_left_off`/`muninn_session` are flagged vault-global (admin/audit) |
-| `inline_enrichment` | `"caller_preferred"` | caller_only/caller_preferred/background_only/disabled | How inline vs background enrichment interact (see below) |
-| `enrichment_enabled` | true | bool | Kill switch for all enrichment on this vault |
-| `max_engrams` | 0 (unlimited) | int | Auto-prune when exceeded |
-| `retention_days` | 0 (unlimited) | float | Auto-prune older than N days |
+| Setting                 | Default              | Range                                                 | Description                                                                                                                                                                                                         |
+| ----------------------- | -------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `preset`                | `"default"`          | default/reference/scratchpad/knowledge-graph/working  | Base behavior template                                                                                                                                                                                              |
+| `hebbian_enabled`       | true                 | bool                                                  | Hebbian co-activation learning. Governs the WHOLE loop (COG-32): weight updates, association decay, **and** the read-side phase-4 boost during recall. `false` means recall is never scored by association weights. |
+| `temporal_enabled`      | true                 | bool                                                  | Accepted and stored, but no runtime path reads it — changing it has no effect (temporal decay is not switched by this flag)                                                                                         |
+| `auto_link_neighbors`   | true                 | bool                                                  | Accepted and stored, but no runtime path reads it — changing it has no effect                                                                                                                                       |
+| `hop_depth`             | 2                    | 0–8                                                   | BFS traversal depth. Accepted and stored, but Phase 5 emits nothing on real corpora (#801), so this value does not currently change any recall result                                                               |
+| `semantic_weight`       | 0.6                  | 0–1                                                   | Vector similarity weight                                                                                                                                                                                            |
+| `fts_weight`            | 0.3                  | 0–1                                                   | BM25 full-text weight                                                                                                                                                                                               |
+| `relevance_floor`       | 0.05                 | 0–1                                                   | Accepted and stored, but no runtime path reads it — changing it has no effect                                                                                                                                       |
+| `temporal_halflife`     | 30                   | days                                                  | Accepted and stored, but no runtime path reads it — changing it has no effect                                                                                                                                       |
+| `traversal_profile`     | auto                 | string                                                | Default traversal profile                                                                                                                                                                                           |
+| `actr_decay`            | 0.5                  | 0.01–2.0                                              | ACT-R power-law exponent — currently inert in recall scoring (WARNs once per vault when set)                                                                                                                        |
+| `actr_heb_scale`        | 4.0                  | 0–50                                                  | Hebbian amplifier in ACT-R                                                                                                                                                                                          |
+| `experimental_cgdn`     | false                | bool                                                  | Enable experimental CGDN scorer. Accepted and stored, but the scorer is inert at any positive activation threshold (#768), so on the surface default (0.5) it returns nothing — see below                           |
+| `predictive_activation` | true                 | bool                                                  | Enable PAS                                                                                                                                                                                                          |
+| `pas_max_injections`    | 5                    | 0–10                                                  | Max PAS candidates to inject                                                                                                                                                                                        |
+| `behavior_mode`         | `"autonomous"`       | autonomous/prompted/selective/custom                  | How the AI should use memory (see below)                                                                                                                                                                            |
+| `behavior_instructions` | `""`                 | string                                                | Custom instructions for "custom" mode                                                                                                                                                                               |
+| `multi_user`            | false                | bool                                                  | Vault is shared by multiple users/agents: guide + recall hints steer clients to per-user scoped recall; `muninn_where_left_off`/`muninn_session` are flagged vault-global (admin/audit)                             |
+| `inline_enrichment`     | `"caller_preferred"` | caller_only/caller_preferred/background_only/disabled | How inline vs background enrichment interact (see below)                                                                                                                                                            |
+| `enrichment_enabled`    | true                 | bool                                                  | Kill switch for all enrichment on this vault                                                                                                                                                                        |
+| `max_engrams`           | 0 (unlimited)        | int                                                   | Auto-prune when exceeded                                                                                                                                                                                            |
+| `retention_days`        | 0 (unlimited)        | float                                                 | Auto-prune older than N days                                                                                                                                                                                        |
 
 ### Presets
+
 - **default** — balanced, all features on, autonomous behavior
 - **reference** — long-term knowledge, strong Hebbian, autonomous behavior
 - **scratchpad** — no Hebbian, PAS off, selective behavior (no recency bias in recall: pair with `retention_days` or `valid_until` for short-lived notes)
@@ -411,12 +435,12 @@ Every cognitive behavior is tunable per vault:
 
 Configurable per vault. Controls what the `muninn_guide` tool tells AI agents about when and how to use memory.
 
-| Mode | Description |
-|------|-------------|
+| Mode                         | Description                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------- |
 | **autonomous** (recommended) | AI remembers proactively — decisions, preferences, errors, context. Recalls before every task. |
-| **prompted** | AI only stores memories when the user explicitly asks. Recalls only when asked. |
-| **selective** | Auto-remembers decisions and errors. Other memories only when asked. |
-| **custom** | Free-form `behavior_instructions` text injected into the guide verbatim. |
+| **prompted**                 | AI only stores memories when the user explicitly asks. Recalls only when asked.                |
+| **selective**                | Auto-remembers decisions and errors. Other memories only when asked.                           |
+| **custom**                   | Free-form `behavior_instructions` text injected into the guide verbatim.                       |
 
 Set during `muninn init` (wizard step), via web UI, or via REST admin API (`PUT /api/admin/vault/{name}/plasticity`).
 
@@ -442,6 +466,7 @@ The guide also teaches **atomic memory writing** — each memory should capture 
 The calling LLM already has full conversation context when it decides to remember something. Rather than running a separate background LLM to guess at entities, summaries, and types, MuninnDB lets the caller provide this data directly at write time.
 
 ### Optional fields on `muninn_remember` / `muninn_remember_batch`:
+
 - **summary** — one-line summary (skips background summarization)
 - **entities** — `[{"name": "PostgreSQL", "type": "database"}]` (skips entity extraction)
 - **relationships** — `[{"target_id": "01ABC...", "relation": "depends_on", "weight": 0.9}]`.
@@ -454,14 +479,15 @@ The calling LLM already has full conversation context when it decides to remembe
 
 ### Inline Enrichment Modes (per vault)
 
-| Mode | Behavior |
-|------|----------|
-| **caller_preferred** (default) | Use caller-provided fields; run background enrichment only for missing fields |
-| **caller_only** | Trust the caller entirely; skip background enrichment when caller provides data |
-| **background_only** | Ignore caller enrichment fields; always run background pipeline (legacy) |
-| **disabled** | No enrichment at all |
+| Mode                           | Behavior                                                                        |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| **caller_preferred** (default) | Use caller-provided fields; run background enrichment only for missing fields   |
+| **caller_only**                | Trust the caller entirely; skip background enrichment when caller provides data |
+| **background_only**            | Ignore caller enrichment fields; always run background pipeline (legacy)        |
+| **disabled**                   | No enrichment at all                                                            |
 
 ### Why this matters
+
 - **Better quality** — the calling LLM has the conversation context the background LLM doesn't
 - **Zero extra cost** — no additional LLM API calls
 - **Zero latency** — enrichment happens inline with the write
@@ -473,19 +499,19 @@ The calling LLM already has full conversation context when it decides to remembe
 
 When the enrich plugin is active, a modular 4-stage pipeline runs asynchronously after writes:
 
-| Stage | What It Does | Config Flag |
-|-------|-------------|-------------|
-| **Summarization** | Generates a concise summary | `enrich_summary` |
-| **Entity Extraction** | Extracts people, tools, projects, etc. | `enrich_entities` |
-| **Relationship Detection** | Detects typed relationships between entities | `enrich_relationships` |
-| **Classification** | Maps content to one of 12 memory types + free-form label | `enrich_classification` |
+| Stage                      | What It Does                                             | Config Flag             |
+| -------------------------- | -------------------------------------------------------- | ----------------------- |
+| **Summarization**          | Generates a concise summary                              | `enrich_summary`        |
+| **Entity Extraction**      | Extracts people, tools, projects, etc.                   | `enrich_entities`       |
+| **Relationship Detection** | Detects typed relationships between entities             | `enrich_relationships`  |
+| **Classification**         | Maps content to one of 12 memory types + free-form label | `enrich_classification` |
 
 ### Enrichment Modes
 
-| Mode | LLM Calls | What It Produces |
-|------|-----------|-----------------|
+| Mode               | LLM Calls    | What It Produces                                 |
+| ------------------ | ------------ | ------------------------------------------------ |
 | **full** (default) | All 4 stages | Summary, entities, relationships, classification |
-| **light** | 1 stage only | Summary + key points (minimal cost) |
+| **light**          | 1 stage only | Summary + key points (minimal cost)              |
 
 Set `enrich_mode` and the stage flags in `plugin_config.json`. They also apply when `MUNINN_ENRICH_URL` sets the provider. The startup log lists the enabled stages. Light mode permits only summarization. An explicit `false` disables a stage even in light mode. Relationship detection requires entity extraction in the same run. The pipeline skips stages when the caller already supplied their data.
 
@@ -519,12 +545,14 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
 ## Clustering
 
 ### Architecture: Cortex/Lobe Model
+
 - **Cortex** — leader node, handles writes, runs cognitive workers
 - **Lobe** — follower node, handles reads, streams WAL from Cortex
 - **Sentinel** — monitors cluster health
 - **Observer** — read-only node
 
 ### Capabilities
+
 - Leader election with quorum
 - WAL streaming replication (MOL — MuninnDB Operation Log)
 - Automatic failover (`POST /api/admin/cluster/failover`)
@@ -534,6 +562,7 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
 - Cognitive effect forwarding (Lobe → Cortex)
 
 ### Cluster Admin Endpoints
+
 - Enable/disable cluster mode
 - Add/remove nodes
 - Test node connectivity
@@ -546,11 +575,13 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
 ## Storage Engine
 
 ### Pebble (LSM key-value store)
+
 - RocksDB-compatible, written in Go (by CockroachDB)
 - L1 in-memory cache for hot engrams (LRU, vault-scoped)
 - Batch iterator optimization for multi-get (sorted forward seeks)
 
 ### ERF v2 (Engram Record Format)
+
 - Binary format with separate key prefixes:
   - `0x01` — content key
   - `0x02` — metadata key (100-byte fixed, for fast reads without content)
@@ -558,11 +589,13 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
   - `0x19` — TypeLabel tagged extension field (free-form memory type label)
 
 ### WAL/MOL (Write-Ahead Log)
+
 - MuninnDB Operation Log for crash recovery
 - Numerical sequence sorting for correct replay order
 - Used for replication streaming in cluster mode
 
 ### Indexes
+
 - **HNSW** — per-vault vector similarity index (Hierarchical Navigable Small World graph)
 - **BM25 FTS** — full-text search with TF-IDF scoring
 - **Adjacency graph** — in-memory association graph for Hebbian lookups
@@ -572,6 +605,7 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
 ## Plugin System
 
 ### Embedding Plugins (8 providers)
+
 - **Local** (bundled, default) — offline, no API key, no setup required
 - **Ollama** — self-hosted LLM embedding
 - **OpenAI** — OpenAI embedding API
@@ -583,6 +617,7 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
 - Supports 384, 768, 1536 dimensions
 
 ### Enrichment Plugins
+
 - **Ollama** — self-hosted LLM enrichment
 - **OpenAI** — OpenAI enrichment
 - **Anthropic** — Claude-based enrichment
