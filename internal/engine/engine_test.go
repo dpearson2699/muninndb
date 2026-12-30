@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
@@ -1068,6 +1069,31 @@ func TestEngineStopFlushesCoherence(t *testing.T) {
 	require.True(t, found)
 	require.Equal(t, int64(1), data[0])
 	require.False(t, eng.VaultNameExists("unregistered"))
+}
+
+func TestStopFlushesCoherenceAfterVaultJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		eng, store, cleanup := testEnvWithStore(t)
+		defer cleanup()
+		_, err := eng.Write(t.Context(), writeReq("kiln", "maintenance", "Replace belt annually."))
+		require.NoError(t, err)
+		eng.WaitWriteTimeIdle()
+		ws, release, err := eng.vaults.BeginReset("kiln")
+		require.NoError(t, err)
+		finish := make(chan struct{})
+		require.True(t, eng.spawnJob(func() {
+			<-finish
+			release()
+		}))
+		go eng.Stop()
+		synctest.Wait()
+		close(finish)
+		eng.Stop()
+		data, found, err := store.ReadCoherence(ws)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, int64(1), data[0])
+	})
 }
 
 type coherenceFlushStore struct {

@@ -720,15 +720,6 @@ func (e *Engine) Stop() {
 		if e.activation != nil {
 			e.activation.Close()
 		}
-		// Fix 5: Stop coherence flush goroutine and wait for final flush.
-		if e.coherenceFlushStop != nil {
-			close(e.coherenceFlushStop)
-			select {
-			case <-e.coherenceFlushDone:
-			case <-time.After(5 * time.Second):
-				slog.Warn("engine: coherence flush worker did not exit within 5s")
-			}
-		}
 		// Drain synchronous vault-operation setup paths before waiting on jobWG or
 		// closing the job manager. These entrypoints can still create/fail jobs and
 		// touch Pebble while Stop() is in progress.
@@ -750,6 +741,15 @@ func (e *Engine) Stop() {
 		case <-jobDone:
 		case <-time.After(30 * time.Second):
 			slog.Warn("engine: job goroutines did not drain within 30s")
+		}
+
+		if e.coherenceFlushStop != nil {
+			close(e.coherenceFlushStop)
+			select {
+			case <-e.coherenceFlushDone:
+			case <-time.After(5 * time.Second):
+				slog.Warn("engine: coherence flush worker did not exit within 5s")
+			}
 		}
 
 		// Stop the vault job GC goroutine.
