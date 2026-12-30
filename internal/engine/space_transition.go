@@ -207,18 +207,9 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 			if err := s.repairRollback(ctx, b); err != nil {
 				return err
 			}
-		} else if b.State().Enumerated && b.Total > 0 {
-			if err := s.backfill(ctx, b, nil); err != nil {
-				return err
-			}
-			if s.vault(ws).revision.Load() != b.revision {
-				return spaces.ErrNotReady
-			}
-			b.resetEnumeration()
-			if err := s.save(ctx, b); err != nil {
-				return err
-			}
-			s.refreshEmbeddingFlags(ctx, b)
+			s.notify()
+		} else if b.needsCompletion() {
+			return s.finishBackfill(ctx, b, nil)
 		}
 		s.schedule(name, ws, b.spaceManifest)
 		return nil
@@ -261,17 +252,25 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 	if err := s.checkpoint(ctx, b, nil); err != nil {
 		return err
 	}
+	return s.finishBackfill(ctx, b, job)
+}
+
+func (s *semanticEngine) finishBackfill(ctx context.Context, b *spaceBatch, job *vaultjob.Job) error {
 	for {
-		if err := s.backfill(ctx, b, job); err != nil {
-			return err
+		err := s.backfill(ctx, b, job)
+		if err == nil && b.State().Active != b.State().Desired {
+			err = s.activate(ctx, b, false)
+			if errors.Is(err, spaces.ErrNotReady) || errors.Is(err, auth.ErrVaultBusy) {
+				err = errStaleSpaceScan
+			}
 		}
-		err := s.activate(ctx, b, false)
 		if err == nil {
-			s.activated(b)
-			s.refreshEmbeddingFlags(ctx, b)
-			return nil
+			err = s.refreshEmbeddingFlags(ctx, b)
 		}
-		if !errors.Is(err, spaces.ErrNotReady) && !errors.Is(err, auth.ErrVaultBusy) {
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errStaleSpaceScan) {
 			return err
 		}
 		select {
@@ -280,20 +279,39 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	b.resetEnumeration()
+	if err := s.save(ctx, b); err != nil {
+		return err
+	}
+	s.activated(b)
+	return nil
 }
 
-func (s *semanticEngine) refreshEmbeddingFlags(ctx context.Context, b *spaceBatch) {
+func (s *semanticEngine) refreshEmbeddingFlags(ctx context.Context, b *spaceBatch) error {
+	v := s.vault(b.ws)
 	for _, id := range b.ids {
-		if ctx.Err() != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if v.revision.Load() != b.revision {
+			return errStaleSpaceScan
 		}
 		eng := b.rows[id]
-		if len(eng.Embedding) == 0 {
-			if err := s.engine.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, storage.EnrichmentInputHash(eng)); err != nil && !errors.Is(err, storage.ErrSupersededDeleted) {
-				slog.Warn("refresh embedding flag", "error", err)
-			}
+		flags, err := s.engine.store.GetDigestFlags(ctx, b.ws, eng.ID)
+		if err != nil {
+			return err
+		}
+		if flags&plugin.DigestEmbed != 0 {
+			continue
+		}
+		if err := s.engine.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, storage.EnrichmentInputHash(eng)); err != nil && !errors.Is(err, storage.ErrSupersededDeleted) {
+			return err
 		}
 	}
+	if v.revision.Load() != b.revision {
+		return errStaleSpaceScan
+	}
+	return ctx.Err()
 }
 
 func (b *spaceBatch) resetEnumeration() {
@@ -314,13 +332,16 @@ func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vault
 	clear(b.jobs)
 	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) || b.Specs[state.Active.ID] == spaces.EmbeddedSpec(state.Active.Dim) {
 		for _, id := range b.ids {
-			current, err := s.currentVector(b, id)
-			if err != nil {
-				return err
+			row := b.rows[id]
+			if !row.CallerVector || len(row.Embedding) != state.Desired.Dim {
+				continue
 			}
-			if current.Origin == spaces.Caller && len(current.Values) == state.Desired.Dim {
-				b.PutVector(state.Desired.ID, id, current)
+			if target, ok := b.Vector(state.Desired.ID, id); ok && target.Origin == spaces.Caller && slices.Equal(target.Values, row.Embedding) {
+				continue
 			}
+			rev, _ := b.SearchableRevision(id)
+			b.PutVector(state.Desired.ID, id, spaces.Vector{Origin: spaces.Caller, InputRev: rev, Values: row.Embedding})
+			b.callers = append(b.callers, id)
 		}
 	}
 	for !b.State().Enumerated {
@@ -337,14 +358,23 @@ func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vault
 		job.SetTotals(int64(b.Total), 0)
 		job.CopyCurrent.Store(int64(b.Completed))
 	}
-	if err := s.checkpoint(ctx, b, nil); err != nil {
-		return err
-	}
 	var pending []string
 	for _, id := range b.ids {
-		if _, ok := b.jobs[id]; ok {
-			pending = append(pending, id)
+		obligation, ok := b.jobs[id]
+		if !ok {
+			continue
 		}
+		if obligation.AwaitCaller {
+			vector, _ := b.Vector(state.Desired.ID, id)
+			if err := spaces.ValidateVector(state.Desired.Dim, vector.Values); err != nil {
+				return fmt.Errorf("invalid caller embedding: %w", err)
+			}
+			return errStaleSpaceScan
+		}
+		pending = append(pending, id)
+	}
+	if err := s.checkpoint(ctx, b, b.callers); err != nil {
+		return err
 	}
 	profile := calibration.Profile{SpaceID: b.Configured[state.Desired.ID], Dim: state.Desired.Dim}
 	gen := s.generation()
@@ -419,23 +449,20 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 	if v.revision.Load() != b.revision {
 		return spaces.ErrNotReady
 	}
-	if err := s.stageSwitch(ctx, b, target); err != nil {
-		return err
-	}
 	if rollback {
 		if err := s.transitions.Rollback(b); err != nil {
 			return err
 		}
 		b.RolledBackFrom = b.Configured[state.Active.ID]
 		b.RepairMissing = len(vectors) != len(b.ids)
+		b.resetEnumeration()
 	} else {
 		b.RepairMissing = false
 		if err := s.transitions.Cutover(b, proof); err != nil {
 			return err
 		}
 	}
-	b.resetEnumeration()
-	v.revision.Add(1)
+	b.revision = v.revision.Add(1)
 	b.SampleRev = max(b.SampleRev, v.sampleRev.Load()) + 1
 	v.sampleRev.Store(b.SampleRev)
 	if e.hnswRegistry != nil {
@@ -524,7 +551,7 @@ func SpaceEmbeddingStore(e *Engine, base plugin.PluginStore) plugin.PluginStore 
 func (a *embeddingStore) allowed(ws [8]byte) bool {
 	m, err := a.s.manifest(ws)
 	spec, _, configErr := a.s.configured()
-	return err == nil && configErr == nil && m.matches(spec)
+	return err == nil && configErr == nil && m.matches(spec) && m.State.Active == m.State.Desired && !m.needsCompletion() && !m.RepairMissing
 }
 
 type spaceIterator struct {

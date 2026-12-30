@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"time"
 
 	rt "github.com/scrypster/muninndb/internal/runtime"
@@ -162,8 +163,11 @@ func (s *Store) CallerEmbedding(ws [8]byte, k id) (bool, error) {
 
 func legacyCallerSpaces(v v2.View, target codec.SpaceSpec) ([][32]byte, error) {
 	ptr, _, err := v.ActiveSpacePtr()
-	if err != nil || ptr.HasServing || ptr.DesiredSpaceID != target.SpaceID() {
+	if err != nil || ptr.HasPrevious || ptr.DesiredSpaceID != target.SpaceID() {
 		return nil, err
+	}
+	if ptr.HasServing && ptr.ServingSpaceID != ptr.DesiredSpaceID {
+		return nil, nil
 	}
 	var legacy [][32]byte
 	for _, model := range []string{"FloatVector", "AffineVector", "InlineVector", "SpaceVector"} {
@@ -180,7 +184,7 @@ func legacyCallerSpaces(v v2.View, target codec.SpaceSpec) ([][32]byte, error) {
 	return legacy, nil
 }
 
-func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSpec, visit func(string, spaces.Vector)) error {
+func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSpec, visit func(string, spaces.Vector, bool)) error {
 	row, err := rt.StorageSpec(spec)
 	if err != nil {
 		return err
@@ -207,6 +211,7 @@ func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSp
 		if err != nil {
 			return err
 		}
+		inTarget := ok
 		if !ok {
 			for _, key := range legacy {
 				caller, found, err := vectorFor(v, k, key)
@@ -233,7 +238,7 @@ func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSp
 		} else if vec.Origin == codec.VectorOriginLegacyUnattributed {
 			origin = spaces.LegacyUnattributed
 		}
-		visit(k.String(), spaces.Vector{Values: vec.ToFloat32(), Origin: origin, InputRev: binary.BigEndian.Uint64(hash[:])})
+		visit(k.String(), spaces.Vector{Values: vec.ToFloat32(), Origin: origin, InputRev: binary.BigEndian.Uint64(hash[:])}, inTarget)
 	}
 	return nil
 }
@@ -276,6 +281,9 @@ func (s *Store) StageVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceS
 			return err
 		}
 		if _, err = s.SubmitPinned(ctx, v.Stamp(), cmd); err != nil {
+			if errors.Is(err, v2.ErrNotFound) || errors.Is(err, v2.ErrConflict) || errors.Is(err, v2.ErrCallerVectorProtected) {
+				return spaces.ErrNotReady
+			}
 			return err
 		}
 	}
@@ -330,6 +338,9 @@ func (s *Store) WriteCalibration(ctx context.Context, ws [8]byte, sid spaces.Spa
 func prepareServing(ptr codec.ActiveSpacePtr, width int) ([32]byte, []v2.Prepared, error) {
 	if ptr.HasServing {
 		return ptr.ServingSpaceID, nil, nil
+	}
+	if ptr.HasDesired {
+		return ptr.DesiredSpaceID, nil, nil
 	}
 	if width <= 0 || width > 65535 {
 		return [32]byte{}, nil, codec.ErrInvalidVector
