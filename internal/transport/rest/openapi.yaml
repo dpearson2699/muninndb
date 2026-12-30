@@ -1474,6 +1474,7 @@ components:
 
     ConsolidateRequest:
       type: object
+      additionalProperties: false
       required: [ids, merged_content]
       properties:
         vault:
@@ -1481,12 +1482,15 @@ components:
           default: "default"
         ids:
           type: array
+          description: "Supply distinct nonzero ULIDs. Uppercase and lowercase spellings identify the same memory."
           items:
             type: string
           minItems: 2
           maxItems: 50
+          uniqueItems: true
         merged_content:
           type: string
+          description: "The merged content must contain at least one non-whitespace character."
 
     ConsolidateResponse:
       type: object
@@ -3575,6 +3579,7 @@ paths:
     post:
       tags: [cognitive]
       summary: "Merge multiple engrams into a single canonical engram, superseding the sources."
+      description: "Send one JSON object. A malformed request leaves all sources unchanged. A successful merge can include warnings for stale sources that were skipped."
       security:
         - BearerAuth: []
       requestBody:
@@ -3596,8 +3601,16 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "421":
           $ref: "#/components/responses/NotCortex"
+        "422":
+          description: "An ID is invalid or repeated, or the merged content is blank. Nothing was written."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/InternalServerError"
 

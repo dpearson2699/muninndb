@@ -2133,9 +2133,9 @@ func (s *Server) handleResolveFork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConsolidateEngrams(w http.ResponseWriter, r *http.Request) {
-	var body ConsolidateRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
+	body, err := decodeRequest[ConsolidateRequest](r.Body)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return
 	}
 	if len(body.IDs) < 2 {
@@ -2156,6 +2156,10 @@ func (s *Server) handleConsolidateEngrams(w http.ResponseWriter, r *http.Request
 		return
 	}
 	resp, err := s.engine.Consolidate(r.Context(), vault, body.IDs, body.MergedContent)
+	if errors.Is(err, storage.ErrAssocRelTypeCollision) {
+		s.sendAppError(r, w, err)
+		return
+	}
 	if err != nil {
 		s.sendEngramWriteError(r, w, err)
 		return

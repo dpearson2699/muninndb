@@ -216,6 +216,9 @@ func (a *mcpEngineAdapter) ResolveFork(ctx context.Context, req *mbp.ResolveFork
 
 func (a *mcpEngineAdapter) Consolidate(ctx context.Context, vault string, ids []string, merged string) (*ConsolidateResult, error) {
 	res, err := a.eng.Consolidate(ctx, vault, ids, merged)
+	if errors.Is(err, engine.ErrInvalidRequest) && !errors.Is(err, storage.ErrAssocRelTypeCollision) {
+		return nil, app.WrapError(app.CodeInvalidArgument, err.Error(), err)
+	}
 	if err != nil {
 		return nil, err
 	}
