@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
@@ -13,13 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func dreamCLI(dir string, args ...string) (stdout, stderr string, code int) {
+func dreamCLI(args ...string) (stdout, stderr string, code int) {
 	oldExit := osExit
 	defer func() { osExit = oldExit }()
 	osExit = func(c int) { code = c }
 	stderr = captureStderr(func() {
 		stdout = captureStdout(func() {
-			runDream(append([]string{"--data-dir", dir}, args...))
+			runDream(args)
 		})
 	})
 	return
@@ -32,12 +33,14 @@ func TestDreamRejectsAmbiguousArgumentsBeforeOpen(t *testing.T) {
 		{"--scope="},
 		{"--scope", " "},
 		{"--scope", "--dry-run"},
+		{"-scope", "-force"},
 		{"--data-dir", "--dry-run"},
+		{"-data-dir", "-scope=chosen"},
 		{"--data-dir", " "},
 	} {
 		dir := filepath.Join(t.TempDir(), "missing")
-		_, stderr, code := dreamCLI(dir, args...)
-		if code == 0 || stderr == "" {
+		_, stderr, code := dreamCLI(append([]string{"--data-dir", dir}, args...)...)
+		if code != 2 || stderr == "" {
 			t.Errorf("expected a usage error for %q, got exit %d, stderr %q", args, code, stderr)
 		}
 		assert.NoDirExists(t, dir, "arguments %q", args)
@@ -49,7 +52,7 @@ func TestDreamRejectsAmbiguousArgumentsBeforeOpen(t *testing.T) {
 
 func TestDreamPreviewRequiresExistingV2(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "missing")
-	_, _, code := dreamCLI(dir, "--dry-run")
+	_, _, code := dreamCLI("--data-dir", dir, "--dry-run")
 	assert.NoDirExists(t, dir)
 	require.NotZero(t, code)
 }
@@ -60,29 +63,44 @@ func TestDreamPreviewDoesNotMigrateLegacy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, legacy.Close())
 	before := dreamFiles(t, dir)
-	_, _, code := dreamCLI(dir, "--dry-run")
+	_, _, code := dreamCLI("--data-dir", dir, "--dry-run")
 	require.Equal(t, before, dreamFiles(t, dir))
 	require.NotZero(t, code)
 }
 
 func TestDreamScopedPreviewLeavesDatabaseUnchanged(t *testing.T) {
-	dir := t.TempDir()
+	t.Chdir(t.TempDir())
+	dir := "-db"
 	db, err := muninn.Open(dir)
 	require.NoError(t, err)
-	for _, vault := range []string{"chosen", "other"} {
+	for _, vault := range []string{"chosen", "other", "-notes"} {
 		_, err := db.Remember(t.Context(), vault, "orchard", "The orchard opens in May.")
 		require.NoError(t, err)
 	}
 	require.NoError(t, db.Close())
 
 	before := dreamFiles(t, dir)
-	stdout, stderr, code := dreamCLI(dir, "--scope", "chosen", "--dry-run")
-	require.Zero(t, code, stderr)
-	require.Contains(t, stdout, "[DRY RUN]")
-	require.Contains(t, stdout, "chosen")
-	require.Contains(t, stdout, "scanned 1 engrams")
-	require.NotContains(t, stdout, "other")
-	require.Equal(t, before, dreamFiles(t, dir))
+	for _, tc := range []struct {
+		args  []string
+		vault string
+		want  string
+	}{
+		{[]string{"--data-dir", "./-db", "--scope", "chosen"}, "chosen", "scanned 1 engrams"},
+		{[]string{"--data-dir", "./-db", "--scope=-notes"}, "-notes", "scanned 1 engrams"},
+		{[]string{"--data-dir", "./-db", "--scope", "legal:archive"}, "legal:archive", "0 engrams (protected, skipped)"},
+		{[]string{"--data-dir", "./-db", "--scope", "legal/docs"}, "legal/docs", "0 engrams (protected, skipped)"},
+		{[]string{"--data-dir=-db", "--scope=chosen"}, "chosen", "scanned 1 engrams"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			stdout, stderr, code := dreamCLI(append(tc.args, "--dry-run")...)
+			require.Zero(t, code, stderr)
+			require.Contains(t, stdout, "[DRY RUN]")
+			require.Contains(t, stdout, tc.vault)
+			require.Contains(t, stdout, tc.want)
+			require.NotContains(t, stdout, "other")
+			require.Equal(t, before, dreamFiles(t, dir))
+		})
+	}
 }
 
 func TestDreamReportsVaultFailureAndReleasesLock(t *testing.T) {
@@ -107,7 +125,7 @@ func TestDreamReportsVaultFailureAndReleasesLock(t *testing.T) {
 	require.NoError(t, raw.Close())
 
 	for _, args := range [][]string{{"--dry-run"}, {}} {
-		stdout, stderr, code := dreamCLI(dir, args...)
+		stdout, stderr, code := dreamCLI(append([]string{"--data-dir", dir}, args...)...)
 		require.NotZero(t, code)
 		require.Contains(t, stderr, "chosen")
 		require.Contains(t, stderr, "phase0_orient")
