@@ -79,7 +79,7 @@ func transferEngram(v v2.View, key id) (*storage.Engram, *codec.HeaderV2, error)
 		return nil, nil, v2.ErrNotFound
 	}
 	if e.DedupMode == storage.DedupByContent {
-		from, present, err := v.Memories().ContentValidFrom(h)
+		from, present, err := v.Memories().ContentValidFrom(h, e.Content)
 		if err != nil {
 			return nil, nil, err
 		}

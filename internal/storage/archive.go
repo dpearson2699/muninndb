@@ -16,7 +16,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
@@ -372,12 +371,9 @@ func ReadVaultArchive(ctx context.Context, ws [8]byte, opts ImportOpts, r io.Rea
 	return a.manifest, space, err
 }
 func DecodeArchiveEngram(key ULID, raw []byte) (*Engram, error) {
-	e, err := erf.DecodeAt(key, raw)
+	e, err := erf.DecodeForImportAt(key, raw)
 	if err != nil {
 		return nil, err
-	}
-	if binary.BigEndian.Uint64(raw[erf.OffsetValidFrom:]) == 0 {
-		e.ValidFrom = time.Time{}
 	}
 	return fromERFEngram(e), nil
 }

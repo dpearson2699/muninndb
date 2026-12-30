@@ -59,7 +59,11 @@ func (s *Session) StorageOptions(clock policy.Clock) (storage.Options, error) {
 	if err := db.Close(); err != nil {
 		return storage.Options{}, err
 	}
-	return storage.Options{DatasetID: root.ActiveDataset, HistoryID: root.HistoryID, FS: vfs.Default, Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock}, nil
+	return storage.Options{
+		DatasetID: root.ActiveDataset, HistoryID: root.HistoryID, FS: vfs.Default,
+		Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock,
+		OpenImportedValidity: s.guard.openImportedValidity,
+	}, nil
 }
 
 type cutover struct {
@@ -153,6 +157,7 @@ func OpenReadOnly(dir string, clock policy.Clock) (*ReadOnlyStore, error) {
 	}
 	store, err := storage.Open(storage.Options{
 		Path: g.target.path, Lock: g.target.lock, Clock: clock, ReadOnly: true,
+		OpenImportedValidity: g.openImportedValidity,
 	})
 	if err != nil {
 		return nil, errors.Join(err, g.close())

@@ -237,7 +237,7 @@ type MemoryReader interface {
 	ScanBodies(func([16]byte, string) (bool, error)) error
 	ScanCapacityHeaders(ctx context.Context, visit func(*codec.HeaderV2)) error
 	CreatedBefore(ctx context.Context, cutoffNs int64, limit int) ([][16]byte, error)
-	ContentValidFrom(h *codec.HeaderV2) (int64, bool, error)
+	ContentValidFrom(h *codec.HeaderV2, content string) (int64, bool, error)
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)
@@ -322,6 +322,11 @@ type EntityReader interface {
 
 type GrantVerifier func(g policy.Grant, nowNs int64) error
 
+type ImportedValidity interface {
+	OmittedStart(stamp Stamp, h *codec.HeaderV2, content string) (bool, error)
+	Close() error
+}
+
 type Options struct {
 	MustExist             bool
 	ReadOnly              bool
@@ -343,6 +348,7 @@ type Options struct {
 	GroupCommitMaxBytes   int64
 	BodyCacheCapacity     int
 	GrantVerifier         GrantVerifier
+	OpenImportedValidity  func(datasetID [16]byte) (ImportedValidity, error)
 }
 
 type PriorityClass uint8

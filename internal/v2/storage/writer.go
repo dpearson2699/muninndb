@@ -62,6 +62,7 @@ type Store struct {
 	bodyCache       *bodyCache
 	queue           *admissionQueue
 
+	importedValidity ImportedValidity
 	pubMu            sync.Mutex
 	currentRoot      *snapshotRoot
 	activeRoots      int64
@@ -257,6 +258,13 @@ func Open(opts Options) (*Store, error) {
 		return nil, s.fencedError()
 	}
 
+	if opts.OpenImportedValidity != nil {
+		s.importedValidity, err = opts.OpenImportedValidity(rootRec.ActiveDataset)
+		if err != nil {
+			writerCancel()
+			return nil, errors.Join(err, snap.Close(), db.Close())
+		}
+	}
 	if opts.ReadOnly {
 		s.queue.Close()
 		close(s.writerDone)
@@ -297,12 +305,18 @@ func (s *Store) Close() error {
 		return s.closeSnapshotAndRelease(shouldCloseSnap)
 	}
 	if shouldCloseDB {
-		err := s.db.Close()
-		s.dbCloseErr = err
-		close(s.dbClosedCh)
-		return err
+		return s.closeDB()
 	}
 	return nil
+}
+
+func (s *Store) closeDB() error {
+	s.dbCloseErr = s.db.Close()
+	if s.importedValidity != nil {
+		s.dbCloseErr = errors.Join(s.dbCloseErr, s.importedValidity.Close())
+	}
+	close(s.dbClosedCh)
+	return s.dbCloseErr
 }
 
 func (s *Store) WaitDBClosed(ctx context.Context) error {
@@ -3187,10 +3201,7 @@ func (s *Store) closeSnapshotAndRelease(snap *pebble.Snapshot) error {
 	}
 	s.pubMu.Unlock()
 	if shouldCloseDB {
-		err := s.db.Close()
-		s.dbCloseErr = err
-		close(s.dbClosedCh)
-		return err
+		return s.closeDB()
 	}
 	return nil
 }

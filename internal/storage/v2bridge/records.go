@@ -264,7 +264,7 @@ func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storag
 		if !ok || !v2.EligibleContentOwner(h, now.UnixNano()) {
 			return false, nil
 		}
-		from, hasFrom, err := v.Memories().ContentValidFrom(h)
+		from, hasFrom, err := v.Memories().ContentValidFrom(h, body)
 		if err != nil {
 			return false, err
 		}

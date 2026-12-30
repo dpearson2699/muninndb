@@ -31,11 +31,18 @@ func CheckID(id [16]byte, data []byte) error {
 	return nil
 }
 
-func DecodeAt(id [16]byte, data []byte) (*Engram, error) {
+func DecodeForImportAt(id [16]byte, data []byte) (*Engram, error) {
 	if err := CheckID(id, data); err != nil {
 		return nil, err
 	}
-	return Decode(data)
+	e, err := Decode(data)
+	if err != nil {
+		return nil, err
+	}
+	if binary.BigEndian.Uint64(data[OffsetValidFrom:]) == 0 {
+		e.ValidFrom = time.Time{}
+	}
+	return e, nil
 }
 
 func CheckHeader(data []byte) error {

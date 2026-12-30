@@ -219,8 +219,17 @@ func EligibleContentOwner(h *codec.HeaderV2, nowNs int64) bool {
 	return h.Ownership == codec.OwnershipContent && !h.State.IsRetired() && !h.IsExpired(nowNs)
 }
 
-func (m *viewMemories) ContentValidFrom(h *codec.HeaderV2) (int64, bool, error) {
-	return contentValidFrom(h, m.firstProvenance)
+func (m *viewMemories) ContentValidFrom(h *codec.HeaderV2, content string) (int64, bool, error) {
+	from, present, err := contentValidFrom(h, m.firstProvenance)
+	source := m.store.importedValidity
+	if err != nil || source == nil || !present || !h.HasCreatedAt() || from != h.CreatedAtNs {
+		return from, present, err
+	}
+	omitted, err := source.OmittedStart((*pinnedView)(m).Stamp(), h, content)
+	if err != nil || omitted {
+		return 0, false, err
+	}
+	return from, present, nil
 }
 
 func contentValidFrom(h *codec.HeaderV2, first func([16]byte) (codec.ProvenanceRecord, error)) (int64, bool, error) {
