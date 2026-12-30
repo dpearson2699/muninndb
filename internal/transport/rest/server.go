@@ -2156,12 +2156,12 @@ func (s *Server) handleConsolidateEngrams(w http.ResponseWriter, r *http.Request
 		return
 	}
 	resp, err := s.engine.Consolidate(r.Context(), vault, body.IDs, body.MergedContent)
-	if errors.Is(err, storage.ErrAssocRelTypeCollision) {
-		s.sendAppError(r, w, err)
-		return
-	}
 	if err != nil {
-		s.sendEngramWriteError(r, w, err)
+		if conflict := app.ConsolidationConflict(err); conflict != nil {
+			s.sendAppError(r, w, conflict)
+		} else {
+			s.sendEngramWriteError(r, w, err)
+		}
 		return
 	}
 	s.sendJSON(w, http.StatusOK, resp)

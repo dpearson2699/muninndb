@@ -216,10 +216,16 @@ func (a *mcpEngineAdapter) ResolveFork(ctx context.Context, req *mbp.ResolveFork
 
 func (a *mcpEngineAdapter) Consolidate(ctx context.Context, vault string, ids []string, merged string) (*ConsolidateResult, error) {
 	res, err := a.eng.Consolidate(ctx, vault, ids, merged)
-	if errors.Is(err, engine.ErrInvalidRequest) && !errors.Is(err, storage.ErrAssocRelTypeCollision) {
-		return nil, app.WrapError(app.CodeInvalidArgument, err.Error(), err)
-	}
 	if err != nil {
+		if conflict := app.ConsolidationConflict(err); conflict != nil {
+			return nil, conflict
+		}
+		switch {
+		case errors.Is(err, engine.ErrInvalidID), errors.Is(err, engine.ErrInvalidRequest):
+			return nil, app.WrapError(app.CodeInvalidArgument, err.Error(), err)
+		case errors.Is(err, engine.ErrEvolveTargetSuperseded), errors.Is(err, engine.ErrEngramSoftDeleted), errors.Is(err, engine.ErrEngramArchived):
+			return nil, app.Conflict("No sources to replace. Select current memories and retry.", err)
+		}
 		return nil, err
 	}
 	return &ConsolidateResult{ID: res.MergedID.String(), Archived: res.Archived, Warnings: res.Warnings}, nil
