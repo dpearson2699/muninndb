@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"time"
 )
@@ -122,10 +121,11 @@ func (s *Scheduler) run(ctx context.Context) {
 	}
 }
 
+const scheduledBackupLayout = "backup-20060102-150405"
+
 func (s *Scheduler) runOnce() {
 	start := time.Now()
-	ts := start.UTC().Format("20060102-150405")
-	destDir := filepath.Join(s.cfg.BackupDir, "backup-"+ts)
+	destDir := filepath.Join(s.cfg.BackupDir, start.UTC().Format(scheduledBackupLayout))
 
 	slog.Info("backup: scheduled backup starting", "dest", destDir)
 
@@ -211,14 +211,14 @@ func (s *Scheduler) pruneOldBackups() int {
 
 	var dirs []string
 	for _, e := range entries {
-		if e.IsDir() {
-			dirs = append(dirs, e.Name())
+		name := e.Name()
+		if !e.IsDir() || len(name) != len(scheduledBackupLayout) {
+			continue
+		}
+		if _, err := time.Parse(scheduledBackupLayout, name); err == nil {
+			dirs = append(dirs, name)
 		}
 	}
-
-	// Sort ascending by name — timestamps in "backup-YYYYMMDD-HHMMSS" format
-	// sort correctly lexicographically so oldest comes first.
-	sort.Strings(dirs)
 
 	pruned := 0
 	excess := len(dirs) - s.cfg.Retain

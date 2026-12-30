@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -165,16 +164,16 @@ func TestRunOnce_ExistingDestinationSurvivesCheckpointFailure(t *testing.T) {
 	requireReadableBackup(t, previous)
 }
 
-// TestPruneOldBackups_KeepsRetainCount creates 7 backup directories, sets
-// retain=3, runs runOnce (which adds an 8th), and verifies only 3 remain.
 func TestPruneOldBackups_KeepsRetainCount(t *testing.T) {
 	dir := t.TempDir()
 	stub := newCheckpointer(t)
 
 	const retain = 3
 
-	// Pre-create 7 backup dirs with ascending timestamps so pruning removes
-	// the oldest ones first.
+	unrelated := []string{"archive", "backup-20240231-120000", "backup-20240101-120000.5", "notes"}
+	for _, name := range unrelated {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0700))
+	}
 	for i := 0; i < 7; i++ {
 		ts := time.Date(2024, 1, i+1, 12, 0, 0, 0, time.UTC)
 		name := fmt.Sprintf("backup-%s", ts.Format("20060102-150405"))
@@ -192,22 +191,15 @@ func TestPruneOldBackups_KeepsRetainCount(t *testing.T) {
 
 	sched.runOnce()
 
+	status := sched.GetStatus()
+	require.True(t, status.LastRunOK, status.LastError)
+	require.Equal(t, 5, status.PrunedCount)
+	for _, name := range unrelated {
+		require.DirExists(t, filepath.Join(dir, name))
+	}
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read backup dir: %v", err)
-	}
-
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names)
-
-	if len(names) != retain {
-		t.Fatalf("expected %d backup dirs after prune, got %d: %v", retain, len(names), names)
-	}
+	require.NoError(t, err)
+	require.Len(t, entries, retain+len(unrelated))
 }
 
 // TestGetStatus_ReflectsLastRun verifies that after runOnce completes the
