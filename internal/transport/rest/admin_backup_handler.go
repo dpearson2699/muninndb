@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/backup"
 )
 
@@ -41,16 +40,15 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := os.Stat(req.OutputDir); err == nil {
-		s.sendError(r, w, http.StatusConflict, ErrVaultForbidden,
-			fmt.Sprintf("output directory %q already exists", req.OutputDir))
-		return
-	}
-
 	start := time.Now()
 	slog.Info("backup: starting online backup", "output", req.OutputDir)
 
-	if err := os.MkdirAll(req.OutputDir, 0700); err != nil {
+	if err := backup.CreateOutputDir(req.OutputDir); err != nil {
+		if os.IsExist(err) {
+			s.sendError(r, w, http.StatusConflict, ErrVaultForbidden,
+				fmt.Sprintf("output directory %q already exists", req.OutputDir))
+			return
+		}
 		s.emitAuditErr(r, "backup.trigger", "system", "backup", err, nil)
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError,
 			"failed to create output directory: "+err.Error())
@@ -67,7 +65,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("backup: pebble checkpoint complete", "dir", checkpointDir)
 
-	if err := backupVerifyCheckpoint(checkpointDir); err != nil {
+	if err := backup.VerifyCheckpoint(checkpointDir); err != nil {
 		os.RemoveAll(req.OutputDir)
 		s.emitAuditErr(r, "backup.trigger", "system", "backup", err, nil)
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError,
@@ -143,32 +141,6 @@ func backupCopyDir(src, dst string) error {
 		}
 		return backupCopyFile(path, target)
 	})
-}
-
-// backupVerifyCheckpoint opens a Pebble checkpoint in read-only mode and scans
-// a few keys to confirm the data is not corrupted.
-func backupVerifyCheckpoint(checkpointDir string) error {
-	verifyDB, err := pebble.Open(checkpointDir, &pebble.Options{ReadOnly: true})
-	if err != nil {
-		return fmt.Errorf("open checkpoint: %w", err)
-	}
-	defer verifyDB.Close()
-
-	iter, err := verifyDB.NewIter(nil)
-	if err != nil {
-		return fmt.Errorf("create iterator: %w", err)
-	}
-	defer iter.Close()
-
-	const maxScan = 10
-	n := 0
-	for iter.First(); iter.Valid() && n < maxScan; iter.Next() {
-		n++
-	}
-	if err := iter.Error(); err != nil {
-		return fmt.Errorf("scan keys: %w", err)
-	}
-	return nil
 }
 
 func backupDirSize(dir string) int64 {

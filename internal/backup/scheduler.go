@@ -122,7 +122,6 @@ func (s *Scheduler) run(ctx context.Context) {
 	}
 }
 
-// runOnce performs a single backup cycle: checkpoint, aux file copy, prune.
 func (s *Scheduler) runOnce() {
 	start := time.Now()
 	ts := start.UTC().Format("20060102-150405")
@@ -130,7 +129,7 @@ func (s *Scheduler) runOnce() {
 
 	slog.Info("backup: scheduled backup starting", "dest", destDir)
 
-	if err := os.MkdirAll(destDir, 0700); err != nil {
+	if err := CreateOutputDir(destDir); err != nil {
 		s.recordError(start, fmt.Errorf("create backup dir: %w", err))
 		return
 	}
@@ -141,7 +140,12 @@ func (s *Scheduler) runOnce() {
 		s.recordError(start, fmt.Errorf("pebble checkpoint: %w", err))
 		return
 	}
-	slog.Info("backup: pebble checkpoint complete", "dir", checkpointDir)
+	if err := VerifyCheckpoint(checkpointDir); err != nil {
+		os.RemoveAll(destDir)
+		s.recordError(start, fmt.Errorf("backup verification failed: %w", err))
+		return
+	}
+	slog.Info("backup: pebble checkpoint verified", "dir", checkpointDir)
 
 	if s.cfg.DataDir != "" {
 		walSrc := filepath.Join(s.cfg.DataDir, "wal")
@@ -187,6 +191,7 @@ func (s *Scheduler) recordError(start time.Time, err error) {
 	s.mu.Lock()
 	s.lastRunAt = start
 	s.lastRunOK = false
+	s.prunedCount = 0
 	s.lastError = err.Error()
 	s.mu.Unlock()
 }

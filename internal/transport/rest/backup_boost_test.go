@@ -1,8 +1,5 @@
 package rest
 
-// backup_boost_test.go adds targeted tests for the backup handler and its
-// helper functions (backupCopyFile, backupCopyDir, backupVerifyCheckpoint).
-
 import (
 	"context"
 	"errors"

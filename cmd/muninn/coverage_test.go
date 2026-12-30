@@ -1207,15 +1207,6 @@ func TestIsTerminal(t *testing.T) {
 	_ = result // just verify it doesn't panic
 }
 
-// --- verifyCheckpoint ---
-
-func TestVerifyCheckpoint_NonexistentDir(t *testing.T) {
-	err := verifyCheckpoint("/nonexistent/checkpoint/dir")
-	if err == nil {
-		t.Error("expected error for nonexistent directory")
-	}
-}
-
 // --- doVaultRequestForce ---
 
 func TestDoVaultRequestForce_NoContent(t *testing.T) {
