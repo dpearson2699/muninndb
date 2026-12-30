@@ -151,6 +151,9 @@ func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int)
 	}
 	spec, id, err := s.configured()
 	if err != nil {
+		if size != 0 {
+			return nil, fmt.Errorf("%w: cannot verify configured embedding space: %w", spaces.ErrTransition, err)
+		}
 		return nil, nil
 	}
 	if size != 0 {
@@ -159,11 +162,24 @@ func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int)
 		}
 	}
 	if current.State.Epoch != 0 {
-		return nil, nil
+		if size == 0 {
+			return nil, nil
+		}
+		desired := current.State.Desired
+		if current.Configured[desired.ID] != id || desired.Dim != size {
+			return nil, fmt.Errorf("pending embedding space does not match configured model: %w", spaces.ErrTransition)
+		}
+		return &storage.InitialSpace{Native: (*storage.SpaceManifest)(&current)}, nil
 	}
 	stats, err := s.native.VaultStats(ctx, ws)
-	if err != nil || stats.Total != 0 {
+	if err != nil {
 		return nil, err
+	}
+	if stats.Total != 0 {
+		if size != 0 {
+			return nil, fmt.Errorf("awaiting first embedding space: %w", spaces.ErrTransition)
+		}
+		return nil, nil
 	}
 	if err := s.writable(ctx); err != nil {
 		return nil, err
@@ -304,7 +320,11 @@ func (s *semanticEngine) refreshEmbeddingFlags(ctx context.Context, b *spaceBatc
 		if flags&plugin.DigestEmbed != 0 {
 			continue
 		}
-		if err := s.engine.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, storage.EnrichmentInputHash(eng)); err != nil && !errors.Is(err, storage.ErrSupersededDeleted) {
+		err = s.engine.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, storage.EnrichmentInputHash(eng))
+		if errors.Is(err, storage.ErrEnrichmentConflict) {
+			return errStaleSpaceScan
+		}
+		if err != nil && !errors.Is(err, storage.ErrSupersededDeleted) {
 			return err
 		}
 	}

@@ -59,7 +59,7 @@ func (s *Store) pending(ctx context.Context, ws [8]byte, k id, exclude uint16) (
 }
 
 func (s *Store) isPending(e *storage.Engram, d digest, exclude uint16) bool {
-	if e.State == storage.StateSoftDeleted || e.State == storage.StateArchived || exclude&storage.DigestEnrichFlag != 0 && !storage.EnrichmentTargetLive(e, s.now()) {
+	if e.State == storage.StateSoftDeleted || e.State == storage.StateArchived || exclude&(storage.DigestEnrichFlag|embedFlag) != 0 && !storage.EnrichmentTargetLive(e, s.now()) {
 		return false
 	}
 	if d.flags&exclude&^enrichFailedFlag != 0 || d.failed&exclude&embedFlag != 0 {

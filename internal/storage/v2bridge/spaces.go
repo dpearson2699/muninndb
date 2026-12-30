@@ -166,8 +166,23 @@ func legacyCallerSpaces(v v2.View, target codec.SpaceSpec) ([][32]byte, error) {
 	if err != nil || ptr.HasPrevious || ptr.DesiredSpaceID != target.SpaceID() {
 		return nil, err
 	}
-	if ptr.HasServing && ptr.ServingSpaceID != ptr.DesiredSpaceID {
-		return nil, nil
+	if ptr.HasServing {
+		const (
+			firstServingEpoch       = 1
+			firstReplacementBuild   = firstServingEpoch + 1
+			firstReplacementCutover = firstReplacementBuild + 1
+			firstReclaimEpoch       = firstReplacementCutover + 1
+		)
+		if ptr.ServingSpaceID != ptr.DesiredSpaceID || ptr.Epoch >= firstReclaimEpoch {
+			return nil, nil
+		}
+		cursor, _, err := v.SpaceTransitionCursor(ptr.DesiredSpaceID)
+		if err != nil {
+			return nil, err
+		}
+		if !cursor.Enumerated || cursor.Progress == nil || cursor.Progress.RolledBackFrom != [32]byte{} {
+			return nil, nil
+		}
 	}
 	var legacy [][32]byte
 	for _, model := range []string{"FloatVector", "AffineVector", "InlineVector", "SpaceVector"} {
@@ -212,14 +227,14 @@ func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSp
 			return err
 		}
 		inTarget := ok
-		if !ok {
+		if !ok || vec.Origin != codec.VectorOriginCaller {
 			for _, key := range legacy {
 				caller, found, err := vectorFor(v, k, key)
 				if err != nil {
 					return err
 				}
 				if found && caller.Origin == codec.VectorOriginCaller {
-					vec, ok = caller, true
+					vec, ok, inTarget = caller, true, false
 					break
 				}
 			}
@@ -340,7 +355,7 @@ func prepareServing(ptr codec.ActiveSpacePtr, width int) ([32]byte, []v2.Prepare
 		return ptr.ServingSpaceID, nil, nil
 	}
 	if ptr.HasDesired {
-		return ptr.DesiredSpaceID, nil, nil
+		return [32]byte{}, nil, v2.ErrConflict
 	}
 	if width <= 0 || width > 65535 {
 		return [32]byte{}, nil, codec.ErrInvalidVector

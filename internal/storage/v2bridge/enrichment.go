@@ -171,9 +171,16 @@ func (s *Store) applyEnrichment(ctx context.Context, ws [8]byte, k id, b storage
 		}
 		return out, storage.ErrNotFound
 	}
+	embeddingOnly := !outcome && b.RequireLive && b.ExtraDigestFlags == embedFlag && b.ExpectedInputHash != [32]byte{}
 	if b.RequireLive {
 		e := record(h, body)
-		if !storage.EnrichmentTargetLive(e, s.now()) || b.ExpectedInputHash != [32]byte{} && storage.EnrichmentInputHash(e) != b.ExpectedInputHash {
+		if !storage.EnrichmentTargetLive(e, s.now()) {
+			return out, storage.ErrSupersededDeleted
+		}
+		if b.ExpectedInputHash != [32]byte{} && storage.EnrichmentInputHash(e) != b.ExpectedInputHash {
+			if embeddingOnly {
+				return out, storage.ErrEnrichmentConflict
+			}
 			return out, storage.ErrSupersededDeleted
 		}
 	}
@@ -193,7 +200,11 @@ func (s *Store) applyEnrichment(ctx context.Context, ws [8]byte, k id, b storage
 	if b.ExtraDigestFlags&enrichFailedFlag != 0 || b.FailedStageFlags&storage.AllEnrichmentStageFlags == storage.AllEnrichmentStageFlags {
 		failed |= storage.DigestEnrichFlag
 	}
-	guard, err := v2.PrepareDigestUpdate(v2.DigestUpdate{ID: k, InputRev: h.InputRev, RecordRev: h.RecordRev, Applied: applied, Failed: failed, Live: b.RequireLive})
+	update := v2.DigestUpdate{ID: k, InputRev: h.InputRev, Applied: applied, Failed: failed, Live: b.RequireLive}
+	if !embeddingOnly {
+		update.RecordRev = h.RecordRev
+	}
+	guard, err := v2.PrepareDigestUpdate(update)
 	if err != nil {
 		return out, err
 	}

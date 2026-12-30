@@ -223,6 +223,19 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	if cmd.hasUpsertKey && cmd.dedupByContent {
 		return RememberResult{}, ErrInvalidRequest
 	}
+	if cmd.initial != nil && cmd.hasVector {
+		ptr, _, err := scratchRow(scratch, prefix.ActiveSpacePtrKey(scope), codec.DecodeActiveSpacePtr)
+		if err != nil {
+			return RememberResult{}, err
+		}
+		destination := ptr.ServingSpaceID
+		if !ptr.HasServing && cmd.vector.Origin == codec.VectorOriginCaller {
+			destination = ptr.DesiredSpaceID
+		}
+		if destination == [32]byte{} || destination != cmd.spaceID {
+			return RememberResult{}, ErrConflict
+		}
+	}
 
 	if cmd.hasOpID {
 		recRaw, found, err := scratch.Get(prefix.IdempotencyReceiptKey(scope, cmd.opIDHash))

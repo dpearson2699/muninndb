@@ -89,11 +89,17 @@ func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *st
 	var err error
 	if e != nil && e.InitialSpace != nil && e.InitialSpace.Native != nil {
 		m := e.InitialSpace.Native
-		spec, errSpec := rt.StorageSpec(m.Specs[m.State.Active.ID])
+		spec, errSpec := rt.StorageSpec(m.Specs[m.State.Desired.ID])
 		if errSpec != nil {
 			return b.add(ctx, ws, nil, errSpec)
 		}
-		space, initial, err = prepareInitialSpace(spec)
+		if m.State.Active == m.State.Desired {
+			space, initial, err = prepareInitialSpace(spec)
+		} else if e.CallerVector && m.State.Active.Dim == 0 {
+			space = spec.SpaceID()
+		} else {
+			return b.add(ctx, ws, nil, v2.ErrConflict)
+		}
 	} else if e != nil && len(e.Embedding) > 0 {
 		ptr, _, readErr := b.s.ActiveSpacePtr(ctx, ws)
 		if readErr != nil {
