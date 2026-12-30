@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type snapshotRoot struct {
 	policyRev         uint64
 	spaceRev          uint64
 	contradictsRev    contradictionRevisions
+	vaultRevisions    vaultRevisions
 	role              RoleKind
 	term              uint64
 	leaderID          string
@@ -233,6 +235,7 @@ func Open(opts Options) (*Store, error) {
 			seq:               rootRec.ActiveSeq,
 			spaceRev:          rootRec.ActiveSeq,
 			contradictsRev:    make(contradictionRevisions),
+			vaultRevisions:    make(vaultRevisions),
 			role:              rootRole,
 			term:              rootTerm,
 			leaderID:          rootLeader,
@@ -1994,6 +1997,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 	baseRoot := s.currentRoot
 	s.pubMu.Unlock()
 
+	workingRevisions := maps.Clone(baseRoot.vaultRevisions)
 	workingIncarnations := copyIDMap(baseRoot.vaultIncarnations)
 	workingNames := copyNameMap(baseRoot.vaultNames)
 	dirtyRetired := make(map[retiredPageKey]*codec.RetiredBitmapPage)
@@ -2017,6 +2021,8 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 
 	for i, env := range envelopes {
 		scratch := newCmdScratch(indexedBatch)
+		scratch.writer = s
+		scratch.vaultRevisions = workingRevisions
 		scratch.importedValidity = s.importedValidity
 		scratch.logicalDataset = baseRoot.datasetID
 		res, err := s.executeCommand(scratch, env.grant, env.prepared, nowNs, baseRoot.datasetID, baseRoot.physicalDataset, workingIncarnations)
@@ -2070,6 +2076,9 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 				continue
 			}
 			workingIncarnations[k] = v
+		}
+		if !accessOnly(env.prepared) {
+			workingRevisions.record(ops, baseRoot.seq+1, workingIncarnations)
 		}
 		for k, v := range scratch.vaultNames {
 			workingNames[k] = v
@@ -2263,6 +2272,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		policyRev:         baseRoot.policyRev,
 		spaceRev:          nextSpaceRev(baseRoot.spaceRev, replOps),
 		contradictsRev:    baseRoot.contradictsRev.apply(replOps, workingIncarnations),
+		vaultRevisions:    workingRevisions,
 		vaultIncarnations: workingIncarnations,
 		vaultNames:        workingNames,
 		retiredPages:      newRetiredPages,
@@ -2572,6 +2582,13 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		s.advanceVecSeqCounter(maxAppliedVecSeq)
 	}
 
+	workingRevisions := maps.Clone(baseRoot.vaultRevisions)
+	workingRevisions.record(entry.Ops, nextSeq, workingIncarnations)
+	for vault := range workingRevisions {
+		if _, ok := workingIncarnations[vault]; !ok {
+			delete(workingRevisions, vault)
+		}
+	}
 	nextRetired := baseRoot.retiredPages
 	if workingRetired != nil {
 		nextRetired = workingRetired
@@ -2586,6 +2603,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		policyRev:         baseRoot.policyRev,
 		spaceRev:          nextSpaceRev(baseRoot.spaceRev, entry.Ops),
 		contradictsRev:    baseRoot.contradictsRev.apply(entry.Ops, workingIncarnations),
+		vaultRevisions:    workingRevisions,
 		vaultIncarnations: workingIncarnations,
 		vaultNames:        workingNames,
 		retiredPages:      nextRetired,
@@ -2858,6 +2876,7 @@ func (s *Store) commitStagedSnapshot(
 		seq:               manifest.Position.Seq,
 		spaceRev:          baseRoot.spaceRev + 1,
 		contradictsRev:    baseRoot.contradictsRev.reset(incarnations),
+		vaultRevisions:    make(vaultRevisions),
 		vaultIncarnations: incarnations,
 		vaultNames:        names,
 		retiredPages:      retiredPages,
@@ -3147,6 +3166,7 @@ func (s *Store) publishAtSequence(seq uint64) {
 		policyRev:         base.policyRev,
 		spaceRev:          base.spaceRev,
 		contradictsRev:    base.contradictsRev,
+		vaultRevisions:    base.vaultRevisions,
 		vaultIncarnations: base.vaultIncarnations,
 		vaultNames:        base.vaultNames,
 		retiredPages:      base.retiredPages,

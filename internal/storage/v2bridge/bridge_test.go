@@ -595,6 +595,51 @@ func (b beforeSubmitBackend) Submit(ctx context.Context, g policy.Grant, p v2.Pr
 	return b.Backend.Submit(ctx, g, p)
 }
 
+func TestMergeRetirementChecksLastLiveCopy(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	dest := f.VaultPrefix("dest")
+	var last storage.Engram
+	for _, ws := range [][8]byte{f.ws, dest} {
+		batch := f.NewBatch()
+		for i := 1; i <= 129; i++ {
+			last = storage.Engram{ID: storage.ULID{15: byte(i)}, Concept: "berth", Content: fmt.Sprint(i)}
+			require.NoError(t, batch.WriteEngram(ctx, ws, &last))
+		}
+		require.NoError(t, batch.Commit())
+	}
+	retirement := storage.VaultRetirement{MergeTarget: "dest"}
+	move := func(before func()) error {
+		s := v2bridge.New(beforeSubmitBackend{f.db, sync.OnceFunc(before)}, f.clock)
+		_, err := s.RetireVault(ctx, "sample", retirement)
+		return err
+	}
+	err := move(func() {
+		edit := last
+		edit.Content = "changed during retirement"
+		require.NoError(t, f.EditInput(ctx, dest, &edit))
+	})
+	require.ErrorIs(t, err, v2.ErrConflict)
+	changed, err := f.GetEngram(ctx, dest, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, "changed during retirement", changed.Content)
+	_, err = f.RetireVault(ctx, "sample", retirement)
+	require.ErrorIs(t, err, v2.ErrConflict)
+	require.EqualValues(t, 129, f.GetVaultCount(ctx, f.ws))
+	original, err := f.GetEngram(ctx, f.ws, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, last.Content, original.Content)
+
+	require.NoError(t, f.EditInput(ctx, dest, &last))
+	err = move(func() {
+		require.NoError(t, f.TouchAccess(ctx, dest, last.ID))
+		_, err := f.WriteEngram(ctx, f.VaultPrefix("other"), &storage.Engram{Concept: "pier", Content: "south"})
+		require.NoError(t, err)
+	})
+	require.NoError(t, err)
+	require.False(t, f.VaultNameExists("sample"))
+}
+
 func TestReceiptSweepSkipsRetiredAndReplacedVaults(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx := t.Context()

@@ -163,6 +163,7 @@ type ReplicaSink interface {
 }
 
 type View interface {
+	PrepareMergeRetirement(ctx context.Context, sourceName, targetName string) (*PreparedBatch, error)
 	ListVaults() ([]codec.VaultRegistration, error)
 	GetVaultRegistration(string) (codec.VaultRegistration, bool, error)
 	GetAdminUser(name string) (codec.AdminUser, bool, error)

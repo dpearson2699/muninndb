@@ -6,11 +6,12 @@ import (
 )
 
 type bodyCacheKey struct {
-	CacheGen      uint64
-	DatasetID     [16]byte
-	IncarnationID [16]byte
-	EngramID      [16]byte
-	BodyRev       uint64
+	CacheGen        uint64
+	RegistrationSeq uint64
+	DatasetID       [16]byte
+	IncarnationID   [16]byte
+	EngramID        [16]byte
+	BodyRev         uint64
 }
 
 type bodyCacheEntry struct {

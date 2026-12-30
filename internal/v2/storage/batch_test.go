@@ -134,3 +134,43 @@ func TestSupersessionImportRequiresClock(t *testing.T) {
 	_, err := PrepareImportAssociation(a, nil)
 	require.ErrorIs(t, err, ErrInvalidRequest)
 }
+
+func TestMergeRetirementRejectsReplayedTargetCreation(t *testing.T) {
+	e := newTestEnv(t)
+	admin := domainGrant(t, e.store, "")
+	create, err := PrepareCreateVault("dest", e.clock)
+	require.NoError(t, err)
+	register := domainSubmit(t, e.store, admin)
+	register(create, nil)
+	dest := domainGrant(t, e.store, "dest")
+	in := RememberInput{ID: [16]byte{1}, Concept: "berth", Content: "Pier two"}
+	for _, grant := range []policy.Grant{e.admin, dest} {
+		domainSubmit(t, e.store, grant)(PrepareRemember(in, e.clock))
+	}
+	view := domainPin(t, e.store, admin)
+	retire, err := view.PrepareMergeRetirement(t.Context(), "default", "dest")
+	require.NoError(t, err)
+	require.NoError(t, view.Close())
+	previous := domainPin(t, e.store, dest)
+	read := func(v View) string {
+		t.Helper()
+		body, found, err := v.Memories().GetBody(in.ID)
+		require.NoError(t, err)
+		require.True(t, found)
+		return body
+	}
+	require.Equal(t, in.Content, read(previous))
+
+	domainSubmit(t, e.store, dest)(PrepareDeleteVault("dest"))
+	register(create, nil)
+	_, err = e.store.Submit(t.Context(), e.admin, retire)
+	require.ErrorIs(t, err, ErrConflict)
+	replacement := in
+	replacement.Content = "Pier three"
+	domainSubmit(t, e.store, dest)(PrepareRemember(replacement, e.clock))
+	_, err = domainPin(t, e.store, admin).PrepareMergeRetirement(t.Context(), "default", "dest")
+	require.ErrorIs(t, err, ErrConflict)
+	require.Equal(t, replacement.Content, read(domainPin(t, e.store, dest)))
+	require.Equal(t, in.Content, read(previous))
+	require.Equal(t, in.Content, read(domainPin(t, e.store, e.read)))
+}

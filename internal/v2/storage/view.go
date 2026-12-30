@@ -173,11 +173,12 @@ func (m *viewMemories) GetBody(id [16]byte) (string, bool, error) {
 
 func (m *viewMemories) cacheKey(id [16]byte, bodyRev uint64) bodyCacheKey {
 	return bodyCacheKey{
-		CacheGen:      m.root.cacheGen,
-		DatasetID:     m.scope.DatasetID,
-		IncarnationID: m.scope.IncarnationID,
-		EngramID:      id,
-		BodyRev:       bodyRev,
+		CacheGen:        m.root.cacheGen,
+		RegistrationSeq: m.root.vaultRevisions[m.scope.VaultID].registrationSeq,
+		DatasetID:       m.scope.DatasetID,
+		IncarnationID:   m.scope.IncarnationID,
+		EngramID:        id,
+		BodyRev:         bodyRev,
 	}
 }
 

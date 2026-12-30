@@ -122,11 +122,25 @@ func (s *Store) DeleteVaultNameOnly(ctx context.Context, name string, ws [8]byte
 	return emptyVaultError(err)
 }
 
+func (s *Store) prepareRetirement(ctx context.Context, name string, retirement storage.VaultRetirement) (*v2.PreparedBatch, error) {
+	if retirement.MergeTarget == "" {
+		return v2.PrepareVaultRetirement(v2.VaultRetirement{Name: name, RenameTo: retirement.RenameTo, Remove: true})
+	}
+	if retirement.RenameTo != "" {
+		return nil, v2.ErrInvalidRequest
+	}
+	v, err := s.catalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer v.Close()
+	cmd, err := v.PrepareMergeRetirement(ctx, name, retirement.MergeTarget)
+	return cmd, writeError(err)
+}
+
 func (s *Store) RetireVault(ctx context.Context, name string, retirement storage.VaultRetirement) ([][]byte, error) {
 	next := retirement.RenameTo
-	cmd, err := v2.PrepareVaultRetirement(v2.VaultRetirement{
-		Name: name, RenameTo: next, MergeTarget: retirement.MergeTarget, Remove: true,
-	})
+	cmd, err := s.prepareRetirement(ctx, name, retirement)
 	if err != nil {
 		return nil, err
 	}

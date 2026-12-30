@@ -96,6 +96,18 @@ func TestStartClone_TargetAlreadyExists(t *testing.T) {
 // Validation tests: StartMerge error paths
 // ---------------------------------------------------------------------------
 
+func TestStartMerge_RequiresBothVaultNames(t *testing.T) {
+	e, done := testEnv(t)
+	defer done()
+	require.NoError(t, e.RegisterVaultName("default"))
+	require.NoError(t, e.RegisterVaultName("river"))
+	for _, tc := range []struct{ source, target string }{{"river", ""}, {"", "river"}} {
+		job, err := e.StartMerge(t.Context(), tc.source, tc.target, true)
+		require.ErrorIs(t, err, ErrInvalidRequest)
+		require.Nil(t, job)
+	}
+}
+
 // TestStartMerge_SameSourceTarget verifies that StartMerge with the same source
 // and target vault returns a "must be different" error.
 func TestStartMerge_SameSourceTarget(t *testing.T) {
@@ -742,7 +754,16 @@ func TestDeletingMergePreservesRestoredSource(t *testing.T) {
 	merge(false, vaultjob.StatusDone)
 	_, err = e.Restore(ctx, "river", row.ID)
 	require.NoError(t, err)
+	feedback := FeedbackGroup{QueryID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IDs: []string{row.ID}}
+	require.NoError(t, e.RecordFeedbackLabels(ctx, "river", []FeedbackGroup{feedback}, FeedbackChannelDirect))
+	before, err := e.LabelStats(ctx, "river")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, before.Rejected[labelRejectUnknownEvent])
 	merge(true, vaultjob.StatusError)
+	after, err := e.LabelStats(ctx, "river")
+	require.NoError(t, err)
+	require.Equal(t, before.Rejected, after.Rejected)
+	require.Equal(t, before.RejectedSince, after.RejectedSince)
 	live, err := e.Read(ctx, &mbp.ReadRequest{Vault: "river", ID: row.ID, ReadOnly: true})
 	require.NoError(t, err)
 	require.EqualValues(t, storage.StateActive, live.State)

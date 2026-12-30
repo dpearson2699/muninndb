@@ -17,6 +17,8 @@ type retiredPageKey struct {
 }
 
 type cmdScratch struct {
+	writer            *Store
+	vaultRevisions    vaultRevisions
 	importedValidity  ImportedValidity
 	logicalDataset    [16]byte
 	base              *pebble.Batch

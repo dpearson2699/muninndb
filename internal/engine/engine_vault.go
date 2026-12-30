@@ -240,12 +240,12 @@ func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]by
 	}
 	if scope == clearAllData {
 		releases = append(releases, e.noveltyLocks.Lock(ws))
-		e.dropLabelPartition(ws)
 	}
 	return finish, nil
 }
 
 func (e *Engine) evictVault(vaultName string, ws [8]byte) {
+	e.dropLabelPartition(ws)
 	e.declaredScanCache.Delete(ws)
 	if e.semantic != nil {
 		v := e.semantic.vault(ws)
