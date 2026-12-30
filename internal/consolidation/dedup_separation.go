@@ -9,37 +9,10 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// Pattern separation for dedup. The dentate gyrus exists to ORTHOGONALIZE
-// near-identical inputs — precisely the memories that differ in one load-bearing
-// token (a number, a negation, a date) yet embed nearly identically. Cosine
-// similarity alone is pattern COMPLETION with no separation stage, so at a 0.95
-// threshold a small embedder will happily merge "pricing is $99" with "pricing is
-// $149", or "runway was 8 months" with "runway is 11 months" — destroying a
-// distinct fact and, worse, folding the loser's access-count into the survivor
-// (assimilation + a frequency illusion). This guard is the separation stage:
-// before dedup archives a near-duplicate, it must agree with the survivor on every
-// load-bearing token. A difference means they are NOT duplicates — they are an
-// update or a contradiction — and both are kept (recall's supersedes-aware ranking
-// and contradiction surfacing handle them). Bias: refuse-to-merge over destroy.
-//
-// SCOPE — this guard catches divergence on NUMBERS, DATES, and NEGATION only.
-// Known blind spots (a merge here can still destroy a distinct fact), all documented
-// follow-ups, none of which this increment claims to solve:
-//   - Entity/noun swaps: "office in Boston" vs "…NYC", "we use Postgres" vs "…Mongo".
-//   - Same-magnitude currency/unit swaps: "$99" vs "99 euros" (symbols are dropped;
-//     only the number 99 is compared). Adjacent to the headline example, so called out.
-//   - Spelled-out numbers: "eight months" vs "nine months" (words, not digits).
-// Broadening to content-word/entity divergence needs NER or a token-set diff and is a
-// separate increment.
-
 var (
 	negatedContraction = regexp.MustCompile(`n['’]t\b`)
-	// numbers: digit runs with optional thousands separators / decimals, so
-	// "$1,299.00" and "80" are captured. NOTE: currency/unit SYMBOLS are dropped by
-	// tokenization, so "$99" and "99 euros" both reduce to "99" and are NOT
-	// distinguished — a same-magnitude currency swap is a documented blind spot
-	// (see the follow-ups note below), same class as the entity-swap gap.
-	reNumber = regexp.MustCompile(`[+−-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)`)
+	reWord             = regexp.MustCompile(`[\p{L}\p{M}]+`)
+	reQuantity         = regexp.MustCompile(`[\p{Sc}%‰°]|[+−-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)`)
 	// 4-digit years (1900–2099) — the common date token in memories.
 	reYear = regexp.MustCompile(`\b(?:19|20)\d{2}\b`)
 	// US thousands grouping only: 1-3 digits then one-or-more ",ddd" groups, whole
@@ -68,9 +41,28 @@ var monthMarkers = map[string]bool{
 func divergesOnLoadBearingToken(a, b *storage.Engram) bool {
 	ta := loadBearingText(a)
 	tb := loadBearingText(b)
-	return !slices.Equal(numbers(ta), numbers(tb)) ||
+	return !slices.Equal(quantityTokens(ta), quantityTokens(tb)) ||
 		!slices.Equal(dateTokens(ta), dateTokens(tb)) ||
-		!maps.Equal(negationSet(ta), negationSet(tb))
+		!maps.Equal(negationSet(ta), negationSet(tb)) ||
+		substitutedWords(a.Content, b.Content, strings.EqualFold(a.Concept, b.Concept)) ||
+		substitutedWords(a.Concept, b.Concept, false)
+}
+
+func substitutedWords(a, b string, sameConcept bool) bool {
+	if a == b {
+		return false
+	}
+	left, right := reWord.FindAllString(a, -1), reWord.FindAllString(b, -1)
+	if len(left) != len(right) || len(left) < 3 && !sameConcept {
+		return false
+	}
+	changes := 0
+	for i, word := range left {
+		if !strings.EqualFold(word, right[i]) {
+			changes++
+		}
+	}
+	return changes == 1 || changes == 2 && len(left) > 2
 }
 
 func loadBearingText(e *storage.Engram) string {
@@ -78,8 +70,8 @@ func loadBearingText(e *storage.Engram) string {
 	return strings.ToLower(e.Concept + " " + e.Content)
 }
 
-func numbers(s string) []string {
-	matches := reNumber.FindAllString(s, -1)
+func quantityTokens(s string) []string {
+	matches := reQuantity.FindAllString(s, -1)
 	for i, n := range matches {
 		matches[i] = normalizeNumber(n)
 	}

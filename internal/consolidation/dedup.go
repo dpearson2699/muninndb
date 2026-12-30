@@ -63,7 +63,10 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 			if winnerVector.cosine(measureVector(member.Embedding)) < similarityThreshold {
 				continue
 			}
-			if divergesOnLoadBearingToken(representative, member) {
+			if representative.State != member.State || representative.MemoryType != member.MemoryType ||
+				cmp.Or(representative.Trust, storage.TrustInferred) != cmp.Or(member.Trust, storage.TrustInferred) ||
+				representative.EffectiveImportance() < member.EffectiveImportance() ||
+				divergesOnLoadBearingToken(representative, member) {
 				report.DedupSeparated++
 				continue
 			}

@@ -34,5 +34,7 @@ func unchangedDuplicate(row, scanned *storage.Engram) bool {
 	return row != nil && len(row.Embedding) != 0 &&
 		row.Concept == scanned.Concept && row.Content == scanned.Content &&
 		row.Confidence == scanned.Confidence && row.Relevance == scanned.Relevance &&
+		row.State == scanned.State && row.MemoryType == scanned.MemoryType &&
+		row.Trust == scanned.Trust && row.Importance == scanned.Importance &&
 		slices.Equal(row.Embedding, scanned.Embedding)
 }
