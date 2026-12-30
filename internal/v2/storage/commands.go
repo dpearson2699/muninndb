@@ -357,10 +357,11 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		event = cmd.initial.Provenance.Event
 	}
 	copying := isCopy(event)
+	skipNative := copying && cmd.initial.SkipNativeOwner
 	evolving := event == "evolve"
 	historical := cmd.initial != nil && (cmd.initial.Superseded || cmd.initial.State.IsRetired())
 	explicit := cmd.hasValidFrom && !implicitStart(event, cmd.hasCreatedAt && cmd.validFromNs == cmd.createdAtNs)
-	if cmd.dedupByContent && (!copying || !historical) {
+	if cmd.dedupByContent && !skipNative && (!copying || !historical) {
 		window = contentWindowHash(cmd.contentHash, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
 		var err error
 		slot, err = resolveContentOwner(&reader, cmd.contentHash, window, nowNs)
@@ -577,18 +578,23 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 				return RememberResult{}, err
 			}
 		}
-		if slot.match == nil || evolving {
+		key := PublicContentKey(cmd.content, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
+		if evolving {
+			err = reader.claimPublicWithLegacy(key, cmd.content, hdr.ID, nowNs)
+		} else {
+			var hint [16]byte
+			if copying {
+				hint = cmd.initial.ContentOwner
+			}
+			err = reader.claimPublic(key, hdr.ID, hint, nowNs)
+		}
+		if err != nil {
+			return RememberResult{}, err
+		}
+		if !skipNative && (slot.match == nil || evolving) {
 			if err := slot.claim(scratch, hdr.ID); err != nil {
 				return RememberResult{}, err
 			}
-		}
-		var hint [16]byte
-		if copying {
-			hint = cmd.initial.ContentOwner
-		}
-		key := PublicContentKey(cmd.content, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
-		if err := reader.claimPublic(key, hdr.ID, hint, nowNs); err != nil {
-			return RememberResult{}, err
 		}
 	}
 	if cmd.hasUpsertKey {
@@ -1389,6 +1395,11 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 			return ConsolidateResult{}, err
 		}
 		if err := writeAssocScratch(scratch, scope, cmd.mergedID, src, edge); err != nil {
+			return ConsolidateResult{}, err
+		}
+	}
+	if cmd.create == nil {
+		if err := lr.claimStoredContent(cmd.mergedID, nil, nowNs); err != nil {
 			return ConsolidateResult{}, err
 		}
 	}

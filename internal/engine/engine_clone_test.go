@@ -570,7 +570,8 @@ func TestMergePreservesContentOwner(t *testing.T) {
 	renamed := write(t, "harbor", "ferry", 2020, &later)
 	copyID := write(t, "river", "ferry", 2021, nil)
 	write(t, "river", "ferry", 2020, &from)
-	write(t, "river", "crossing", 2021, &later)
+	fallback := write(t, "river", "crossing", 2021, &later)
+	write(t, "inlet", "crossing", 2019, &later)
 	e.WaitWriteTimeIdle()
 	wait := func(job *vaultjob.Job, err error) {
 		t.Helper()
@@ -579,6 +580,7 @@ func TestMergePreservesContentOwner(t *testing.T) {
 		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
 	}
 	wait(e.StartMerge(ctx, "river", "harbor", false))
+	wait(e.StartMerge(ctx, "inlet", "harbor", false))
 	wait(e.StartClone(ctx, "harbor", "copy"))
 	var archive bytes.Buffer
 	_, err := e.ExportVault(ctx, "harbor", "", 0, false, &archive)
@@ -586,7 +588,7 @@ func TestMergePreservesContentOwner(t *testing.T) {
 	wait(e.StartImport(ctx, "loaded", "", 0, false, &archive))
 	for _, name := range []string{"harbor", "copy", "loaded"} {
 		t.Run(name, func(t *testing.T) {
-			require.EqualValues(t, 6, store.GetVaultCount(ctx, store.VaultPrefix(name)))
+			require.EqualValues(t, 7, store.GetVaultCount(ctx, store.VaultPrefix(name)))
 			require.Equal(t, open, write(t, name, "ferry", 2022, nil))
 			first, second := writeReq(name, "crossing", "Pier one"), writeReq(name, "ferry", "Pier one")
 			first.ValidFrom, second.ValidFrom = &from, &later
@@ -598,7 +600,67 @@ func TestMergePreservesContentOwner(t *testing.T) {
 			_, err := e.Forget(ctx, &mbp.ForgetRequest{Vault: name, ID: open, Hard: true})
 			require.NoError(t, err)
 			require.Equal(t, copyID, write(t, name, "ferry", 2022, nil))
+			_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: name, ID: renamed})
+			require.NoError(t, err)
+			require.Equal(t, fallback, write(t, name, "crossing", 2022, &later))
 		})
+	}
+}
+
+func TestMergeReplacesContentOwner(t *testing.T) {
+	e, store, done := testEnvWithStore(t)
+	defer done()
+	ctx := t.Context()
+	write := func(vault, concept, body string, at time.Time) string {
+		t.Helper()
+		req := writeReq(vault, concept, body)
+		req.CreatedAt = &at
+		row, err := e.Write(ctx, req)
+		require.NoError(t, err)
+		return row.ID
+	}
+	wait := func(job *vaultjob.Job, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	}
+	at := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	same := write("harbor", "ferry", "Pier one", at)
+	moved := write("harbor", "ferry", "Pier two", at)
+	earlier := write("harbor", "ferry", "Pier three", at)
+	alternative := write("river", "crossing", "Pier two", at)
+	e.WaitWriteTimeIdle()
+	wait(e.StartClone(ctx, "harbor", "branch"))
+	wait(e.StartMerge(ctx, "river", "harbor", false))
+	next, err := e.Evolve(ctx, "branch", same, "Pier one", "renew", nil, "ferry")
+	require.NoError(t, err)
+	newPier, err := e.Evolve(ctx, "branch", moved, "Pier four", "move", nil, "ferry")
+	require.NoError(t, err)
+	row, err := store.GetEngramUncached(ctx, store.VaultPrefix("branch"), newPier)
+	require.NoError(t, err)
+	write("branch", "crossing", "Pier two", row.CreatedAt.Add(time.Minute))
+	_, err = e.Evolve(ctx, "branch", earlier, "Pier five", "move", nil, "ferry")
+	require.NoError(t, err)
+	backdated := write("branch", "ferry", "Pier three", at.AddDate(-1, 0, 0))
+	e.WaitWriteTimeIdle()
+	partial, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dest := store.VaultPrefix("harbor")
+	copied, err := store.MergeVaultData(partial, store.VaultPrefix("branch"), dest, func(int64) { cancel() })
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, copied)
+	earlyID, err := storage.ParseULID(backdated)
+	require.NoError(t, err)
+	early, err := store.GetEngramUncached(ctx, dest, earlyID)
+	require.NoError(t, err)
+	require.NotNil(t, early)
+	wait(e.StartMerge(ctx, "branch", "harbor", false))
+	require.Equal(t, alternative, write("harbor", "crossing", "Pier two", at))
+	for _, tc := range []struct{ body, want string }{{"Pier one", next.String()}, {"Pier three", backdated}} {
+		id, err := store.WriteEngram(ctx, dest, &storage.Engram{Concept: "ferry", Content: tc.body, DedupMode: storage.DedupByContent})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, id.String())
 	}
 }
 

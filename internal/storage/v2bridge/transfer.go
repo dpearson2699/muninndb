@@ -106,10 +106,11 @@ func pinnedTransfer(ctx context.Context, v v2.View, nowNs int64) (transfer, erro
 		return t, err
 	}
 	slices.SortFunc(t.ids, storage.CompareULIDs)
-	t.owners, err = contentOwners(ctx, v, nowNs, nil)
+	owners, err := contentOwners(ctx, v, nowNs, nil, nil)
 	if err != nil {
 		return t, err
 	}
+	t.owners = owners.byKey
 	ptr, ok, err := v.ActiveSpacePtr()
 	if err != nil {
 		return t, err
@@ -298,7 +299,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	now := s.now()
-	owners, err := contentOwners(ctx, target, now.UnixNano(), nil)
+	owners, err := contentOwners(ctx, target, now.UnixNano(), nil, superseded)
 	if err != nil {
 		return result, err
 	}
@@ -307,10 +308,10 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if !planned[owner] || superseded[owner] {
 			continue
 		}
-		if current, ok := owners[hash]; ok && !superseded[current] {
+		if _, ok := owners.byKey[hash]; ok {
 			continue
 		}
-		owners[hash] = owner
+		owners.byKey[hash] = owner
 		priority[owner] = true
 	}
 	order, err := transferOrder(t.ids, planned, parents, priority)
@@ -421,7 +422,11 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		meta.Stages = r.stages
 		meta.Superseded = superseded[key]
 		if in.DedupByContent {
-			meta.ContentOwner = owners[contentKey(e, r.implicitStart)]
+			window := contentKey(e, r.implicitStart)
+			meta.ContentOwner = owners.byKey[window]
+			if _, recorded := t.owners[window]; recorded {
+				meta.SkipNativeOwner = owners.byKey[v2.NativeContentKey(e.Concept, window)] != key
+			}
 		}
 		p, err := v2.PrepareRecord(in, meta, s.clock)
 		if err != nil {
@@ -436,6 +441,9 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			}
 		}
 		b.commands = append(b.commands, lineage...)
+		if err := t.reclaimContent(b, owners, parents[key]); err != nil {
+			return result, err
+		}
 		core := len(b.commands)
 		if err := links.prepare(b); err != nil {
 			return result, err
@@ -474,6 +482,26 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	return result, nil
+}
+
+func (t *transfer) reclaimContent(b *StoreBatch, owners contentSelection, predecessors []id) error {
+	for _, pred := range predecessors {
+		released, ok := owners.released[pred]
+		if !ok {
+			continue
+		}
+		for _, key := range released {
+			owner := cmp.Or(owners.byKey[key], t.owners[key])
+			if owner == (id{}) {
+				continue
+			}
+			claim, err := v2.PrepareImportContentOwner(key, owner)
+			if err := b.add(b.ctx, b.ws, claim, err); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type transferLinks struct {
@@ -901,6 +929,13 @@ func archiveContentOwners(ctx context.Context, records map[id]*transferRecord, h
 			continue
 		}
 		window := contentKey(e, rec.implicitStart)
+		native := v2.NativeContentKey(e.Concept, window)
+		if legacyOwner || hints[native] == owner {
+			if _, ok := owners[native]; ok {
+				return nil, v2.ErrInvalidRequest
+			}
+			owners[native] = owner
+		}
 		if !legacyOwner && hints[window] != owner {
 			continue
 		}

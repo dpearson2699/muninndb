@@ -22,6 +22,10 @@ func PublicContentKey(content string, from int64, hasFrom bool, until int64, has
 	return hashLengthDelimited("public-content", content, windowBound(from, hasFrom), windowBound(until, hasUntil))
 }
 
+func NativeContentKey(concept string, publicKey [32]byte) [32]byte {
+	return hashLengthDelimited("native-content", concept, string(publicKey[:]))
+}
+
 func contentWindowHash(hash [32]byte, from int64, hasFrom bool, until int64, hasUntil bool) [32]byte {
 	if !hasFrom && !hasUntil {
 		return hash
@@ -225,6 +229,49 @@ func writeContentOwnerScratch(w *cmdScratch, key []byte, id [16]byte) error {
 	return nil
 }
 
+type importedContentOwner struct {
+	key   [32]byte
+	owner [16]byte
+}
+
+func PrepareImportContentOwner(key [32]byte, owner [16]byte) (Prepared, error) {
+	if owner == [16]byte{} {
+		return nil, ErrInvalidRequest
+	}
+	return newMutation(cmdDomain, importedContentOwner{key, owner}, 0, func(w *cmdScratch, s prefix.Scope, now int64, claim importedContentOwner) (any, error) {
+		reader := scratchLineageReader{scratch: w, scope: s}
+		return nil, reader.claimStoredContent(claim.owner, &claim.key, now)
+	}), nil
+}
+
+func (r *scratchLineageReader) claimStoredContent(id [16]byte, key *[32]byte, nowNs int64) error {
+	h, err := liveContentOwner(r, id, nowNs)
+	if err != nil || h == nil {
+		return err
+	}
+	public, found, err := storedPublicKey(r, h)
+	if err != nil || !found {
+		return err
+	}
+	if key == nil || *key == public {
+		if err := r.claimPublic(public, id, [16]byte{}, nowNs); err != nil {
+			return err
+		}
+	}
+	if key != nil && *key != NativeContentKey(h.Concept, public) {
+		return nil
+	}
+	window, err := ownerWindow(r, h)
+	if err != nil {
+		return err
+	}
+	slot, err := resolveContentOwner(r, h.OwnerHash, window, nowNs)
+	if err != nil || slot.match != nil {
+		return err
+	}
+	return slot.claim(r.scratch, id)
+}
+
 func changeContentOwner(w *cmdScratch, scope prefix.Scope, previous, next *codec.HeaderV2, nowNs int64, editedBody *string) error {
 	if previous.Ownership != codec.OwnershipContent {
 		return nil
@@ -288,18 +335,22 @@ func changeContentOwner(w *cmdScratch, scope prefix.Scope, previous, next *codec
 	if !found && editedBody == nil {
 		return nil
 	}
-	owner, err := publicContentOwner(&reader, nextKey, nowNs)
+	return reader.claimPublicWithLegacy(nextKey, nextBody, next.ID, nowNs)
+}
+
+func (r *scratchLineageReader) claimPublicWithLegacy(key [32]byte, content string, id [16]byte, nowNs int64) error {
+	owner, err := publicContentOwner(r, key, nowNs)
 	if err != nil || owner != [16]byte{} {
 		return err
 	}
-	owner, err = reader.legacyContentOwner(nextKey, nextBody, next.ID, nowNs)
+	owner, err = r.legacyContentOwner(key, content, id, nowNs)
 	if err != nil {
 		return err
 	}
 	if owner == [16]byte{} {
-		owner = next.ID
+		owner = id
 	}
-	return writeContentOwnerScratch(w, prefix.ContentOwnerKey(scope, nextKey), owner)
+	return writeContentOwnerScratch(r.scratch, prefix.ContentOwnerKey(r.scope, key), owner)
 }
 
 func (r *scratchLineageReader) legacyContentOwner(key [32]byte, content string, except [16]byte, nowNs int64) ([16]byte, error) {

@@ -272,13 +272,13 @@ func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storag
 		keys[match] = key
 		wanted[key] = match.Content
 	}
-	owners, err := contentOwners(ctx, v, now.UnixNano(), wanted)
+	owners, err := contentOwners(ctx, v, now.UnixNano(), wanted, nil)
 	if err != nil {
 		return nil, err
 	}
-	found := make(map[storage.ContentMatch]*storage.Engram, len(owners))
+	found := make(map[storage.ContentMatch]*storage.Engram, len(owners.byKey))
 	for match, key := range keys {
-		if owner, ok := owners[key]; ok {
+		if owner, ok := owners.byKey[key]; ok {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -291,22 +291,30 @@ func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storag
 	return found, nil
 }
 
-func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string) (map[[32]byte]id, error) {
+type contentSelection struct {
+	byKey    map[[32]byte]id
+	released map[id][2][32]byte
+}
+
+func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string, superseded map[id]bool) (contentSelection, error) {
 	memories := v.Memories()
-	owners := make(map[[32]byte]id, len(wanted))
+	owners := contentSelection{byKey: make(map[[32]byte]id, len(wanted))}
+	if len(superseded) > 0 {
+		owners.released = make(map[id][2][32]byte)
+	}
 	bodies := make(map[string]bool)
 	for key, body := range wanted {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return contentSelection{}, err
 		}
 		owner, err := memories.PublicContentOwner(key, nowNs)
 		if err != nil {
-			return nil, err
+			return contentSelection{}, err
 		}
 		if owner == (id{}) {
 			bodies[body] = true
 		} else {
-			owners[key] = owner
+			owners.byKey[key] = owner
 		}
 	}
 	if wanted != nil && len(bodies) == 0 {
@@ -329,32 +337,45 @@ func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]b
 			return false, err
 		}
 		key := v2.PublicContentKey(body, from, hasFrom, h.ValidUntilNs, h.HasValidUntil())
-		if _, ok := owners[key]; ok {
-			return false, nil
-		}
-		if wanted == nil {
-			owner, err := memories.PublicContentOwner(key, nowNs)
-			if err != nil {
-				return false, err
-			}
-			if owner != (id{}) {
-				owners[key] = owner
+		if wanted != nil {
+			if _, requested := wanted[key]; !requested || owners.byKey[key] != (id{}) {
 				return false, nil
 			}
-		} else if _, requested := wanted[key]; !requested {
-			return false, nil
 		}
 		current, err := v2.IsCurrentHead(v, k)
 		if err != nil || !current {
 			return false, err
 		}
-		owner, err := memories.OwnsContentWindow(h, from, hasFrom, nowNs)
+		if superseded[k] {
+			owners.released[k] = [2][32]byte{key, v2.NativeContentKey(h.Concept, key)}
+			return false, nil
+		}
+		native, err := memories.OwnsContentWindow(h, from, hasFrom, nowNs)
 		if err != nil {
 			return false, err
 		}
-		if owner {
-			owners[key] = k
-			return wanted != nil && len(owners) == len(wanted), nil
+		if wanted == nil {
+			if native {
+				nativeKey := v2.NativeContentKey(h.Concept, key)
+				if _, found := owners.byKey[nativeKey]; !found {
+					owners.byKey[nativeKey] = k
+				}
+			}
+			if _, selected := owners.byKey[key]; selected {
+				return false, nil
+			}
+			owner, err := memories.PublicContentOwner(key, nowNs)
+			if err != nil {
+				return false, err
+			}
+			if owner != (id{}) && !superseded[owner] {
+				owners.byKey[key] = owner
+				return false, nil
+			}
+		}
+		if native {
+			owners.byKey[key] = k
+			return wanted != nil && len(owners.byKey) == len(wanted), nil
 		}
 		if _, found := fallback[key]; !found {
 			fallback[key] = k
@@ -362,8 +383,8 @@ func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]b
 		return false, nil
 	})
 	for key, k := range fallback {
-		if _, ok := owners[key]; !ok {
-			owners[key] = k
+		if _, ok := owners.byKey[key]; !ok {
+			owners.byKey[key] = k
 		}
 	}
 	return owners, err
