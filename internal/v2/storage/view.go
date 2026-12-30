@@ -175,8 +175,7 @@ func (m *viewMemories) cacheKey(id [16]byte, bodyRev uint64) bodyCacheKey {
 	return bodyCacheKey{
 		CacheGen:        m.root.cacheGen,
 		RegistrationSeq: m.root.vaultRevisions[m.scope.VaultID].registrationSeq,
-		DatasetID:       m.scope.DatasetID,
-		IncarnationID:   m.scope.IncarnationID,
+		Scope:           m.scope,
 		EngramID:        id,
 		BodyRev:         bodyRev,
 	}

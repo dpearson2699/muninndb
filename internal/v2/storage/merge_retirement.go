@@ -130,13 +130,20 @@ type vaultRevision struct {
 
 type vaultRevisions map[[16]byte]vaultRevision
 
-func accessOnly(p Prepared) bool {
+func preservesMergeInputs(p Prepared) bool {
 	switch cmd := p.(type) {
-	case *PreparedTouchAccess:
+	case *PreparedTouchAccess, *PreparedLastAccessEntry, *PreparedUpdateTags,
+		*PreparedAdjustConfidence, *PreparedFlagContradiction,
+		*PreparedApplyEnrichment, *mutation[DigestUpdate], *PreparedPutVector,
+		*PreparedUpdateAssocWeights, *PreparedDecayAssocWeights:
 		return true
+	case *PreparedUpdateMeta:
+		return cmd.input.State == nil
+	case *PreparedLink:
+		return cmd.relType != codec.RelSupersedes
 	case *PreparedBatch:
 		for _, c := range cmd.commands {
-			if !accessOnly(c) {
+			if !preservesMergeInputs(c) {
 				return false
 			}
 		}
@@ -185,7 +192,11 @@ func (m vaultRevisions) record(ops []codec.ReplicationOp, seq uint64, incarnatio
 func mergeInput(key []byte) bool {
 	kind := key[prefix.VaultKindPrefixLen-1]
 	if key[0] == prefix.VaultDerivedIndex {
-		return kind == prefix.KindIdxAssocRevSorted
+		if kind != prefix.KindIdxAssocRevSorted {
+			return false
+		}
+		_, _, _, rel, _, err := prefix.ParseAssocRevSortedKey(key)
+		return err != nil || codec.RelType(rel) == codec.RelSupersedes
 	}
 	switch kind {
 	case prefix.KindAuthHeaderV2, prefix.KindAuthBodyV2, prefix.KindAuthProvenance, prefix.KindAuthLineageMember, prefix.KindAuthLineageHead:

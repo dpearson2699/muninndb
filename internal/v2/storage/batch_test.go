@@ -174,3 +174,33 @@ func TestMergeRetirementRejectsReplayedTargetCreation(t *testing.T) {
 	require.Equal(t, in.Content, read(previous))
 	require.Equal(t, in.Content, read(domainPin(t, e.store, e.read)))
 }
+
+func TestMergeRetirementAfterSharedClearAndReopen(t *testing.T) {
+	var opts Options
+	e := newTestEnv(t, func(o *Options) { opts = *o })
+	domainSubmit(t, e.store, domainGrant(t, e.store, ""))(PrepareCreateVault("dest", e.clock))
+	clearVault := PrepareClearVault(e.clock)
+	id := [16]byte{1}
+	for _, name := range []string{"default", "dest"} {
+		domainSubmit(t, e.store, domainGrant(t, e.store, name))(clearVault, nil)
+		in := RememberInput{ID: id, Concept: "berth", Content: name}
+		domainSubmit(t, e.store, domainGrant(t, e.store, name))(PrepareRemember(in, e.clock))
+	}
+	require.NoError(t, e.store.Close())
+	reopened, err := Open(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+
+	read := func(name string) string {
+		t.Helper()
+		body, found, err := domainPin(t, reopened, domainGrant(t, reopened, name)).Memories().GetBody(id)
+		require.NoError(t, err)
+		require.True(t, found)
+		return body
+	}
+	require.Equal(t, "dest", read("dest"))
+	admin := domainPin(t, reopened, domainGrant(t, reopened, ""))
+	_, err = admin.PrepareMergeRetirement(t.Context(), "default", "dest")
+	require.ErrorIs(t, err, ErrConflict)
+	require.Equal(t, "default", read("default"))
+}

@@ -2077,7 +2077,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 			}
 			workingIncarnations[k] = v
 		}
-		if !accessOnly(env.prepared) {
+		if !preservesMergeInputs(env.prepared) {
 			workingRevisions.record(ops, baseRoot.seq+1, workingIncarnations)
 		}
 		for k, v := range scratch.vaultNames {

@@ -633,11 +633,22 @@ func TestMergeRetirementChecksLastLiveCopy(t *testing.T) {
 	require.NoError(t, f.EditInput(ctx, dest, &last))
 	err = move(func() {
 		require.NoError(t, f.TouchAccess(ctx, dest, last.ID))
-		_, err := f.WriteEngram(ctx, f.VaultPrefix("other"), &storage.Engram{Concept: "pier", Content: "south"})
+		first := storage.ULID{15: 1}
+		require.NoError(t, f.WriteLastAccessEntry(ctx, dest, first, 0, 1000))
+		require.NoError(t, f.UpdateTags(ctx, dest, first, []string{"harbor"}))
+		require.NoError(t, f.UpdateAssocWeight(ctx, dest, first, last.ID, 0.4, 1))
+		_, _, err := f.UpdateConfidenceWithContradiction(ctx, dest, last.ID, 0.1, first, true)
+		require.NoError(t, err)
+		_, err = f.ApplyEnrichmentAtomicWithOutcome(ctx, dest, last.ID, storage.EnrichmentBundle{ApplySummary: true, Summary: "south pier", Explicit: true})
+		require.NoError(t, err)
+		_, err = f.WriteEngram(ctx, f.VaultPrefix("other"), &storage.Engram{Concept: "pier", Content: "south"})
 		require.NoError(t, err)
 	})
 	require.NoError(t, err)
 	require.False(t, f.VaultNameExists("sample"))
+	saved, err := f.GetEngram(ctx, dest, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, "south pier", saved.Summary)
 }
 
 func TestReceiptSweepSkipsRetiredAndReplacedVaults(t *testing.T) {
