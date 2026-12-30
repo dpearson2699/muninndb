@@ -227,6 +227,9 @@ type View interface {
 type MemoryReader interface {
 	ScanDigests(*[16]byte, func(*codec.HeaderV2, []DigestStage) error) error
 	ScanBodies(func([16]byte, string) (bool, error)) error
+	ScanCapacityHeaders(ctx context.Context, visit func(*codec.HeaderV2)) error
+	CreatedBefore(ctx context.Context, cutoffNs int64, limit int) ([][16]byte, error)
+	ContentValidFrom(h *codec.HeaderV2) (int64, bool, error)
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)

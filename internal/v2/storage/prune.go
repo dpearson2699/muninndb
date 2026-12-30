@@ -62,11 +62,10 @@ func createdBeforeRange(scope prefix.Scope, cutoffNs int64) prefix.KeyRange {
 	return r
 }
 
-func CreatedBefore(ctx context.Context, view View, cutoffNs int64, limit int) ([][16]byte, error) {
-	v := view.(*pinnedView)
-	r := createdBeforeRange(v.scope, cutoffNs)
+func (m *viewMemories) CreatedBefore(ctx context.Context, cutoffNs int64, limit int) ([][16]byte, error) {
+	r := createdBeforeRange(m.scope, cutoffNs)
 	var ids [][16]byte
-	err := scanView(v, r.Lower, r.Upper, false, func(key, _ []byte) (bool, error) {
+	err := scanView((*pinnedView)(m), r.Lower, r.Upper, false, func(key, _ []byte) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -79,10 +78,9 @@ func CreatedBefore(ctx context.Context, view View, cutoffNs int64, limit int) ([
 	return ids, err
 }
 
-func ScanCapacityHeaders(ctx context.Context, view View, visit func(*codec.HeaderV2)) error {
-	v := view.(*pinnedView)
-	r := prefix.VaultKindRange(prefix.VaultAuthoritative, v.scope, prefix.KindAuthHeaderV2)
-	return scanView(v, r.Lower, r.Upper, false, func(_, raw []byte) (bool, error) {
+func (m *viewMemories) ScanCapacityHeaders(ctx context.Context, visit func(*codec.HeaderV2)) error {
+	r := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthHeaderV2)
+	return scanView((*pinnedView)(m), r.Lower, r.Upper, false, func(_, raw []byte) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}

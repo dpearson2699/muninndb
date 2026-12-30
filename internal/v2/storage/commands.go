@@ -217,8 +217,8 @@ func EligibleContentOwner(h *codec.HeaderV2, nowNs int64) bool {
 	return h.Ownership == codec.OwnershipContent && !h.State.IsRetired() && !h.IsExpired(nowNs)
 }
 
-func ContentValidFrom(view View, h *codec.HeaderV2) (int64, bool, error) {
-	return contentValidFrom(h, (*viewLineage)(view.(*pinnedView)).firstProvenance)
+func (m *viewMemories) ContentValidFrom(h *codec.HeaderV2) (int64, bool, error) {
+	return contentValidFrom(h, m.firstProvenance)
 }
 
 func contentValidFrom(h *codec.HeaderV2, first func([16]byte) (codec.ProvenanceRecord, error)) (int64, bool, error) {
@@ -231,7 +231,7 @@ func contentValidFrom(h *codec.HeaderV2, first func([16]byte) (codec.ProvenanceR
 	return h.ValidFromNs, h.HasValidFrom(), nil
 }
 
-func (r *viewLineage) firstProvenance(id [16]byte) (codec.ProvenanceRecord, error) {
+func (r *viewMemories) firstProvenance(id [16]byte) (codec.ProvenanceRecord, error) {
 	lo := prefix.ProvenanceEngramPrefix(r.scope, id)
 	rows, err := listRows((*pinnedView)(r), lo, 1, codec.DecodeProvenance)
 	if err != nil || len(rows) == 0 {

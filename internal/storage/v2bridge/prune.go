@@ -18,7 +18,7 @@ func (s *Store) RetentionCandidates(ctx context.Context, ws [8]byte, cutoff time
 		return batch, emptyVaultError(err)
 	}
 	defer v.Close()
-	keys, err := v2.CreatedBefore(ctx, v, cutoff.UnixNano(), limit)
+	keys, err := v.Memories().CreatedBefore(ctx, cutoff.UnixNano(), limit)
 	if err != nil {
 		return batch, err
 	}
@@ -49,13 +49,13 @@ func (s *Store) CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams i
 		return batch, nil
 	}
 	if !cutoff.IsZero() {
-		older, err := v2.CreatedBefore(ctx, v, cutoff.UnixNano(), 1)
+		older, err := v.Memories().CreatedBefore(ctx, cutoff.UnixNano(), 1)
 		if err != nil || len(older) > 0 {
 			return batch, err
 		}
 	}
 	batch.Excess = live - maxEngrams
-	err = v2.ScanCapacityHeaders(ctx, v, func(h *codec.HeaderV2) {
+	err = v.Memories().ScanCapacityHeaders(ctx, func(h *codec.HeaderV2) {
 		m := meta(h)
 		if m.EffectiveImportance() >= storage.HighImportanceFloor {
 			batch.Exempted++
