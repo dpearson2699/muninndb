@@ -288,8 +288,7 @@ var censusKnownSites = map[string]string{
 	"internal/engine/activation/legacy_clock_cognitiontrial.go:legacyComputeACTR": "the pre-honest-clock ACT-R base level, " +
 		"kept for the cognitiontrial A/B control arm only; it degraded SOONEST as LastAccess was rewound (measured: 7 days of " +
 		"source age vs weighted_sum's ~45)",
-	"internal/engine/engine.go:Engine.pruneVaultAt": "the pruner's base-level scan — an unset LastAccess here means ~740,000 days " +
-		"idle, i.e. prune everything",
+	"internal/engine/engine.go:rankPruneCandidates": "an unset LastAccess must not make a memory look old enough to prune",
 	"internal/engine/trigger/system.go:TriggerScore": "the push path's recency term (wRecency = 0.10). Live, fed persisted " +
 		"metadata by the periodic sweep, and named as DEAD by the enumeration this census replaced",
 	"internal/mcp/handlers.go:augmentAnnotations": "MCP staleness. Needs its own guard on top of the ERF decode repair because " +
