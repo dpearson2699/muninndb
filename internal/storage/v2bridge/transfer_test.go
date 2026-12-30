@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -15,7 +16,9 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/lineage"
+	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -572,6 +575,15 @@ func TestTransferResetValidity(t *testing.T) {
 	require.NoError(t, err)
 	explicit, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: "pear", CreatedAt: created, ValidFrom: start, ValidUntil: until})
 	require.NoError(t, err)
+	now := time.Unix(0, f.clock.NowUnixNano()).UTC()
+	boundary, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: "plum", CreatedAt: created, ValidUntil: now})
+	require.NoError(t, err)
+	var live []storage.ULID
+	for _, end := range []time.Time{{}, now.Add(time.Nanosecond)} {
+		key, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: end.String(), CreatedAt: created, ValidUntil: end, DedupMode: storage.DedupByContent})
+		require.NoError(t, err)
+		live = append(live, key)
+	}
 	for _, mode := range []string{"export", "import", "ordinary"} {
 		t.Run(mode, func(t *testing.T) {
 			var archive bytes.Buffer
@@ -586,7 +598,7 @@ func TestTransferResetValidity(t *testing.T) {
 				assert.Equal(t, created, got.CreatedAt)
 				assert.Zero(t, got.ValidFrom)
 			} else {
-				assert.Equal(t, time.Unix(0, f.clock.NowUnixNano()).UTC(), got.CreatedAt)
+				assert.Equal(t, now, got.CreatedAt)
 			}
 			assert.Equal(t, created, got.EffectiveValidFrom())
 			assert.True(t, got.ValidAt(created))
@@ -595,6 +607,122 @@ func TestTransferResetValidity(t *testing.T) {
 			got, err = f.GetEngram(ctx, dst, explicit)
 			require.NoError(t, err)
 			assert.Equal(t, start, got.ValidFrom)
+			got, err = f.GetEngram(ctx, dst, boundary)
+			require.NoError(t, err)
+			assert.Equal(t, created, got.EffectiveValidFrom())
+			assert.False(t, got.ValidAt(now))
+			for _, key := range live {
+				got, err = f.GetEngram(ctx, dst, key)
+				require.NoError(t, err)
+				assert.Zero(t, got.ValidFrom)
+				assert.True(t, got.ValidAt(now))
+			}
+		})
+	}
+}
+
+func TestTransferInterruptedHub(t *testing.T) {
+	ctx := t.Context()
+	clock := policy.NewManualClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	db := v2test.Open(t, v2.Options{FS: vfs.NewMem(), Clock: clock, MaxSingleCommandBytes: 4096})
+	var afterCommit func()
+	s := v2bridge.New(v2test.Publisher{Store: db, AfterCommit: func() {
+		if afterCommit != nil {
+			afterCommit()
+		}
+	}}, clock)
+	defer s.Close()
+	src := s.VaultPrefix("sample")
+	hub, old := storage.ULID{99}, storage.ULID{1}
+	const count = 48
+	for i := range count {
+		key := storage.ULID{byte(i + 1)}
+		_, err := s.WriteEngram(ctx, src, &storage.Engram{ID: key, Concept: "fruit", Content: key.String()})
+		require.NoError(t, err)
+	}
+	b := s.NewBatch()
+	require.NoError(t, b.WriteKeyedEngram(ctx, src, &storage.Engram{ID: hub, Concept: "fruit", Content: "basket",
+		Associations: []storage.Association{{TargetID: old, RelType: storage.RelSupersedes, Weight: 1}}}, "basket", storage.ULID{}))
+	require.NoError(t, b.Commit())
+	hash := sha256.Sum256([]byte("basket"))
+	for i := range count {
+		key := storage.ULID{byte(i + 1)}
+		link := &storage.Association{RelType: storage.RelSupports, Weight: .7}
+		require.NoError(t, s.WriteAssociation(ctx, src, hub, key, link))
+		require.NoError(t, s.WriteAssociation(ctx, src, key, hub, link))
+		require.NoError(t, s.WriteOrdinal(ctx, src, hub, key, int32(i+1)))
+	}
+	for _, mode := range []string{"merge", "import"} {
+		t.Run(mode, func(t *testing.T) {
+			dst := s.VaultPrefix(mode)
+			importArchive := func(ctx context.Context) error {
+				var archive bytes.Buffer
+				_, err := s.ExportVaultData(ctx, src, "sample", storage.ExportOpts{}, &archive)
+				require.NoError(t, err)
+				_, err = s.ImportVaultData(ctx, dst, mode, storage.ImportOpts{}, &archive)
+				return err
+			}
+			transfer := func(ctx context.Context) error {
+				if mode == "import" {
+					return importArchive(ctx)
+				}
+				_, err := s.MergeVaultData(ctx, src, dst, nil)
+				return err
+			}
+			work, cancel := context.WithCancel(ctx)
+			defer cancel()
+			afterCommit = func() {
+				if s.GetVaultCount(ctx, dst) != count+1 {
+					return
+				}
+				if mode == "import" {
+					rows, err := s.ListChildOrdinals(ctx, dst, hub)
+					require.NoError(t, err)
+					if len(rows) == 0 {
+						return
+					}
+					require.Less(t, len(rows), count)
+				}
+				cancel()
+			}
+			err := transfer(work)
+			afterCommit = nil
+			require.ErrorIs(t, err, context.Canceled)
+			owner, err := s.GetUpsertKey(ctx, dst, hash)
+			require.NoError(t, err)
+			require.Equal(t, hub, owner)
+			heads, err := s.SupersedersOf(ctx, dst, old)
+			require.NoError(t, err)
+			require.Equal(t, []storage.ULID{hub}, heads)
+			clock.Advance(time.Hour)
+			if mode == "import" {
+				require.NoError(t, s.WriteOrdinal(ctx, src, hub, old, 99))
+			}
+			require.ErrorIs(t, importArchive(ctx), v2.ErrConflict)
+			require.NoError(t, s.WriteOrdinal(ctx, src, hub, old, 1))
+			edited := storage.ULID{2}
+			require.NoError(t, s.WriteAssociation(ctx, dst, hub, edited, &storage.Association{RelType: storage.RelSupports, Weight: .3}))
+			require.NoError(t, s.WriteOrdinal(ctx, dst, hub, edited, 100))
+			require.NoError(t, transfer(ctx))
+			incoming, err := s.GetReverseAssociations(ctx, dst, hub, 0)
+			require.NoError(t, err)
+			require.Len(t, incoming, count)
+			outgoing, err := s.GetAssociations(ctx, dst, []storage.ULID{hub}, 0)
+			require.NoError(t, err)
+			require.Len(t, outgoing[hub], count+1)
+			positions, err := s.ListChildOrdinals(ctx, dst, hub)
+			require.NoError(t, err)
+			require.Len(t, positions, count)
+			require.Equal(t, edited, positions[count-1].ChildID)
+			require.EqualValues(t, 100, positions[count-1].Ordinal)
+			weight, err := s.GetAssocWeight(ctx, dst, hub, edited)
+			require.NoError(t, err)
+			require.Equal(t, float32(.3), weight)
+			require.NoError(t, s.DeleteOrdinal(ctx, dst, hub, edited))
+			require.NoError(t, transfer(ctx))
+			_, found, err := s.ReadOrdinal(ctx, dst, hub, edited)
+			require.NoError(t, err)
+			require.False(t, found)
 		})
 	}
 }

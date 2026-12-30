@@ -26,20 +26,59 @@ func PrepareImportAssociation(a AssocRecord, clock policy.Clock) (Prepared, erro
 	return newMutation(cmdDomain, in, 0, importAssociation), nil
 }
 
-func importAssociation(w *cmdScratch, s prefix.Scope, now int64, a importedAssociation) (any, error) {
-	for _, key := range [][16]byte{a.SourceID, a.TargetID} {
+func checkImportEndpoints(w *cmdScratch, s prefix.Scope, from, to [16]byte) error {
+	for _, key := range [][16]byte{from, to} {
 		if _, found, err := readHeaderScratch(w, s, key); err != nil {
-			return nil, err
+			return err
 		} else if !found {
-			return nil, ErrDanglingEndpoint
+			return ErrDanglingEndpoint
 		}
+	}
+	return nil
+}
+
+func importAssociation(w *cmdScratch, s prefix.Scope, now int64, a importedAssociation) (any, error) {
+	if err := checkImportEndpoints(w, s, a.SourceID, a.TargetID); err != nil {
+		return nil, err
 	}
 	if a.Edge.RelType == codec.RelSupersedes {
 		if err := importSupersession(w, s, now, a); err != nil {
 			return nil, err
 		}
+	} else {
+		k := AssociationKey{Src: a.SourceID, Dst: a.TargetID, RelType: a.Edge.RelType}
+		if _, found, err := w.Get(prefix.AssocEdgeKey(s, k.Src, uint16(k.RelType), k.Dst)); err != nil || found {
+			return nil, err
+		}
+		for _, key := range k.archiveKeys(s) {
+			if _, found, err := w.Get(key); err != nil || found {
+				return nil, err
+			}
+		}
 	}
 	return nil, writeAssocScratch(w, s, a.SourceID, a.TargetID, a.Edge)
+}
+
+func PrepareImportOrdinal(o codec.Ordinal) (Prepared, error) {
+	p, err := PreparePutOrdinal(o)
+	if err != nil {
+		return nil, err
+	}
+	return newMutation(cmdDomain, p.input, p.input.size(), func(w *cmdScratch, s prefix.Scope, _ int64, row encodedRow[codec.Ordinal]) (any, error) {
+		key := row.scopedKey(s)
+		_, parent, child, err := prefix.ParsePairKey(key)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkImportEndpoints(w, s, parent, child); err != nil {
+			return nil, err
+		}
+		if _, found, err := w.Get(key); err != nil || found {
+			return nil, err
+		}
+		w.Set(key, row.value)
+		return nil, nil
+	}), nil
 }
 
 type historicalLineage struct{ *scratchLineageReader }

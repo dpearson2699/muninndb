@@ -1,11 +1,15 @@
 package v2bridge
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/prefix"
@@ -53,6 +57,7 @@ func transferUpsert(v v2.View, h *codec.HeaderV2) (*transferredUpsert, error) {
 }
 
 type transfer struct {
+	source   string
 	episodes v2.View
 	space    codec.SpaceSpec
 	ids      []id
@@ -191,6 +196,7 @@ func (s *Store) copyVault(ctx context.Context, source, target [8]byte, merge boo
 		return 0, err
 	}
 	t.episodes = v
+	t.source = fmt.Sprintf("vault %x", v.Stamp().IncarnationID)
 	result, err := s.receive(ctx, target, t, merge, false, onCopy)
 	return result.EngramCount, err
 }
@@ -241,6 +247,8 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			}
 		}
 	}
+	var resume []id
+	pending := make(map[id]string)
 	planned := make(map[id]bool)
 	position := make(map[id]int, len(t.ids))
 	parents := make(map[id][]id)
@@ -252,6 +260,14 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if _, found, err := target.Memories().GetHeader(key); err != nil {
 			return result, err
 		} else if found {
+			rows, err := target.Memories().ListProvenance(key)
+			if err != nil {
+				return result, err
+			}
+			if marker := pendingLinks(rows); marker != "" {
+				pending[key] = marker
+				resume = append(resume, key)
+			}
 			position[key] = 0
 			continue
 		}
@@ -271,6 +287,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 	if err != nil {
 		return result, err
 	}
+	order = append(resume, order...)
 	for i, key := range order {
 		position[key] = i + 1
 	}
@@ -315,9 +332,43 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if err != nil {
 			return result, err
 		}
+		links := transferLinks{ordinals: ordinals[position[key]]}
+		var lineage []v2.Prepared
+		for _, a := range r.edges {
+			dst, err := endpoint(a.TargetID)
+			if err != nil {
+				return result, err
+			}
+			if dst < 0 || dst > position[key] {
+				continue
+			}
+			if a.Edge.RelType != codec.RelSupersedes {
+				links.edges = append(links.edges, a)
+			} else if planned[key] {
+				p, err := v2.PrepareImportAssociation(a, s.clock)
+				if err != nil {
+					return result, err
+				}
+				lineage = append(lineage, p)
+			}
+		}
+		for _, a := range r.incoming {
+			src, ok := position[a.SourceID]
+			if ok && src < position[key] && a.Edge.RelType != codec.RelSupersedes {
+				links.edges = append(links.edges, a)
+			}
+		}
+		if marker := pending[key]; marker != "" {
+			if err := links.finish(batch, t.source, r.memory, marker); err != nil {
+				return result, err
+			}
+			continue
+		}
 		e := r.memory
 		if reset {
-			e.ValidFrom = e.EffectiveValidFrom()
+			if e.IsExpired(now) {
+				e.ValidFrom = e.EffectiveValidFrom()
+			}
 			e.CreatedAt = now
 			e.UpdatedAt = now
 			e.LastAccess = now
@@ -347,40 +398,34 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 				return result, err
 			}
 		}
-		addEdge := func(a v2.AssocRecord) error {
-			p, err := v2.PrepareImportAssociation(a, s.clock)
-			return b.add(ctx, ws, p, err)
+		b.commands = append(b.commands, lineage...)
+		core := len(b.commands)
+		if err := links.prepare(b); err != nil {
+			return result, err
 		}
-		for _, a := range r.edges {
-			dst, err := endpoint(a.TargetID)
+		err = b.Commit()
+		if errors.Is(err, v2.ErrTooLarge) && len(b.commands) > core {
+			meta.Provenance.Detail, err = links.marker(t.source, e)
 			if err != nil {
 				return result, err
 			}
-			if dst < 0 || dst > position[key] {
-				continue
-			}
-			if err := addEdge(a); err != nil {
+			first := batch()
+			first.commands = b.commands[:core]
+			first.commands[0], err = v2.PrepareRecord(in, meta, s.clock)
+			if err != nil {
 				return result, err
 			}
+			err = first.Commit()
 		}
-		for _, a := range r.incoming {
-			src, ok := position[a.SourceID]
-			if !ok || src >= position[key] || a.Edge.RelType == codec.RelSupersedes {
-				continue
-			}
-			if err := addEdge(a); err != nil {
-				return result, err
-			}
-		}
-		for _, o := range ordinals[position[key]] {
-			if err := b.WriteOrdinal(ctx, ws, o.ParentID, o.ChildID, o.Ordinal); err != nil {
-				return result, err
-			}
-		}
-		if err := b.Commit(); err != nil {
+		if err != nil {
 			return result, err
 		}
 		result.EngramCount++
+		if meta.Provenance.Detail != "" {
+			if err := commitLinks(batch, key, b.commands[core:]); err != nil {
+				return result, err
+			}
+		}
 		result.TotalKeys += int64(len(b.commands))
 		if onCopy != nil {
 			onCopy(result.EngramCount)
@@ -392,6 +437,96 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	return result, nil
+}
+
+const pendingLinkPrefix = "pending links "
+const linksCopied = "copy-links"
+
+func pendingLinks(rows []codec.ProvenanceRecord) string {
+	var marker string
+	for _, row := range rows {
+		if row.Event == linksCopied {
+			return ""
+		}
+		if row.Event == "copy" && strings.HasPrefix(row.Detail, pendingLinkPrefix) {
+			marker = row.Detail
+		}
+	}
+	return marker
+}
+
+type transferLinks struct {
+	edges    []v2.AssocRecord
+	ordinals []codec.Ordinal
+}
+
+func (l transferLinks) marker(source string, e *storage.Engram) (string, error) {
+	slices.SortFunc(l.edges, func(a, b v2.AssocRecord) int {
+		return cmp.Or(storage.CompareULIDs(a.SourceID, b.SourceID), storage.CompareULIDs(a.TargetID, b.TargetID), cmp.Compare(a.Edge.RelType, b.Edge.RelType))
+	})
+	slices.SortFunc(l.ordinals, func(a, b codec.Ordinal) int {
+		return cmp.Or(storage.CompareULIDs(a.ParentID, b.ParentID), storage.CompareULIDs(a.ChildID, b.ChildID))
+	})
+	h := sha256.New()
+	if err := msgpack.NewEncoder(h).Encode([]any{source, e.Concept, e.Content, l.edges, l.ordinals}); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s%x", pendingLinkPrefix, h.Sum(nil)), nil
+}
+
+func (l transferLinks) prepare(b *StoreBatch) error {
+	for _, a := range l.edges {
+		p, err := v2.PrepareImportAssociation(a, b.s.clock)
+		if err := b.add(b.ctx, b.ws, p, err); err != nil {
+			return err
+		}
+	}
+	for _, o := range l.ordinals {
+		p, err := v2.PrepareImportOrdinal(o)
+		if err := b.add(b.ctx, b.ws, p, err); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l transferLinks) finish(batch func() *StoreBatch, source string, e *storage.Engram, pending string) error {
+	marker, err := l.marker(source, e)
+	if err != nil {
+		return err
+	}
+	if marker != pending {
+		return fmt.Errorf("unfinished copy of %s requires the original links: %w", e.ID, v2.ErrConflict)
+	}
+	b := batch()
+	if err := l.prepare(b); err != nil {
+		return err
+	}
+	return commitLinks(batch, e.ID, b.commands)
+}
+
+func commitLinks(batch func() *StoreBatch, key id, commands []v2.Prepared) error {
+	done, err := v2.PrepareAppendProvenance(key, codec.ProvenanceRecord{Event: linksCopied})
+	if err != nil {
+		return err
+	}
+	commands = append(commands, done)
+	size := len(commands)
+	for len(commands) > 0 {
+		b := batch()
+		size = min(size, len(commands))
+		b.commands = commands[:size]
+		err := b.Commit()
+		if errors.Is(err, v2.ErrTooLarge) && size > 1 {
+			size /= 2
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		commands = commands[size:]
+	}
+	return nil
 }
 
 func copyEpisodes(source, target v2.View, batch func() *StoreBatch) error {
@@ -673,6 +808,7 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 	t.read = func(key id) (*transferRecord, error) { return records[key], nil }
 	t.edges = func(key id) ([]v2.AssocRecord, error) { return records[key].edges, nil }
 	t.ordinals = func(key [16]byte) ([]codec.Ordinal, error) { return records[key].ordinals, nil }
+	t.source = fmt.Sprintf("archive %x", keys.VaultPrefix(m.Vault))
 	s.VaultPrefix(name)
 	return s.receive(ctx, ws, t, true, opts.ResetMetadata || m.ResetMetadata, nil)
 }
