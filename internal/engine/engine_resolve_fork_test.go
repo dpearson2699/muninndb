@@ -172,18 +172,26 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 			return gate.Nameable(h.ctx, h.eng.store, h.ws, eng)
 		})
 	}
-	if walk := resolve(); !walk.OK || walk.Head.ID.String() != head {
-		t.Fatalf("cold lookup: %+v", walk)
+	requireWarmHead := func() {
+		t.Helper()
+		if walk := resolve(); !walk.OK || walk.Head.ID.String() != head {
+			t.Fatalf("cold lookup: %+v", walk)
+		}
+		if walk := resolve(); !walk.OK || walk.Head.ID.String() != head || checked != 1 {
+			t.Fatalf("warm lookup: %+v, checked %d versions", walk, checked)
+		}
 	}
-	if walk := resolve(); !walk.OK || walk.Head.ID.String() != head || checked != 1 {
-		t.Fatalf("warm lookup: %+v, checked %d versions", walk, checked)
-	}
+	requireWarmHead()
 	if _, err := h.eng.Claim(h.ctx, "default", head, "another-crew", 300); err != nil {
 		t.Fatal(err)
 	}
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockHidden {
 		t.Fatalf("leased head: %+v", walk)
 	}
+	if release, err := h.eng.Release(h.ctx, "default", head, "another-crew"); err != nil || !release.Released {
+		t.Fatalf("release head: %+v, %v", release, err)
+	}
+	requireWarmHead()
 	v2test.SeedFork(t, h.db, "default", forkAt, keep, h.mustParse(rival))
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockAmbiguous {
 		t.Fatalf("late fork: %+v", walk)
