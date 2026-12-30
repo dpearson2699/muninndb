@@ -125,6 +125,19 @@ type importProgressChange struct {
 	expected, next string
 }
 
+func PrepareCheckImportOrdinal(expected uint64) Prepared {
+	return newMutation(cmdDomain, expected, 0, func(w *cmdScratch, s prefix.Scope, _ int64, expected uint64) (any, error) {
+		stats, err := readVaultStatsScratch(w, s)
+		if err != nil {
+			return nil, err
+		}
+		if stats.NextOrdinal != expected {
+			return nil, ErrConflict
+		}
+		return nil, nil
+	})
+}
+
 func PrepareAdvanceImportLinks(id [16]byte, marker string, completed, next int, done bool) (Prepared, error) {
 	if id == [16]byte{} || !strings.HasPrefix(marker, PendingLinkPrefix) || completed < 0 || next <= completed {
 		return nil, ErrInvalidRequest

@@ -832,10 +832,13 @@ func TestTransferInterruptedHub(t *testing.T) {
 	src := s.VaultPrefix("sample")
 	hub, old := storage.ULID{99}, storage.ULID{1}
 	const count = 48
-	for i := range count {
-		key := storage.ULID{byte(i + 1)}
-		_, err := s.WriteEngram(ctx, src, &storage.Engram{ID: key, Concept: "fruit", Content: key.String()})
+	write := func(t *testing.T, ws [8]byte, key storage.ULID) {
+		t.Helper()
+		_, err := s.WriteEngram(ctx, ws, &storage.Engram{ID: key, Concept: "fruit", Content: key.String()})
 		require.NoError(t, err)
+	}
+	for i := range count {
+		write(t, src, storage.ULID{byte(i + 1)})
 	}
 	b := s.NewBatch()
 	require.NoError(t, b.WriteKeyedEngram(ctx, src, &storage.Engram{ID: hub, Concept: "fruit", Content: "basket",
@@ -965,4 +968,49 @@ func TestTransferInterruptedHub(t *testing.T) {
 			require.False(t, found)
 		})
 	}
+	t.Run("later peer arrives independently", func(t *testing.T) {
+		dst := s.VaultPrefix("late")
+		peer := storage.ULID{100}
+		for i := range count {
+			write(t, dst, storage.ULID{byte(i + 1)})
+		}
+		write(t, src, peer)
+		require.NoError(t, s.WriteAssociation(ctx, src, peer, hub, &storage.Association{RelType: storage.RelSupports, Weight: .6}))
+		require.NoError(t, s.WriteOrdinal(ctx, src, hub, peer, 50))
+		work, cancel := context.WithCancel(ctx)
+		defer cancel()
+		afterCommit = cancel
+		_, err := s.MergeVaultData(work, src, dst, nil)
+		afterCommit = nil
+		require.ErrorIs(t, err, context.Canceled)
+		require.NoError(t, s.WriteOrdinal(ctx, src, hub, peer, 51))
+		_, err = s.MergeVaultData(ctx, src, dst, nil)
+		require.ErrorIs(t, err, v2.ErrConflict)
+		require.NoError(t, s.WriteOrdinal(ctx, src, hub, peer, 50))
+		inserted := false
+		stale := v2test.BeforeBatch(ctx, func() {
+			if !inserted {
+				inserted = true
+				write(t, dst, peer)
+			}
+		})
+		_, err = s.MergeVaultData(stale, src, dst, nil)
+		require.ErrorIs(t, err, v2.ErrConflict)
+		n, err := s.MergeVaultData(ctx, src, dst, nil)
+		require.NoError(t, err)
+		require.Zero(t, n)
+		weight, err := s.GetAssocWeight(ctx, dst, peer, hub)
+		require.NoError(t, err)
+		require.Equal(t, float32(.6), weight)
+		ordinal, found, err := s.ReadOrdinal(ctx, dst, hub, peer)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.EqualValues(t, 50, ordinal)
+		history, err := s.HistoryStore().Get(ctx, dst, hub)
+		require.NoError(t, err)
+		require.NotEmpty(t, history)
+		for _, entry := range history {
+			require.Empty(t, entry.Note)
+		}
+	})
 }
