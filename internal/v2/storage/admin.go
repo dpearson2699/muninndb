@@ -427,23 +427,24 @@ func PrepareCreateWorkflowVault(cfg codec.VaultConfig, capability codec.Capabili
 	return create, nil
 }
 
-type retirement struct {
-	name, next string
-	reclaim    bool
-	remove     bool
-	at         time.Time
+type VaultRetirement struct {
+	Name, RenameTo, MergeTarget string
+	Remove                      bool
+	ReclaimAt                   *time.Time
 }
 
-func PrepareVaultRetirement(name, next string, remove bool, reclaimAt *time.Time) (*PreparedBatch, error) {
-	if !isValidVaultName(name) || next != "" && !isValidVaultName(next) {
+func PrepareVaultRetirement(r VaultRetirement) (*PreparedBatch, error) {
+	if !isValidVaultName(r.Name) || r.RenameTo != "" && !isValidVaultName(r.RenameTo) {
 		return nil, ErrInvalidRequest
 	}
-	r := retirement{name: name, next: next, remove: remove}
-	if reclaimAt != nil {
-		r.reclaim = true
-		r.at = *reclaimAt
+	if r.MergeTarget != "" && (!isValidVaultName(r.MergeTarget) || r.MergeTarget == r.Name || !r.Remove || r.RenameTo != "" || r.ReclaimAt != nil) {
+		return nil, ErrInvalidRequest
 	}
-	return PrepareBatch(newMutation(cmdAdmin, r, len(name)+len(next), retireVault))
+	if r.ReclaimAt != nil {
+		at := *r.ReclaimAt
+		r.ReclaimAt = &at
+	}
+	return PrepareBatch(newMutation(cmdAdmin, r, len(r.Name)+len(r.RenameTo)+len(r.MergeTarget), retireVault))
 }
 
 func releaseNames(w *cmdScratch, s prefix.Scope, next string) error {
@@ -503,21 +504,91 @@ func reserveName(w *cmdScratch, s prefix.Scope, name string, now int64) error {
 	return nil
 }
 
-func retireVault(w *cmdScratch, s prefix.Scope, now int64, r retirement) (any, error) {
+func mergeContent(reader *scratchLineageReader, h *codec.HeaderV2, now int64) ([32]byte, bool, error) {
+	if h.State.IsRetired() || h.IsExpired(now) {
+		return [32]byte{}, false, nil
+	}
+	current, err := reader.isCurrentHead(h.ID)
+	if err != nil || !current {
+		return [32]byte{}, false, err
+	}
+	key, _, found, err := storedPublicContent(reader, h)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	if !found {
+		return [32]byte{}, false, ErrConflict
+	}
+	return NativeContentKey(h.Concept, key), true, nil
+}
+
+func verifyMergeTarget(w *cmdScratch, source prefix.Scope, name string, now int64) error {
+	reg, found, err := scratchRow(w, prefix.GlobalVaultByNameKey(source.DatasetID, name), codec.DecodeVaultRegistration)
+	if err != nil {
+		return err
+	}
+	if !found || reg.AuthOnly || reg.VaultID == source.VaultID {
+		return ErrConflict
+	}
+	src := &scratchLineageReader{scratch: w, scope: source}
+	dst := &scratchLineageReader{scratch: w, scope: prefix.Scope{DatasetID: source.DatasetID, VaultID: reg.VaultID, IncarnationID: reg.IncarnationID}}
+	headers := prefix.VaultKindRange(prefix.VaultAuthoritative, source, prefix.KindAuthHeaderV2)
+	for {
+		rows, err := w.scanWindow(headers.Lower, headers.Upper, 128)
+		if err != nil || len(rows) == 0 {
+			return err
+		}
+		for _, row := range rows {
+			h, err := codec.DecodeHeaderV2(row.Value)
+			if err != nil {
+				return err
+			}
+			target, found, err := dst.GetHeader(h.ID)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return ErrConflict
+			}
+			want, live, err := mergeContent(src, h, now)
+			if err != nil {
+				return err
+			}
+			if !live {
+				continue
+			}
+			got, live, err := mergeContent(dst, target, now)
+			if err != nil {
+				return err
+			}
+			if !live || got != want {
+				return ErrConflict
+			}
+		}
+		headers.Lower = prefix.PrefixUpperBound(rows[len(rows)-1].Key)
+	}
+}
+
+func retireVault(w *cmdScratch, s prefix.Scope, now int64, r VaultRetirement) (any, error) {
 	reg, err := registration(w, s)
 	if err != nil {
 		return nil, err
 	}
-	if reg.Name != r.name {
+	if reg.Name != r.Name {
 		return nil, ErrVaultNotFound
 	}
+	if r.MergeTarget != "" {
+		if err := verifyMergeTarget(w, s, r.MergeTarget, now); err != nil {
+			return nil, err
+		}
+	}
 	cfgKey := prefix.GlobalVaultConfigKey(s.DatasetID, s.VaultID)
-	if r.reclaim {
+	if r.ReclaimAt != nil {
 		cfg, ok, err := scratchRow(w, cfgKey, codec.DecodeVaultConfig)
 		if err != nil {
 			return nil, err
 		}
-		if !ok || cfg.Public || cfg.WorkflowExpiresAt == nil || !r.at.After(*cfg.WorkflowExpiresAt) {
+		if !ok || cfg.Public || cfg.WorkflowExpiresAt == nil || !r.ReclaimAt.After(*cfg.WorkflowExpiresAt) {
 			return nil, ErrConflict
 		}
 		stats, err := readVaultStatsScratch(w, s)
@@ -551,25 +622,25 @@ func retireVault(w *cmdScratch, s prefix.Scope, now int64, r retirement) (any, e
 		if err != nil {
 			return nil, err
 		}
-		if !ok || cap.Vault != r.name || cap.ID != idx.ID {
+		if !ok || cap.Vault != r.Name || cap.ID != idx.ID {
 			return nil, ErrConflict
 		}
 		hashes = append(hashes, cap.StorageHash)
 		capabilities.remove(w, s, idx)
 	}
-	if r.remove || r.reclaim || r.next != "" || reg.AuthOnly {
+	if r.Remove || r.ReclaimAt != nil || r.RenameTo != "" || reg.AuthOnly {
 		if reg.ReservedBy != [16]byte{} {
 			return nil, ErrConflict
 		}
-		if err := releaseNames(w, s, r.next); err != nil {
+		if err := releaseNames(w, s, r.RenameTo); err != nil {
 			return nil, err
 		}
-		if r.next != "" {
-			if err := reserveName(w, s, r.name, now); err != nil {
+		if r.RenameTo != "" {
+			if err := reserveName(w, s, r.Name, now); err != nil {
 				return nil, err
 			}
 		}
-		return hashes, changeRegisteredVault(w, s, reg, r.name, r.next)
+		return hashes, changeRegisteredVault(w, s, reg, r.Name, r.RenameTo)
 	}
 	w.Delete(cfgKey)
 	return hashes, nil

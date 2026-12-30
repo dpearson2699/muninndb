@@ -235,7 +235,7 @@ func (s *v2Store) retire(name, next string, reclaimAt *time.Time) ([]string, err
 	if err != nil {
 		return nil, err
 	}
-	cmd, err := storage.PrepareVaultRetirement(name, next, false, reclaimAt)
+	cmd, err := storage.PrepareVaultRetirement(storage.VaultRetirement{Name: name, RenameTo: next, ReclaimAt: reclaimAt})
 	if err != nil {
 		return nil, err
 	}

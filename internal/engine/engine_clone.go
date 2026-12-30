@@ -170,7 +170,7 @@ func (e *Engine) copyVault(ctx context.Context, job *vaultjob.Job, source, targe
 		if err := e.refuseNonLeaderWrite(); err != nil {
 			return err
 		}
-		if err := e.clearVault(ctx, job.Source, true); err != nil {
+		if err := e.clearVault(ctx, job.Source, &storage.VaultRetirement{MergeTarget: job.Target}); err != nil {
 			return fmt.Errorf("post-merge source cleanup: %w", err)
 		}
 	}

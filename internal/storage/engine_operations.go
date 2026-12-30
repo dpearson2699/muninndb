@@ -15,9 +15,14 @@ type ContentMatch struct {
 	ValidFrom, ValidUntil time.Time
 }
 
+type VaultRetirement struct {
+	RenameTo    string
+	MergeTarget string
+}
+
 type EngineOperations interface {
 	RebuildFTS(context.Context, [8]byte) (int64, error)
-	RetireVault(context.Context, string, string) ([][]byte, error)
+	RetireVault(context.Context, string, VaultRetirement) ([][]byte, error)
 	VaultOwner([8]byte) (string, error)
 	ResetEmbeddings(context.Context, [8]byte) (int64, error)
 	ApplyEmbeddingAtomic(ctx context.Context, ws [8]byte, id ULID, vec []float32, flag uint16, expectedInputHash [32]byte, autoLinks []EmbeddingAutoLink) (bool, error)

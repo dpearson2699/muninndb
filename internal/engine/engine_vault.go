@@ -151,14 +151,14 @@ func (e *Engine) ClearVault(ctx context.Context, vaultName string) error {
 		return err
 	}
 	defer release()
-	return e.vaultOpError(e.clearVault(opCtx, vaultName, false))
+	return e.vaultOpError(e.clearVault(opCtx, vaultName, nil))
 }
 
-func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) error {
+func (e *Engine) clearVault(ctx context.Context, vaultName string, retirement *storage.VaultRetirement) error {
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
-	if !remove && e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, nil) {
+	if retirement == nil && e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, nil) {
 		return ErrVaultJobActive
 	}
 
@@ -176,20 +176,20 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	defer finish()
 
 	var retiredPrincipals []string
-	if remove {
-		retiredPrincipals, err = e.retireVault(ctx, vaultName, "")
+	if retirement != nil {
+		retiredPrincipals, err = e.retireVault(ctx, vaultName, *retirement)
 	} else {
 		_, err = e.store.ClearVault(ctx, ws)
 	}
 	if err != nil {
 		return fmt.Errorf("clear vault %q: %w", vaultName, err)
 	}
-	if remove && e.authStore != nil {
+	if retirement != nil && e.authStore != nil {
 		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
 	e.evictVault(vaultName, ws)
-	if remove {
+	if retirement != nil {
 		e.vaultMu.Delete(vaultName)
 	} else if e.semantic != nil {
 		if err := e.semantic.initializeSpace(ctx, vaultName, ws); err != nil {
@@ -296,7 +296,7 @@ func (e *Engine) DeleteVault(ctx context.Context, vaultName string) error {
 		return err
 	}
 	defer release()
-	return e.clearVault(opCtx, vaultName, true)
+	return e.clearVault(opCtx, vaultName, &storage.VaultRetirement{})
 }
 
 func (e *Engine) reserveVaultDeletion(ctx context.Context, name string, merging *vaultjob.Job) (func(), error) {
@@ -414,7 +414,7 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	unlock := e.noveltyLocks.Lock(ws)
 	defer unlock()
 	var retiredPrincipals []string
-	retiredPrincipals, err = e.retireVault(ctx, oldName, newName)
+	retiredPrincipals, err = e.retireVault(ctx, oldName, storage.VaultRetirement{RenameTo: newName})
 	if err != nil {
 		return fmt.Errorf("rename vault storage: %w", err)
 	}
@@ -493,8 +493,8 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 	return err
 }
 
-func (e *Engine) retireVault(ctx context.Context, name, next string) ([]string, error) {
-	hashes, err := e.store.RetireVault(ctx, name, next)
+func (e *Engine) retireVault(ctx context.Context, name string, retirement storage.VaultRetirement) ([]string, error) {
+	hashes, err := e.store.RetireVault(ctx, name, retirement)
 	var principals []string
 	for _, hash := range hashes {
 		principals = append(principals, auth.CapabilityPrincipal(hash))

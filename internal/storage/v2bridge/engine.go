@@ -122,8 +122,11 @@ func (s *Store) DeleteVaultNameOnly(ctx context.Context, name string, ws [8]byte
 	return emptyVaultError(err)
 }
 
-func (s *Store) RetireVault(ctx context.Context, name, next string) ([][]byte, error) {
-	cmd, err := v2.PrepareVaultRetirement(name, next, true, nil)
+func (s *Store) RetireVault(ctx context.Context, name string, retirement storage.VaultRetirement) ([][]byte, error) {
+	next := retirement.RenameTo
+	cmd, err := v2.PrepareVaultRetirement(v2.VaultRetirement{
+		Name: name, RenameTo: next, MergeTarget: retirement.MergeTarget, Remove: true,
+	})
 	if err != nil {
 		return nil, err
 	}

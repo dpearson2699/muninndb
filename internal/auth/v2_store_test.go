@@ -470,7 +470,7 @@ func TestV2UnboundKeyAfterRename(t *testing.T) {
 	token, key, err := s.GenerateAPIKey("original", "reader", auth.ModeFull, nil)
 	require.NoError(t, err)
 	require.NoError(t, s.APIKeyStillValid(&key))
-	_, err = vaults.RetireVault(t.Context(), "original", "renamed")
+	_, err = vaults.RetireVault(t.Context(), "original", legacy.VaultRetirement{RenameTo: "renamed"})
 	require.NoError(t, err)
 	_, err = s.ValidateAPIKey(token)
 	require.Error(t, err)

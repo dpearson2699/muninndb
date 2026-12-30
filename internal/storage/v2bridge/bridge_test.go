@@ -605,7 +605,7 @@ func TestReceiptSweepSkipsRetiredAndReplacedVaults(t *testing.T) {
 	require.NoError(t, err)
 
 	sweep := v2bridge.New(beforeSubmitBackend{f.db, sync.OnceFunc(func() {
-		_, err := f.RetireVault(ctx, "gone", "")
+		_, err := f.RetireVault(ctx, "gone", storage.VaultRetirement{})
 		require.NoError(t, err)
 		_, err = f.ClearVault(ctx, f.ws)
 		require.NoError(t, err)
@@ -629,7 +629,7 @@ func TestAssociationCleanupLeavesRetiredVaultAbsent(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx := t.Context()
 	require.NoError(t, f.CreateVault(ctx, "sample"))
-	_, err := f.RetireVault(ctx, "sample", "")
+	_, err := f.RetireVault(ctx, "sample", storage.VaultRetirement{})
 	require.NoError(t, err)
 	ws := f.ResolveVaultPrefix("sample")
 	_, err = f.GCArchivedEdges(ctx, ws)

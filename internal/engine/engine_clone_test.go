@@ -722,6 +722,37 @@ func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {
 	}
 }
 
+func TestDeletingMergePreservesRestoredSource(t *testing.T) {
+	e, done := testEnv(t)
+	defer done()
+	ctx := t.Context()
+	row, err := e.Write(ctx, writeReq("river", "ferry", "Pier one"))
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: "river", ID: row.ID})
+	require.NoError(t, err)
+	require.NoError(t, e.RegisterVaultName("harbor"))
+	merge := func(remove bool, want vaultjob.Status) {
+		t.Helper()
+		job, err := e.StartMerge(ctx, "river", "harbor", remove)
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, want, job.GetStatus(), job.GetErr())
+	}
+	merge(false, vaultjob.StatusDone)
+	_, err = e.Restore(ctx, "river", row.ID)
+	require.NoError(t, err)
+	merge(true, vaultjob.StatusError)
+	live, err := e.Read(ctx, &mbp.ReadRequest{Vault: "river", ID: row.ID, ReadOnly: true})
+	require.NoError(t, err)
+	require.EqualValues(t, storage.StateActive, live.State)
+	require.Equal(t, "Pier one", live.Content)
+	_, err = e.Restore(ctx, "harbor", row.ID)
+	require.NoError(t, err)
+	merge(true, vaultjob.StatusDone)
+	require.False(t, e.VaultNameExists("river"))
+}
+
 func TestDeletingMergePreservesIncompatibleVaults(t *testing.T) {
 	for _, mismatch := range []string{"model", "width"} {
 		t.Run(mismatch, func(t *testing.T) {
