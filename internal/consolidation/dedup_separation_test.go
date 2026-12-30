@@ -156,15 +156,20 @@ func TestDivergesOnLoadBearingToken(t *testing.T) {
 		{"european decimal not collapsed to 15", eng("margin", "Margin is 1,5 percent"),
 			eng("margin", "Margin is 15 percent"), true},
 
-		// Documented BLIND SPOTS — the guard does NOT catch these yet, so it reports
-		// diverge=false (they would merge). Pinned so a future broadening is a
-		// deliberate change to these expectations, not a silent one.
-		{"BLIND: same number different currency", eng("price", "It costs $99"),
-			eng("price", "It costs 99 euros"), false},
-		{"BLIND: entity swap", eng("office", "The office is in Boston"),
-			eng("office", "The office is in NYC"), false},
-		{"BLIND: spelled-out numbers", eng("runway", "Runway is eight months"),
-			eng("runway", "Runway is nine months"), false},
+		{"same number different currency", eng("price", "It costs $99"),
+			eng("price", "It costs 99 euros"), true},
+		{"currency symbols", eng("price", "It costs £99"), eng("price", "It costs €99"), true},
+		{"attached units", eng("dose", "Take 10mg daily"), eng("dose", "Take 10g daily"), true},
+		{"entity swap", eng("office", "The office is in Boston"),
+			eng("office", "The office is in NYC"), true},
+		{"spelled-out numbers", eng("runway", "Runway is eight months"),
+			eng("runway", "Runway is nine months"), true},
+		{"two substitutions", eng("schedule", "Marta covers the morning shift"),
+			eng("schedule", "Ari covers the afternoon shift"), true},
+		{"role reversal", eng("policy", "Marta must approve Ari"),
+			eng("policy", "Ari must approve Marta"), true},
+		{"repeated name", eng("policy", "Marta must approve Marta"),
+			eng("policy", "Marta must approve Marta."), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,5 +181,45 @@ func TestDivergesOnLoadBearingToken(t *testing.T) {
 				t.Errorf("diverge is asymmetric for %q | %q", tc.a.Content, tc.b.Content)
 			}
 		})
+	}
+}
+
+func TestDreamPreservesDistinctClaims(t *testing.T) {
+	const vault = "notes"
+	rows := dreamRows(20)
+	for i := 2; i <= 5; i++ {
+		rows[i] = rows[1]
+	}
+	rows[1].Trust = storage.TrustInferred
+	rows[2].Trust = storage.TrustUntrusted
+	rows[3].Importance = .98
+	rows[4].MemoryType = storage.TypeDecision
+	rows[5].State = storage.StatePaused
+	rows[6].Content = "My favourite colour is purple."
+	rows[7].Content = "My favourite colour is cyan."
+	rows[7].Embedding = rows[6].Embedding
+	w, ids := writeDreamRows(t, vault, rows)
+	store := w.Engine.Store()
+	ws := store.ResolveVaultPrefix(vault)
+	for _, dry := range []bool{true, false} {
+		r := runDream(t, w, vault, dry).Reports[0]
+		if r.DedupClusters != 2 || r.DedupSeparated != 5 || r.MergedEngrams != 1 {
+			t.Errorf("dry=%t: got %d clusters, %d separated, %d merged, want 2, 5, 1", dry, r.DedupClusters, r.DedupSeparated, r.MergedEngrams)
+		}
+		for i, id := range ids[:8] {
+			row, err := store.GetEngramUncached(t.Context(), ws, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := storage.StateActive
+			if i == 5 {
+				want = storage.StatePaused
+			} else if i == 1 && !dry {
+				want = storage.StateArchived
+			}
+			if row.State != want {
+				t.Errorf("dry=%t: row %d is %s, want %s", dry, i, row.State, want)
+			}
+		}
 	}
 }

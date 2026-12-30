@@ -219,7 +219,7 @@ func TestDedupArchiveRequiresCompleteClusterWrite(t *testing.T) {
 }
 
 func TestDreamRejectsStaleMerge(t *testing.T) {
-	for _, change := range []string{"edit after scan", "forget winner at commit", "replace member vector at commit"} {
+	for _, change := range []string{"edit after scan", "change member trust after scan", "pause winner after scan", "forget winner at commit", "replace member vector at commit"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := t.Context()
 			db := v2test.New(t)
@@ -239,6 +239,12 @@ func TestDreamRejectsStaleMerge(t *testing.T) {
 			case "edit after scan":
 				rows[1].Content = "Paris is not the capital."
 				require.NoError(t, other.EditInput(ctx, ws, &rows[1]))
+			case "change member trust after scan":
+				require.NoError(t, other.UpdateTrust(ctx, ws, member, storage.TrustVerified))
+			case "pause winner after scan":
+				paused := storage.StatePaused
+				_, err = other.CompareAndSet(ctx, ws, winner, storage.CASCondition{}, storage.CASMutation{State: &paused})
+				require.NoError(t, err)
 			case "forget winner at commit":
 				publisher.BeforeSubmit = func() error {
 					publisher.BeforeSubmit = nil
