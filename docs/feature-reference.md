@@ -347,9 +347,9 @@ The result and the history links commit together. Searching for the old wording 
 
 ### Preview near-duplicates offline
 
-Dreaming is opt-in. Stop the server, then run `muninn dream --dry-run --scope work` to preview one vault. The preview requires an existing v2 database and makes no changes. To apply the pass, run `muninn dream --scope work`. Omitting `--scope` selects all vaults. Embedded callers can use `DB.Dream` and check each vault's `Errors` in the report.
+Dreaming is opt-in. Stop the server, then run `muninn dream --dry-run --scope work` to preview one vault. The preview reads an existing v2 database without changing it. To preview a v2 backup while the server runs, use `muninn dream --dry-run --data-dir /path/to/backup --scope work`. To apply the pass, run `muninn dream --scope work`. Omitting `--scope` selects all vaults. Embedded callers can use `DB.Dream` and check each vault's `Errors` in the report.
 
-Dream uses stored embeddings. It skips protected legal vaults and requires at least 20 eligible memories with embeddings per vault. It excludes archived and deleted records, version histories, key-based upserts and memories with explicit validity bounds. A pass can archive up to 100 near-duplicates per vault. Similarity and text checks can miss paraphrases or differences in meaning.
+Dream uses stored embeddings. It skips protected legal vaults and requires at least 20 eligible memories with embeddings per vault. It excludes archived and deleted records, version histories, key-based upserts and memories with explicit validity bounds. For identical text, dream keeps distinct concepts separate. It ignores case and surrounding whitespace when comparing these names. A pass can archive up to 100 near-duplicates per vault. Similarity and text checks can miss paraphrases or differences in meaning.
 
 ---
 
