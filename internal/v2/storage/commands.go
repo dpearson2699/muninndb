@@ -407,7 +407,8 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		}
 	}
 
-	if cmd.dedupByContent && (cmd.initial == nil || cmd.initial.Provenance.Event != "evolve") {
+	copying := cmd.initial != nil && cmd.initial.Provenance.Event == "copy"
+	if cmd.dedupByContent && !copying && (cmd.initial == nil || cmd.initial.Provenance.Event != "evolve") {
 		existing, err := cmd.duplicateOwner(scratch, scope, nowNs)
 		if err != nil {
 			return RememberResult{}, err
@@ -605,7 +606,8 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		return RememberResult{}, err
 	}
 
-	if cmd.dedupByContent {
+	historical := copying && (cmd.initial.Superseded || cmd.initial.State.IsRetired())
+	if cmd.dedupByContent && !historical {
 		encPtr, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: hdr.ID})
 		if err != nil {
 			return RememberResult{}, err

@@ -81,6 +81,14 @@ func TestBatchSupersededContentOwner(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.store.Submit(t.Context(), e.full, batch)
 	require.ErrorIs(t, err, lineage.ErrEvolveTargetSuperseded)
+	imported, err := PrepareImportAssociation(AssocRecord{
+		SourceID: repeat.id, TargetID: original, Edge: codec.AssocEdge{RelType: codec.RelSupersedes, Weight: 1},
+	}, e.clock)
+	require.NoError(t, err)
+	batch, err = PrepareBatch(update, repeat, imported)
+	require.NoError(t, err)
+	_, err = e.store.Submit(t.Context(), e.full, batch)
+	require.ErrorIs(t, err, lineage.ErrEvolveTargetSuperseded)
 	view := domainPin(t, e.store, e.read)
 	stats, err := view.Stats()
 	require.NoError(t, err)

@@ -16,6 +16,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
@@ -374,6 +375,9 @@ func DecodeArchiveEngram(key ULID, raw []byte) (*Engram, error) {
 	e, err := erf.DecodeAt(key, raw)
 	if err != nil {
 		return nil, err
+	}
+	if binary.BigEndian.Uint64(raw[erf.OffsetValidFrom:]) == 0 {
+		e.ValidFrom = time.Time{}
 	}
 	return fromERFEngram(e), nil
 }

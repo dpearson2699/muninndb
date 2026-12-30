@@ -54,7 +54,7 @@ func (r historicalLineage) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 
 func importSupersession(w *cmdScratch, s prefix.Scope, now int64, a importedAssociation) error {
 	reader := historicalLineage{&scratchLineageReader{scratch: w, scope: s}}
-	plan, err := lineage.Declare(reader, nil, lineage.DeclareRequest{
+	plan, err := reader.declareWith(reader, nil, lineage.DeclareRequest{
 		Kind: codec.SupersedeKindLink, SuccessorID: a.SourceID, PredecessorIDs: [][16]byte{a.TargetID}, NewLineageID: a.lineageID, DeclaredAtNs: a.Edge.CreatedAtNs,
 	})
 	if err != nil || plan.NoOp {

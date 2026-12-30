@@ -265,6 +265,7 @@ func PrepareFlagContradiction(a, b [16]byte) (*PreparedFlagContradiction, error)
 }
 
 type RecordMetadata struct {
+	Superseded                bool
 	ExpectedUpsertOwner       [16]byte
 	Stages                    []codec.DigestState
 	State                     codec.LifecycleState

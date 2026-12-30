@@ -59,7 +59,11 @@ func scanSuperseders(reader pebble.Reader, lo []byte, staged *cmdScratch, except
 }
 
 func (r *scratchLineageReader) declare(gate *lineage.VisibilityGate, req lineage.DeclareRequest) (lineage.Plan, error) {
-	plan, metadataErr := lineage.Declare(r, gate, req)
+	return r.declareWith(r, gate, req)
+}
+
+func (r *scratchLineageReader) declareWith(reader lineage.StoreReader, gate *lineage.VisibilityGate, req lineage.DeclareRequest) (lineage.Plan, error) {
+	plan, metadataErr := lineage.Declare(reader, gate, req)
 	h := req.SuccessorHeader
 	keyed := req.Kind == codec.SupersedeKindInline && len(req.PredecessorIDs) == 1 && h != nil && h.Ownership == codec.OwnershipUpsert
 	if metadataErr != nil {

@@ -368,3 +368,94 @@ func TestTransferMinimalSpace(t *testing.T) {
 	require.True(t, ok)
 	f.check(t)
 }
+
+func TestTransferContentHistory(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	at := time.Unix(0, f.clock.NowUnixNano()).UTC()
+	old, successor, fresh := storage.ULID{3}, storage.ULID{1}, storage.ULID{2}
+	content := storage.Engram{ID: old, Concept: "fruit", Content: "pear", DedupMode: storage.DedupByContent}
+	_, err := f.WriteEngram(ctx, ws, &content)
+	require.NoError(t, err)
+	revision := storage.Engram{ID: successor, Concept: "fruit", Content: "plum", CreatedAt: at, ValidFrom: at,
+		Associations: []storage.Association{{TargetID: old, RelType: storage.RelSupersedes, Weight: 1}}}
+	b := f.NewBatch()
+	require.NoError(t, b.WriteKeyedEngram(ctx, ws, &revision, "recipe", storage.ULID{}))
+	require.NoError(t, b.Commit())
+	content.ID = fresh
+	got, err := f.WriteEngram(ctx, ws, &content)
+	require.NoError(t, err)
+	require.Equal(t, fresh, got)
+
+	f.clock.Advance(time.Hour)
+	now := time.Unix(0, f.clock.NowUnixNano()).UTC()
+	evolved := storage.Engram{ID: storage.ULID{4}, Concept: "fruit", Content: "apple", CreatedAt: now, ValidFrom: now, DedupMode: storage.DedupByContent}
+	b = f.NewBatch()
+	require.NoError(t, b.WriteEngramOp(ctx, ws, &evolved, "evolve"))
+	require.NoError(t, b.WriteAssociation(ctx, ws, evolved.ID, successor, &storage.Association{RelType: storage.RelSupersedes, Weight: 1}))
+	require.NoError(t, b.SupersedeEngram(ctx, ws, successor, now))
+	require.NoError(t, b.Commit())
+
+	for _, mode := range []string{"clone", "import"} {
+		t.Run(mode, func(t *testing.T) {
+			dst := f.VaultPrefix(mode)
+			var err error
+			if mode == "clone" {
+				_, err = f.CloneVaultData(ctx, ws, dst, nil)
+			} else {
+				var buf bytes.Buffer
+				_, err = f.ExportVaultData(ctx, ws, "sample", storage.ExportOpts{}, &buf)
+				require.NoError(t, err)
+				_, err = f.ImportVaultData(ctx, dst, mode, storage.ImportOpts{}, &buf)
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 4, f.GetVaultCount(ctx, dst))
+			prev, err := f.GetEngram(ctx, dst, old)
+			require.NoError(t, err)
+			require.Equal(t, storage.DedupByContent, prev.DedupMode)
+			require.Zero(t, prev.ValidFrom)
+			require.Zero(t, prev.ValidUntil)
+			keyed, err := f.GetEngram(ctx, dst, successor)
+			require.NoError(t, err)
+			require.Equal(t, at, keyed.ValidFrom)
+			successors, err := f.SupersedersOf(ctx, dst, old)
+			require.NoError(t, err)
+			require.Equal(t, []storage.ULID{successor}, successors)
+			for _, want := range []storage.Engram{content, evolved} {
+				id, err := f.WriteEngram(ctx, dst, &storage.Engram{Concept: want.Concept, Content: want.Content, DedupMode: storage.DedupByContent})
+				require.NoError(t, err)
+				require.Equal(t, want.ID, id)
+			}
+		})
+	}
+}
+
+func TestMergeRejectsConcurrentSupersederOnRetry(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws, dst := t.Context(), f.ws, f.VaultPrefix("merge")
+	old := f.write(t, "fruit")
+	f.clock.Advance(time.Hour)
+	replace := func(vault [8]byte, key string) storage.ULID {
+		e := &storage.Engram{Concept: "fruit", Content: key,
+			Associations: []storage.Association{{TargetID: old, RelType: storage.RelSupersedes, Weight: 1}}}
+		b := f.NewBatch()
+		require.NoError(t, b.WriteKeyedEngram(ctx, vault, e, key, storage.ULID{}))
+		require.NoError(t, b.Commit())
+		return e.ID
+	}
+	rival := replace(ws, "pear")
+	var winner storage.ULID
+	for range 2 {
+		_, err := f.MergeVaultData(ctx, ws, dst, func(n int64) {
+			if n == 1 {
+				winner = replace(dst, "plum")
+			}
+		})
+		require.ErrorIs(t, err, lineage.ErrEvolveTargetSuperseded)
+		_, err = f.GetEngram(ctx, dst, rival)
+		require.ErrorIs(t, err, storage.ErrNotFound)
+		got, err := f.SupersedersOf(ctx, dst, old)
+		require.NoError(t, err)
+		require.Equal(t, []storage.ULID{winner}, got)
+	}
+}
