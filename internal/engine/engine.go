@@ -345,42 +345,26 @@ type Engine struct {
 	evolveLocks  [upsertKeyStripes]sync.Mutex
 	lineageHeads lineageHeadCache
 
-	// dedupReinforceTimes tracks, per engram ID, the last time the content-hash
-	// dedup channel (#682) reinforced it via TouchAccess — keyed separately
-	// from Engram.LastAccess because LastAccess is set to "now" by the ORIGINAL
-	// write too, so gating on LastAccess directly would make the very first
-	// duplicate-content submission (the common case: a retry moments after the
-	// original write) look like it's already "within the cap window" and
-	// wrongly skip reinforcement. This map remembers only dedup-channel
-	// touches, so the 1/day cap (dedupReinforceCap) applies to repeated
-	// dedup hits, not to the first one. In-memory/process-local — a soft
-	// anti-runaway cap, not a security invariant.
 	dedupReinforceTimes sync.Map
 }
 
 const upsertKeyStripes = 256
 
-// shouldDedupReinforce reports whether id is due for a content-hash dedup
-// reinforcement (#682). This is a SOFT rate cap, not a strict mutex: the
-// first-ever hit for an id is claimed atomically (LoadOrStore), but the
-// cap-window-elapsed path below is check-then-Store, so two callers that race
-// past the window for the same id can both reinforce once. That is acceptable —
-// the cap only bounds runaway reinforcement from repeated duplicate writes to
-// roughly one per window; an occasional extra bump under a rare exact race does
-// not distort decay. If it ever needs to be strict, switch the elapsed path to
-// CompareAndSwap on a comparable stored value.
-func (e *Engine) shouldDedupReinforce(id storage.ULID) bool {
-	now := time.Now()
-	v, loaded := e.dedupReinforceTimes.LoadOrStore(id, now)
+type dedupReinforceKey struct {
+	incarnation string
+	id          storage.ULID
+}
+
+func (e *Engine) shouldDedupReinforce(key dedupReinforceKey, now time.Time) bool {
+	v, loaded := e.dedupReinforceTimes.LoadOrStore(key, now)
 	if !loaded {
-		return true // first time this id has hit the dedup channel
+		return true
 	}
 	last := v.(time.Time)
 	if now.Sub(last) < dedupReinforceCap {
 		return false
 	}
-	// Cap window elapsed — claim it for this call (soft: see doc comment).
-	e.dedupReinforceTimes.Store(id, now)
+	e.dedupReinforceTimes.Store(key, now)
 	return true
 }
 
@@ -1310,7 +1294,8 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	key := writeContentKey(wsPrefix, eng)
 	unlock := sync.OnceFunc(e.contentLocks.Lock(key))
 	defer unlock()
-	existing, err := e.store.FindDuplicate(ctx, key.ws, key.match(req.Content), time.Now())
+	now := time.Now()
+	existing, err := e.store.FindDuplicate(ctx, key.ws, key.match(req.Content), now)
 	if err != nil {
 		return nil, err
 	}
@@ -1320,7 +1305,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 			e.recordOperation(ctx, opID, existing.ID.String())
 		}
 		releaseOp()
-		return e.reinforceDuplicate(ctx, wsPrefix, existing), nil
+		return e.reinforceDuplicate(ctx, wsPrefix, req.Vault, existing, now), nil
 	}
 
 	p, err := e.prepareNewWrite(ctx, wsPrefix, req, eng, writeStart)

@@ -206,7 +206,7 @@ func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []pen
 	}
 	for j, p := range pending {
 		if eng := existing[j]; eng != nil {
-			b.responses[p.index] = e.reinforceDuplicate(ctx, keys[j].ws, eng)
+			b.responses[p.index] = e.reinforceDuplicate(ctx, keys[j].ws, b.requests[p.index].Vault, eng, now)
 		}
 	}
 	for i, first := range duplicates {

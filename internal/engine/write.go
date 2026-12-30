@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -172,8 +173,9 @@ func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRe
 	return edges, nil
 }
 
-func (e *Engine) reinforceDuplicate(ctx context.Context, ws [8]byte, eng *storage.Engram) *mbp.WriteResponse {
-	if e.shouldDedupReinforce(eng.ID) {
+func (e *Engine) reinforceDuplicate(ctx context.Context, ws [8]byte, vault string, eng *storage.Engram, now time.Time) *mbp.WriteResponse {
+	key := dedupReinforceKey{incarnation: e.store.VaultIncarnation(cmp.Or(vault, "default")), id: eng.ID}
+	if e.shouldDedupReinforce(key, now) {
 		_ = e.store.TouchAccess(ctx, ws, eng.ID)
 	}
 	return &mbp.WriteResponse{ID: eng.ID.String(), CreatedAt: eng.CreatedAt.UnixNano(), Hint: "duplicate_content"}

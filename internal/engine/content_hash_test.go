@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -433,6 +434,54 @@ func TestDuplicateWriteReinforcesAccessCount(t *testing.T) {
 	if !engAfter.LastAccess.After(lastAccessBefore) {
 		t.Error("LastAccess should be updated after duplicate write")
 	}
+}
+
+func TestDuplicateWriteReinforcesOncePerVaultIncarnation(t *testing.T) {
+	e, done := testEnv(t)
+	defer done()
+	ctx := t.Context()
+	request := func(vault string) *mbp.WriteRequest {
+		return writeReq(vault, "ferry", "Dock one")
+	}
+	original, err := e.Write(ctx, request("default"))
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	wait := func(job *vaultjob.Job, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	}
+	checkCount := func(vault string, want uint32) {
+		t.Helper()
+		row, err := e.Read(ctx, &mbp.ReadRequest{Vault: vault, ID: original.ID, ReadOnly: true})
+		require.NoError(t, err)
+		require.Equal(t, want, row.AccessCount, vault)
+	}
+
+	wait(e.StartClone(ctx, "default", "copy"))
+	first, err := e.Write(ctx, request("copy"))
+	require.NoError(t, err)
+	require.Equal(t, original.ID, first.ID)
+	checkCount("copy", 1)
+	require.NoError(t, e.RenameVault(ctx, "copy", "moved"))
+	_, err = e.Write(ctx, request("moved"))
+	require.NoError(t, err)
+	checkCount("moved", 1)
+
+	require.NoError(t, e.ClearVault(ctx, "moved"))
+	wait(e.StartMerge(ctx, "default", "moved", false))
+	checkCount("moved", 0)
+	rows, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{request("moved"), request("")})
+	for i, row := range rows {
+		require.NoError(t, errs[i])
+		require.Equal(t, original.ID, row.ID)
+	}
+	checkCount("moved", 1)
+	checkCount("default", 1)
+	_, err = e.Write(ctx, request("default"))
+	require.NoError(t, err)
+	checkCount("default", 1)
 }
 
 // TestWriteBatchDedup verifies that WriteBatch detects duplicate content
