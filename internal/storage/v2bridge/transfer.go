@@ -24,6 +24,7 @@ type transferRecord struct {
 	stages        []codec.DigestState
 	upsert        *transferredUpsert
 	edges         []v2.AssocRecord
+	incoming      []v2.AssocRecord
 	ordinals      []codec.Ordinal
 	entities      []v2.InlineEntityInput
 	relationships []v2.InlineRelationshipInput
@@ -111,6 +112,14 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			return nil, err
 		}
 		r := &transferRecord{memory: e}
+		r.edges, err = t.edges(key)
+		if err != nil {
+			return nil, err
+		}
+		r.incoming, err = v.Relations().GetReverse(key, 0)
+		if err != nil {
+			return nil, err
+		}
 		for bit := uint8(1); bit != 0; bit <<= 1 {
 			row, found, err := v.Memories().GetDigestState(key, bit, [32]byte{})
 			if err != nil {
@@ -233,6 +242,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	planned := make(map[id]bool)
+	position := make(map[id]int, len(t.ids))
 	parents := make(map[id][]id)
 	superseded := make(map[id]bool)
 	for _, key := range t.ids {
@@ -242,6 +252,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if _, found, err := target.Memories().GetHeader(key); err != nil {
 			return result, err
 		} else if found {
+			position[key] = 0
 			continue
 		}
 		planned[key] = true
@@ -260,32 +271,40 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 	if err != nil {
 		return result, err
 	}
-	present := func(key id) (bool, error) {
-		if planned[key] {
-			return true, nil
-		}
-		_, ok, err := target.Memories().GetHeader(key)
-		return ok, err
+	for i, key := range order {
+		position[key] = i + 1
 	}
-	addEdges := func(b *StoreBatch, key id, supersessions bool) error {
-		rows, err := t.edges(key)
-		if err != nil {
-			return err
+	endpoint := func(key id) (int, error) {
+		if i, ok := position[key]; ok {
+			return i, nil
 		}
-		for _, a := range rows {
-			if (a.Edge.RelType == codec.RelSupersedes) != supersessions {
+		_, found, err := target.Memories().GetHeader(key)
+		if !found {
+			return -1, err
+		}
+		return 0, err
+	}
+	ordinals := make(map[int][]codec.Ordinal)
+	for _, key := range t.ids {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		rows, err := t.ordinals(key)
+		if err != nil {
+			return result, err
+		}
+		for _, o := range rows {
+			child, err := endpoint(o.ChildID)
+			if err != nil {
+				return result, err
+			}
+			if child < 0 {
 				continue
 			}
-			if ok, err := present(a.TargetID); err != nil {
-				return err
-			} else if ok {
-				p, err := v2.PrepareImportAssociation(a, s.clock)
-				if err := b.add(ctx, ws, p, err); err != nil {
-					return err
-				}
+			if i := max(position[key], child); i > 0 {
+				ordinals[i] = append(ordinals[i], o)
 			}
 		}
-		return nil
 	}
 	now := s.now()
 	for _, key := range order {
@@ -298,6 +317,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		e := r.memory
 		if reset {
+			e.ValidFrom = e.EffectiveValidFrom()
 			e.CreatedAt = now
 			e.UpdatedAt = now
 			e.LastAccess = now
@@ -327,8 +347,33 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 				return result, err
 			}
 		}
-		if len(parents[key]) > 0 {
-			if err := addEdges(b, key, true); err != nil {
+		addEdge := func(a v2.AssocRecord) error {
+			p, err := v2.PrepareImportAssociation(a, s.clock)
+			return b.add(ctx, ws, p, err)
+		}
+		for _, a := range r.edges {
+			dst, err := endpoint(a.TargetID)
+			if err != nil {
+				return result, err
+			}
+			if dst < 0 || dst > position[key] {
+				continue
+			}
+			if err := addEdge(a); err != nil {
+				return result, err
+			}
+		}
+		for _, a := range r.incoming {
+			src, ok := position[a.SourceID]
+			if !ok || src >= position[key] || a.Edge.RelType == codec.RelSupersedes {
+				continue
+			}
+			if err := addEdge(a); err != nil {
+				return result, err
+			}
+		}
+		for _, o := range ordinals[position[key]] {
+			if err := b.WriteOrdinal(ctx, ws, o.ParentID, o.ChildID, o.Ordinal); err != nil {
 				return result, err
 			}
 		}
@@ -340,29 +385,6 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if onCopy != nil {
 			onCopy(result.EngramCount)
 		}
-	}
-	for _, key := range order {
-		b := batch()
-		if err := addEdges(b, key, false); err != nil {
-			return result, err
-		}
-		ordinals, err := t.ordinals(key)
-		if err != nil {
-			return result, err
-		}
-		for _, o := range ordinals {
-			if ok, err := present(o.ChildID); err != nil {
-				return result, err
-			} else if ok {
-				if err := b.WriteOrdinal(ctx, ws, key, o.ChildID, o.Ordinal); err != nil {
-					return result, err
-				}
-			}
-		}
-		if _, err = b.submit(); err != nil {
-			return result, err
-		}
-		result.TotalKeys += int64(len(b.commands))
 	}
 	if t.episodes != nil {
 		if err := copyEpisodes(t.episodes, target, batch); err != nil {
@@ -603,14 +625,16 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 			a := storage.DecodeArchiveAssociation(raw)
 			a.TargetID = id(k[29:])
 			a.Weight = keys.WeightFromComplement([4]byte(k[25:29]))
-			rec := get(id(k[9:25]))
-			rec.edges = append(rec.edges, v2.AssocRecord{SourceID: id(k[9:25]), TargetID: a.TargetID, Edge: archiveEdge(a)})
+			edge := v2.AssocRecord{SourceID: id(k[9:25]), TargetID: a.TargetID, Edge: archiveEdge(a)}
+			src, dst := get(edge.SourceID), get(edge.TargetID)
+			src.edges = append(src.edges, edge)
+			dst.incoming = append(dst.incoming, edge)
 		case prefix.Ordinal:
 			if len(k) != 41 || len(raw) != 4 {
 				return v2.ErrInvalidRequest
 			}
 			rec := get(id(k[9:25]))
-			rec.ordinals = append(rec.ordinals, codec.Ordinal{ChildID: id(k[25:]), Ordinal: int32(binary.BigEndian.Uint32(raw))})
+			rec.ordinals = append(rec.ordinals, codec.Ordinal{ParentID: id(k[9:25]), ChildID: id(k[25:]), Ordinal: int32(binary.BigEndian.Uint32(raw))})
 		case prefix.UpsertKey:
 			var owner id
 			u := &transferredUpsert{}

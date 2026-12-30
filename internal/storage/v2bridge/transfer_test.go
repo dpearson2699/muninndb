@@ -2,6 +2,7 @@ package v2bridge_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"os"
 	"testing"
@@ -457,5 +458,143 @@ func TestMergeRejectsConcurrentSupersederOnRetry(t *testing.T) {
 		got, err := f.SupersedersOf(ctx, dst, old)
 		require.NoError(t, err)
 		require.Equal(t, []storage.ULID{winner}, got)
+	}
+}
+
+func TestTransferRetryLinks(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	a, x, b, c := storage.ULID{1}, storage.ULID{2}, storage.ULID{3}, storage.ULID{4}
+	for _, key := range []storage.ULID{a, x} {
+		_, err := f.WriteEngram(ctx, ws, &storage.Engram{ID: key, Concept: "fruit", Content: key.String()})
+		require.NoError(t, err)
+	}
+	replace := func(vault [8]byte, key storage.ULID, name string) {
+		t.Helper()
+		e := &storage.Engram{ID: key, Concept: "fruit", Content: name,
+			Associations: []storage.Association{{TargetID: a, RelType: storage.RelSupersedes, Weight: 1}}}
+		batch := f.NewBatch()
+		require.NoError(t, batch.WriteKeyedEngram(ctx, vault, e, name, storage.ULID{}))
+		require.NoError(t, batch.Commit())
+	}
+	replace(ws, b, "pear")
+	link := func(vault [8]byte, from, to storage.ULID, weight float32, ordinal int32) {
+		t.Helper()
+		require.NoError(t, f.WriteAssociation(ctx, vault, from, to, &storage.Association{RelType: storage.RelSupports, Weight: weight}))
+		require.NoError(t, f.WriteOrdinal(ctx, vault, from, to, ordinal))
+	}
+	link(ws, x, a, .8, 1)
+	link(ws, a, x, .7, 2)
+	link(ws, x, b, .6, 3)
+	link(ws, b, x, .5, 4)
+	require.NoError(t, f.WriteOrdinal(ctx, ws, a, b, 5))
+	require.NoError(t, f.WriteOrdinal(ctx, ws, x, storage.ULID{9}, 6))
+	var archive bytes.Buffer
+	_, err := f.ExportVaultData(ctx, ws, "sample", storage.ExportOpts{}, &archive)
+	require.NoError(t, err)
+	hash := sha256.Sum256([]byte("pear"))
+	for _, mode := range []string{"merge", "import", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			dst := f.VaultPrefix(mode)
+			_, err := f.WriteEngram(ctx, dst, &storage.Engram{ID: a, Concept: "fruit", Content: "apple"})
+			require.NoError(t, err)
+			transfer := func() (int64, error) {
+				if mode == "import" {
+					result, err := f.ImportVaultData(ctx, dst, mode, storage.ImportOpts{}, bytes.NewReader(archive.Bytes()))
+					require.NotNil(t, result)
+					return result.EngramCount, err
+				}
+				return f.MergeVaultData(ctx, ws, dst, nil)
+			}
+			if mode == "cancel" {
+				work, cancel := context.WithCancel(ctx)
+				defer cancel()
+				n, err := f.MergeVaultData(work, ws, dst, func(int64) { cancel() })
+				require.ErrorIs(t, err, context.Canceled)
+				require.EqualValues(t, 1, n)
+			} else {
+				replace(dst, c, "plum")
+				n, err := transfer()
+				require.ErrorIs(t, err, lineage.ErrEvolveTargetSuperseded)
+				require.EqualValues(t, 1, n)
+				_, err = f.DeleteEngram(ctx, dst, c)
+				require.NoError(t, err)
+			}
+			_, err = f.GetEngram(ctx, dst, b)
+			require.ErrorIs(t, err, storage.ErrNotFound)
+			owner, err := f.GetUpsertKey(ctx, dst, hash)
+			require.NoError(t, err)
+			require.Zero(t, owner)
+			check := func(from, to storage.ULID, weight float32, ordinal int32) {
+				t.Helper()
+				got, err := f.GetAssocWeight(ctx, dst, from, to)
+				require.NoError(t, err)
+				assert.Equal(t, weight, got)
+				value, ok, err := f.ReadOrdinal(ctx, dst, from, to)
+				require.NoError(t, err)
+				assert.True(t, ok)
+				assert.Equal(t, ordinal, value)
+			}
+			check(x, a, .8, 1)
+			check(a, x, .7, 2)
+			_, ok, err := f.ReadOrdinal(ctx, dst, x, b)
+			require.NoError(t, err)
+			require.False(t, ok)
+			link(dst, a, x, .3, 8)
+			n, err := transfer()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, n)
+			check(x, a, .8, 1)
+			check(a, x, .3, 8)
+			check(x, b, .6, 3)
+			check(b, x, .5, 4)
+			value, ok, err := f.ReadOrdinal(ctx, dst, a, b)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.EqualValues(t, 5, value)
+			_, ok, err = f.ReadOrdinal(ctx, dst, x, storage.ULID{9})
+			require.NoError(t, err)
+			require.False(t, ok)
+			owner, err = f.GetUpsertKey(ctx, dst, hash)
+			require.NoError(t, err)
+			require.Equal(t, b, owner)
+		})
+	}
+}
+
+func TestTransferResetValidity(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	created := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	until := created.AddDate(1, 0, 0)
+	start := created.AddDate(0, 1, 0)
+	implicit, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: "apple", CreatedAt: created, ValidUntil: until, DedupMode: storage.DedupByContent})
+	require.NoError(t, err)
+	explicit, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: "pear", CreatedAt: created, ValidFrom: start, ValidUntil: until})
+	require.NoError(t, err)
+	for _, mode := range []string{"export", "import", "ordinary"} {
+		t.Run(mode, func(t *testing.T) {
+			var archive bytes.Buffer
+			_, err := f.ExportVaultData(ctx, ws, "sample", storage.ExportOpts{ResetMetadata: mode == "export"}, &archive)
+			require.NoError(t, err)
+			dst := f.VaultPrefix(mode)
+			_, err = f.ImportVaultData(ctx, dst, mode, storage.ImportOpts{ResetMetadata: mode == "import"}, &archive)
+			require.NoError(t, err)
+			got, err := f.GetEngram(ctx, dst, implicit)
+			require.NoError(t, err)
+			if mode == "ordinary" {
+				assert.Equal(t, created, got.CreatedAt)
+				assert.Zero(t, got.ValidFrom)
+			} else {
+				assert.Equal(t, time.Unix(0, f.clock.NowUnixNano()).UTC(), got.CreatedAt)
+			}
+			assert.Equal(t, created, got.EffectiveValidFrom())
+			assert.True(t, got.ValidAt(created))
+			assert.Equal(t, until, got.ValidUntil)
+			assert.False(t, got.ValidAt(until))
+			got, err = f.GetEngram(ctx, dst, explicit)
+			require.NoError(t, err)
+			assert.Equal(t, start, got.ValidFrom)
+		})
 	}
 }
