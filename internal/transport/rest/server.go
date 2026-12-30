@@ -1091,7 +1091,8 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 			s.sendError(r, w, http.StatusNotFound, ErrEngramNotFound, err.Error())
 			return
 		}
-		if errors.Is(err, engine.ErrEngramSoftDeleted) {
+		if errors.Is(err, engine.ErrEngramSoftDeleted) ||
+			(storage.RelType(relType) == storage.RelSupersedes && engine.IsSupersessionConflict(err)) {
 			s.sendError(r, w, http.StatusConflict, ErrInvalidAssociation, err.Error())
 			return
 		}

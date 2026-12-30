@@ -450,24 +450,33 @@ func (e *helloErrorEngine) Hello(_ context.Context, _ *HelloRequest) (*HelloResp
 // ---------------------------------------------------------------------------
 
 func TestCreateEngram_EngineError(t *testing.T) {
-	eng := &writeErrorEngine{}
-	server := NewServer("localhost:8080", eng, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
-
 	body := `{"concept":"test","content":"test content"}`
-	req := httptest.NewRequest("POST", "/api/engrams", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	server.mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusInternalServerError {
-		t.Errorf("expected 500 on write error, got %d", w.Code)
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{errors.New("write failed"), http.StatusInternalServerError},
+		{fmt.Errorf("write: %w", storage.ErrConflict), http.StatusConflict},
+	} {
+		eng := &writeErrorEngine{err: tc.err}
+		server := NewServer("localhost:8080", eng, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+		req := httptest.NewRequest("POST", "/api/engrams", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		server.mux.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("write failed with %v, want %d, got %d", tc.err, tc.status, w.Code)
+		}
 	}
 }
 
-type writeErrorEngine struct{ MockEngine }
+type writeErrorEngine struct {
+	MockEngine
+	err error
+}
 
 func (e *writeErrorEngine) Write(_ context.Context, _ *WriteRequest) (*WriteResponse, error) {
-	return nil, errors.New("write failed")
+	return nil, e.err
 }
 
 type writeInvalidIDEngine struct{ MockEngine }

@@ -223,7 +223,7 @@ func (a *mcpEngineAdapter) Consolidate(ctx context.Context, vault string, ids []
 		switch {
 		case errors.Is(err, engine.ErrInvalidID), errors.Is(err, engine.ErrInvalidRequest):
 			return nil, app.WrapError(app.CodeInvalidArgument, err.Error(), err)
-		case errors.Is(err, engine.ErrEvolveTargetSuperseded), errors.Is(err, engine.ErrEngramSoftDeleted), errors.Is(err, engine.ErrEngramArchived):
+		case engine.IsSupersessionConflict(err):
 			return nil, app.Conflict("No sources to replace. Select current memories and retry.", err)
 		}
 		return nil, err

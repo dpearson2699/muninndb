@@ -220,7 +220,14 @@ func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, i
 	}
 	resp, err := s.engine.Write(ctx, req)
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		switch {
+		case errors.Is(err, storage.ErrConflict):
+			sendError(w, id, app.MCPCodeConflict, storage.ErrConflict.Error())
+		case engine.IsSupersessionConflict(err):
+			sendError(w, id, app.MCPCodeConflict, err.Error())
+		default:
+			sendError(w, id, -32000, "tool error: "+err.Error())
+		}
 		return
 	}
 	if !upsertMode && resp.Hint == "idempotent" {
@@ -869,7 +876,11 @@ func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id js
 		Vault:    vault,
 	})
 	if err != nil {
-		sendMappedError(w, id, err)
+		if relType == storage.RelSupersedes && engine.IsSupersessionConflict(err) {
+			sendError(w, id, app.MCPCodeConflict, err.Error())
+		} else {
+			sendMappedError(w, id, err)
+		}
 		return
 	}
 	if !known || len(relRes.Notes) > 0 {

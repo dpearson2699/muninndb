@@ -13,16 +13,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
 // ── engine stubs ──────────────────────────────────────────────────────────────
 
 // writeErrEngine returns an error from Write.
-type writeErrEngine struct{ fakeEngine }
+type writeErrEngine struct {
+	fakeEngine
+	err error
+}
 
 func (e *writeErrEngine) Write(_ context.Context, _ *mbp.WriteRequest) (*mbp.WriteResponse, error) {
-	return nil, fmt.Errorf("storage write failed")
+	return nil, e.err
 }
 
 // activateErrEngine returns an error from Activate.
@@ -100,12 +104,20 @@ func (e *writeBatchPartialErrEngine) WriteBatch(_ context.Context, reqs []*mbp.W
 // ── handleRemember additional paths ───────────────────────────────────────────
 
 func TestHandleRemember_EngineError(t *testing.T) {
-	srv := newTestServerWith(&writeErrEngine{})
 	body := `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"muninn_remember","arguments":{"vault":"default","content":"test"}}}`
-	w := postRPC(t, srv, body)
-	resp := decodeResp(t, w.Body.String())
-	if resp.Error == nil || resp.Error.Code != -32000 {
-		t.Errorf("expected -32000 for engine error, got %v", resp.Error)
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{
+		{fmt.Errorf("storage write failed"), -32000},
+		{fmt.Errorf("write: %w", storage.ErrConflict), -32009},
+	} {
+		srv := newTestServerWith(&writeErrEngine{err: tc.err})
+		w := postRPC(t, srv, body)
+		resp := decodeResp(t, w.Body.String())
+		if resp.Error == nil || resp.Error.Code != tc.code {
+			t.Errorf("write failed with %v, want %d, got %v", tc.err, tc.code, resp.Error)
+		}
 	}
 }
 
