@@ -8,18 +8,20 @@ import (
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
 func TestConsolidateEndpointRejectsMalformedRequests(t *testing.T) {
 	const first = "01J0000000000000000000007Y"
 	const second = "01J0000000000000000000007Z"
 	for _, tc := range []struct {
-		name, id, suffix string
-		status           int
+		name, id, content, suffix string
+		status                    int
 	}{
-		{"punctuation aliases second source", "01J0000000000000000000007!", "", http.StatusUnprocessableEntity},
-		{"duplicate source", strings.ToLower(first), "", http.StatusUnprocessableEntity},
-		{"trailing object", second, " {}", http.StatusBadRequest},
+		{"punctuation aliases second source", "01J0000000000000000000007!", "Combined rows", "", http.StatusUnprocessableEntity},
+		{"duplicate source", strings.ToLower(first), "Combined rows", "", http.StatusUnprocessableEntity},
+		{"blank content", second, " \t ", "", http.StatusUnprocessableEntity},
+		{"trailing object", second, "Combined rows", " {}", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng := newRESTEngine(t)
@@ -35,7 +37,7 @@ func TestConsolidateEndpointRejectsMalformedRequests(t *testing.T) {
 				}
 			}
 			s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
-			body := fmt.Sprintf(`{"ids":[%q,%q],"merged_content":"Combined rows"}%s`, first, tc.id, tc.suffix)
+			body := fmt.Sprintf(`{"ids":[%q,%q],"merged_content":%q}%s`, first, tc.id, tc.content, tc.suffix)
 			rec := httptest.NewRecorder()
 			s.mux.ServeHTTP(rec, withFullCtx(httptest.NewRequest(http.MethodPost, "/api/consolidate", strings.NewReader(body))))
 			if rec.Code != tc.status {
@@ -56,5 +58,30 @@ func TestConsolidateEndpointRejectsMalformedRequests(t *testing.T) {
 				t.Errorf("got %d records, want both originals only", count)
 			}
 		})
+	}
+}
+
+func TestConsolidateEndpointConflictingLink(t *testing.T) {
+	eng := newRESTEngine(t)
+	ctx := t.Context()
+	const content = "The east signal is red."
+	a, err := eng.Write(ctx, &WriteRequest{Vault: "default", Concept: "signals", Content: content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := eng.Write(ctx, &WriteRequest{Vault: "default", Concept: "tracks", Content: "The east track is closed."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Link(ctx, &mbp.LinkRequest{Vault: "default", SourceID: a.ID, TargetID: b.ID, RelType: uint16(storage.RelSupports), Weight: 1}); err != nil {
+		t.Fatal(err)
+	}
+	eng.WaitWriteTimeIdle()
+	s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	body := fmt.Sprintf(`{"ids":[%q,%q],"merged_content":%q}`, a.ID, b.ID, content)
+	rec := httptest.NewRecorder()
+	s.mux.ServeHTTP(rec, withFullCtx(httptest.NewRequest(http.MethodPost, "/api/consolidate", strings.NewReader(body))))
+	if rec.Code != http.StatusConflict {
+		t.Errorf("got HTTP %d, want 409: %s", rec.Code, rec.Body)
 	}
 }
