@@ -514,9 +514,6 @@ func NewEngine(cfg EngineConfig) *Engine {
 		activity:         cognitive.NewActivityTracker(),
 		embedder:         cfg.Embedder,
 		embedModelName:   cfg.EmbedModelName,
-		autoAssoc:        autoassoc.New(stopCtx, store, cfg.FTSIndex),
-		neighborWorker:   autoassoc.NewNeighborWorker(stopCtx, store, cfg.HNSWRegistry),
-		goalLinkWorker:   autoassoc.NewGoalLinkWorker(stopCtx, store, cfg.HNSWRegistry),
 		noveltyDet:       novelty.New(),
 		noveltyJobs:      make(chan noveltyJob, 256),
 		noveltyDone:      make(chan struct{}),
@@ -530,6 +527,13 @@ func NewEngine(cfg EngineConfig) *Engine {
 		jobManager:       vaultjob.NewManager(),
 		replayFailCounts: make(map[replayFailKey]int),
 		qidKey:           auth.NewQueryIDKey(cfg.QueryIDSecret),
+	}
+	if cfg.FTSIndex != nil {
+		e.autoAssoc = autoassoc.New(stopCtx, store, cfg.FTSIndex)
+	}
+	if cfg.HNSWRegistry != nil {
+		e.neighborWorker = autoassoc.NewNeighborWorker(stopCtx, store, cfg.HNSWRegistry)
+		e.goalLinkWorker = autoassoc.NewGoalLinkWorker(stopCtx, store, cfg.HNSWRegistry)
 	}
 	if cfg.ReplicaProbe != nil {
 		e.SetReplicaProbe(cfg.ReplicaProbe)
@@ -686,9 +690,9 @@ func (e *Engine) Stop() {
 
 		if e.autoAssoc != nil {
 			e.autoAssoc.Stop()
-			if e.neighborWorker != nil {
-				e.neighborWorker.Stop()
-			}
+		}
+		if e.neighborWorker != nil {
+			e.neighborWorker.Stop()
 		}
 		if e.goalLinkWorker != nil {
 			e.goalLinkWorker.Stop()

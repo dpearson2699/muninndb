@@ -467,6 +467,28 @@ func TestActivateConfidenceAffectsScore(t *testing.T) {
 	}
 }
 
+func TestWriteWithoutSearchIndexes(t *testing.T) {
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	defer store.Close()
+	eng := NewEngine(EngineConfig{Store: store})
+	defer eng.Stop()
+	req := &mbp.WriteRequest{
+		Vault: "studio", Concept: "firing", Content: "Check the kiln before firing.",
+		MemoryType: uint8(storage.TypeGoal), Tags: []string{"kiln"}, Embedding: []float32{0, 1},
+	}
+	written, err := eng.Write(t.Context(), req)
+	require.NoError(t, err)
+	eng.WaitWriteTimeIdle()
+	id, err := storage.ParseULID(written.ID)
+	require.NoError(t, err)
+	ws := store.ResolveVaultPrefix(req.Vault)
+	memory, err := store.GetEngram(t.Context(), ws, id)
+	require.NoError(t, err)
+	require.Equal(t, req.Content, memory.Content)
+	require.Equal(t, req.Tags, memory.Tags)
+	require.Equal(t, storage.TypeGoal, memory.MemoryType)
+}
+
 // TestEngineWorkersSubmit verifies that cognitive workers can be created and
 // wired to the engine, and that they accept submissions from Write and Activate
 // operations. This test uses real workers to verify the integration.
