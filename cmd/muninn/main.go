@@ -36,9 +36,13 @@ func main() {
 		}
 	}
 
-	sub := parseSubcommand(os.Args[1:])
 	rest := os.Args[2:]
+	if strings.EqualFold(os.Args[1], "dream") {
+		runDream(rest)
+		return
+	}
 
+	sub := parseSubcommand(os.Args[1:])
 	// For commands without FlagSets, check for -h/--help and show subcommand help
 	if sub != "" && sub != "help" && sub != "--help" && sub != "-h" {
 		helpKey := sub
@@ -84,8 +88,6 @@ func main() {
 		runExec(rest)
 	case "remember":
 		runRemember(rest)
-	case "dream":
-		runDream(rest)
 	case "backup":
 		runBackup(rest)
 	case "twin-replay":

@@ -25,9 +25,10 @@ import (
 func runDream(args []string) {
 	fs := flag.NewFlagSet("dream", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	fs.Usage = subcommandHelp["dream"]
 
 	var opts muninn.DreamOpts
-	fs.BoolVar(&opts.Force, "force", false, "bypass trigger gates")
+	fs.BoolVar(&opts.Force, "force", false, "reserved for compatibility")
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "preview changes without writing")
 	fs.Func("scope", "limit to a single vault", func(name string) error {
 		if strings.TrimSpace(name) == "" {
@@ -55,7 +56,9 @@ func runDream(args []string) {
 		}
 	}
 	if err := fs.Parse(args); err != nil {
-		osExit(2)
+		if !errors.Is(err, flag.ErrHelp) {
+			osExit(2)
+		}
 		return
 	}
 	if fs.NArg() != 0 {
