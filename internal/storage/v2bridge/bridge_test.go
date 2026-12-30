@@ -861,6 +861,18 @@ func TestPendingAfterVectorRestore(t *testing.T) {
 	count, err := f.CountEmbeddedInVault(ctx, ws, v2.DigestEmbed)
 	require.NoError(t, err)
 	require.Zero(t, count)
+	for _, key := range []storage.ULID{generated, legacy} {
+		require.NoError(t, f.SetDigestFlag(ctx, ws, key, v2.DigestEmbed))
+		row, err := f.GetEngram(ctx, ws, key)
+		require.NoError(t, err)
+		require.NoError(t, f.MarkDigestStageFailed(ctx, ws, key, v2.DigestEmbed, storage.EnrichmentInputHash(row), row.UpdatedAt))
+	}
+	work, err = f.PendingEngrams(ctx, exclude, 10)
+	require.NoError(t, err)
+	assert.Zero(t, work.Total)
+	flags, err := f.GetDigestFlags(ctx, ws, generated)
+	require.NoError(t, err)
+	assert.EqualValues(t, v2.DigestEmbed, flags)
 	f.check(t)
 }
 

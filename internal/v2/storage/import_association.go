@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"strings"
 
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -98,21 +99,40 @@ func (p ImportProgress) detail() string {
 	return transferPrefix + p.Source + "/" + p.Transfer + "/" + p.Links
 }
 
-func (m *viewMemories) PendingImport(id [16]byte) (ImportProgress, error) {
-	_, row, err := m.validity().origin(id)
-	if err != nil || !isCopy(row.Event) {
-		return ImportProgress{}, err
+func (m *viewMemories) ScanPendingImports(ctx context.Context, visit func([16]byte, ImportProgress) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	detail, pending := strings.CutPrefix(row.Detail, transferPrefix)
-	if !pending {
-		return ImportProgress{}, nil
-	}
-	source, rest, _ := strings.Cut(detail, "/")
-	transfer, links, _ := strings.Cut(rest, "/")
-	if source == "" || transfer == "" || links == "" {
-		return ImportProgress{}, ErrConflict
-	}
-	return ImportProgress{Source: source, Transfer: transfer, Links: links}, nil
+	r := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthProvenance)
+	var lastOrigin prefix.ID16
+	var haveOrigin bool
+	return scanView((*pinnedView)(m), r.Lower, r.Upper, false, func(key, raw []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		id, err := prefix.ParseProvenanceEngramID(key)
+		if err != nil || haveOrigin && id == lastOrigin {
+			return false, err
+		}
+		row, found, err := decodeOrigin(key, raw)
+		if err != nil || !found {
+			return false, err
+		}
+		lastOrigin, haveOrigin = id, true
+		if !isCopy(row.Event) {
+			return false, nil
+		}
+		detail, pending := strings.CutPrefix(row.Detail, transferPrefix)
+		if !pending {
+			return false, nil
+		}
+		source, rest, _ := strings.Cut(detail, "/")
+		transfer, links, _ := strings.Cut(rest, "/")
+		if source == "" || transfer == "" || links == "" {
+			return false, ErrConflict
+		}
+		return false, visit(id, ImportProgress{Source: source, Transfer: transfer, Links: links})
+	})
 }
 
 type importProgressChange struct {

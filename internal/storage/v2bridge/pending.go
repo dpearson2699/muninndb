@@ -70,7 +70,7 @@ func (s *Store) isPending(v v2.View, e *storage.Engram, d digest, exclude uint16
 	if e.State == storage.StateSoftDeleted || e.State == storage.StateArchived || exclude&(storage.DigestEnrichFlag|embedFlag) != 0 && !storage.EnrichmentTargetLive(e, s.now()) {
 		return false, nil
 	}
-	if d.flags&exclude&^enrichFailedFlag != 0 || d.failed&exclude&embedFlag != 0 {
+	if d.flags&exclude&^(enrichFailedFlag|embedFlag) != 0 || d.failed&exclude&embedFlag != 0 {
 		return false, nil
 	}
 	if exclude&storage.DigestEnrichFlag != 0 && d.failed != 0 {

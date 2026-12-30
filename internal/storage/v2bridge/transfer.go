@@ -164,6 +164,9 @@ func pinnedTransfer(ctx context.Context, v v2.View, nowNs int64) (transfer, erro
 			}
 		}
 		for bit := uint8(1); bit != 0; bit <<= 1 {
+			if bit == embedFlag && len(r.memory.Embedding) == 0 {
+				continue
+			}
 			row, found, err := v.Memories().GetDigestState(key, bit, [32]byte{})
 			if err != nil {
 				return nil, err
@@ -248,25 +251,6 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 	delivery.progress.Source = fmt.Sprintf("%x", sha256.Sum256([]byte(t.source)))
 	planned := make(map[id]bool)
 	arrivals := make(map[id]uint64, len(t.ids))
-	start := stats.NextOrdinal
-	foreign := make(map[id]bool)
-	checkPending := func(key id) error {
-		progress, err := target.Memories().PendingImport(key)
-		if err != nil || progress.Source == "" {
-			return err
-		}
-		if progress.Source != delivery.progress.Source {
-			foreign[key] = true
-			return nil
-		}
-		ordinal, offered := arrivals[key]
-		if !offered {
-			return fmt.Errorf("unfinished copy of %s requires the original source: %w", key, v2.ErrConflict)
-		}
-		delivery.first, start = key, ordinal
-		delivery.progress = progress
-		return nil
-	}
 	for _, key := range t.ids {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -289,9 +273,27 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			continue
 		}
 		arrivals[key] = h.DenseOrdinal
-		if err := checkPending(key); err != nil {
-			return result, err
+	}
+	start := stats.NextOrdinal
+	foreign := make(map[id]bool)
+	err = target.Memories().ScanPendingImports(ctx, func(key [16]byte, progress v2.ImportProgress) error {
+		if progress.Source != delivery.progress.Source {
+			foreign[key] = true
+			return nil
 		}
+		if delivery.first != (id{}) {
+			return fmt.Errorf("multiple unfinished copies from the same source: %w", v2.ErrConflict)
+		}
+		ordinal, offered := arrivals[key]
+		if !offered {
+			return fmt.Errorf("unfinished copy of %s requires the original source: %w", id(key), v2.ErrConflict)
+		}
+		delivery.first, start = key, ordinal
+		delivery.progress = progress
+		return nil
+	})
+	if err != nil {
+		return result, err
 	}
 	parents := make(map[id][]id)
 	superseded := make(map[id]bool)
@@ -313,12 +315,6 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	dest := mergeDestination{superseded: superseded, copied: make(map[id]uint64)}
-	dest.checkPending = func(key id) error {
-		if _, checked := arrivals[key]; checked {
-			return nil
-		}
-		return checkPending(key)
-	}
 	for key, ordinal := range arrivals {
 		if ordinal >= start {
 			dest.copied[key] = ordinal

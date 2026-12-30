@@ -12,6 +12,7 @@ const (
 
 	VaultKindPrefixLen = 1 + ScopeLen + 1
 	HeaderV2KeyLen     = VaultKindPrefixLen + ID16Len
+	ProvenanceKeyLen   = VaultKindPrefixLen + ID16Len + 8 + 8
 	DigestStateKeyLen  = VaultKindPrefixLen + ID16Len + 1 + Hash32Len
 	LineagePathKeyLen  = VaultKindPrefixLen + ID16Len + 8 + ID16Len
 )
@@ -413,7 +414,7 @@ func ParseDigestStateKey(key []byte) (Scope, ID16, byte, Hash32, error) {
 }
 
 func ProvenanceKey(scope Scope, id ID16, tsNs int64, seq uint64) []byte {
-	buf := make([]byte, 0, 50+ID16Len+8+8)
+	buf := make([]byte, 0, ProvenanceKeyLen)
 	buf = append(buf, vaultKindPrefix(VaultAuthoritative, scope, KindAuthProvenance)...)
 	buf = append(buf, id[:]...)
 	ts := EncodeSignedTime(tsNs)
@@ -425,6 +426,14 @@ func ProvenanceKey(scope Scope, id ID16, tsNs int64, seq uint64) []byte {
 
 func ProvenanceEngramPrefix(scope Scope, id ID16) []byte {
 	return append(vaultKindPrefix(VaultAuthoritative, scope, KindAuthProvenance), id[:]...)
+}
+
+func ParseProvenanceEngramID(key []byte) (ID16, error) {
+	if len(key) != ProvenanceKeyLen {
+		return ID16{}, ErrInvalidKey
+	}
+	_, id, err := parseVaultIDKey(key[:VaultKindPrefixLen+ID16Len], VaultAuthoritative, KindAuthProvenance)
+	return id, err
 }
 
 func AssocEdgeKey(scope Scope, src ID16, relType uint16, dst ID16) []byte {

@@ -247,7 +247,7 @@ type MemoryReader interface {
 	GetLease(id [16]byte) (codec.AdvisoryLease, bool, error)
 	GetDigestState(id [16]byte, stage uint8, spaceID [32]byte) (codec.DigestState, bool, error)
 	ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error)
-	PendingImport(id [16]byte) (ImportProgress, error)
+	ScanPendingImports(ctx context.Context, visit func([16]byte, ImportProgress) error) error
 	EligibleForDedup(h *codec.HeaderV2, content string) (bool, error)
 	IsRetired(id [16]byte) (bool, error)
 	IsHardDeleted(id [16]byte) (bool, error)

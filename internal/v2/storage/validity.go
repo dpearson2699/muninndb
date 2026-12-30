@@ -37,16 +37,17 @@ func (w *cmdScratch) validity(scope prefix.Scope) validityReader {
 	return validityReader{scope: scope, reader: w.base, staged: w, imported: w.importedValidity, logicalDataset: w.logicalDataset}
 }
 
+func decodeOrigin(key, raw []byte) (codec.ProvenanceRecord, bool, error) {
+	row, err := codec.DecodeDomainRow(key, raw, codec.DecodeProvenance)
+	return row, isCopy(row.Event) || row.Event == "create" || row.Event == "evolve", err
+}
+
 func (r validityReader) origin(id [16]byte) ([]byte, codec.ProvenanceRecord, error) {
 	lo := prefix.ProvenanceEngramPrefix(r.scope, id)
-	match := func(k, raw []byte) (codec.ProvenanceRecord, bool, error) {
-		row, err := codec.DecodeDomainRow(k, raw, codec.DecodeProvenance)
-		return row, isCopy(row.Event) || row.Event == "create" || row.Event == "evolve", err
-	}
 	if r.staged != nil {
 		for _, key := range r.staged.groupedKeys[string(lo)] {
 			if raw, exists := r.staged.sets[key]; exists {
-				if row, found, err := match([]byte(key), raw); err != nil || found {
+				if row, found, err := decodeOrigin([]byte(key), raw); err != nil || found {
 					return []byte(key), row, err
 				}
 			}
@@ -62,7 +63,7 @@ func (r validityReader) origin(id [16]byte) ([]byte, codec.ProvenanceRecord, err
 				continue
 			}
 		}
-		if row, found, err := match(it.Key(), it.Value()); err != nil || found {
+		if row, found, err := decodeOrigin(it.Key(), it.Value()); err != nil || found {
 			return cloneBytesExact(it.Key()), row, errors.Join(err, it.Close())
 		}
 	}
