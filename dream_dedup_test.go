@@ -23,7 +23,9 @@ func TestDreamPreservesFactIdentity(t *testing.T) {
 		created := stamp.Add(time.Duration(len(ids)) * time.Hour)
 		req.CreatedAt = &created
 		req.Vault = vault
-		req.Concept = "shipping"
+		if req.Concept == "" {
+			req.Concept = "shipping"
+		}
 		req.Embedding = make([]float32, 32)
 		req.Embedding[axis] = 1
 		res, err := db.eng.Write(ctx, &req)
@@ -54,6 +56,21 @@ func TestDreamPreservesFactIdentity(t *testing.T) {
 
 	winner := write(24, mbp.WriteRequest{Content: "Peach delivery.", Confidence: 1})
 	loser := write(24, mbp.WriteRequest{Content: "Peaches delivered.", Confidence: .01})
+	for i, pair := range [][2]string{
+		{"Maintenance starts on Friday.", "Friday is the scheduled maintenance day."},
+		{"Testing starts on Monday.", "Testing starts on Monday"},
+	} {
+		axis := 25 + i
+		staging := write(axis, mbp.WriteRequest{Concept: "staging", Content: pair[0], Confidence: .5})
+		_, err = db.eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: staging})
+		require.NoError(t, err)
+		production := write(axis, mbp.WriteRequest{Concept: "production", Content: pair[0], Confidence: .5})
+		require.NotEqual(t, staging, production)
+		_, err = db.eng.Restore(ctx, vault, staging)
+		require.NoError(t, err)
+		write(axis, mbp.WriteRequest{Concept: "development", Content: pair[1], Confidence: 1})
+	}
+	db.eng.WaitWriteTimeIdle()
 	checkRecall := func(query, id string) {
 		t.Helper()
 		hits, err := db.Recall(ctx, vault, query, 10)
@@ -70,8 +87,8 @@ func TestDreamPreservesFactIdentity(t *testing.T) {
 		require.Len(t, report.Reports, 1)
 		r := report.Reports[0]
 		require.Empty(t, r.Errors)
-		if r.Orient.WithEmbed != 24 || r.MergedEngrams != 1 {
-			t.Errorf("dry=%v: got %d eligible, %d merged, want 24 eligible and one merge", dry, r.Orient.WithEmbed, r.MergedEngrams)
+		if r.Orient.WithEmbed != 30 || r.MergedEngrams != 1 {
+			t.Errorf("dry=%v: got %d eligible, %d merged, want 30 eligible and one merge", dry, r.Orient.WithEmbed, r.MergedEngrams)
 		}
 		for _, key := range ids[20:] {
 			id, err := storage.ParseULID(key)

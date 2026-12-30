@@ -35,6 +35,13 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 		return err
 	}
 	report.DedupClusters = len(clusters)
+	if len(clusters) == 0 {
+		return ctx.Err()
+	}
+	shared, err := sharedContent(ctx, candidates)
+	if err != nil {
+		return err
+	}
 
 	// Process each cluster: keep representative, archive others
 	for _, members := range clusters {
@@ -48,6 +55,10 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 			break
 		}
 
+		claims, err := clusterClaims(ctx, members, shared)
+		if err != nil {
+			return err
+		}
 		representative := slices.MaxFunc(members, func(a, b *storage.Engram) int {
 			scoreA := float64(a.Relevance) * float64(a.Confidence)
 			scoreB := float64(b.Relevance) * float64(b.Confidence)
@@ -57,6 +68,9 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 		cluster := storage.DuplicateCluster{Survivor: representative}
 		remaining := w.MaxDedup - report.MergedEngrams
 		for _, member := range members {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if member.ID == representative.ID {
 				continue
 			}
@@ -66,7 +80,7 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 			if representative.State != member.State || representative.MemoryType != member.MemoryType ||
 				cmp.Or(representative.Trust, storage.TrustInferred) != cmp.Or(member.Trust, storage.TrustInferred) ||
 				representative.EffectiveImportance() < member.EffectiveImportance() ||
-				divergesOnLoadBearingToken(representative, member) {
+				!claims[representative].canAbsorb(claims[member]) {
 				report.DedupSeparated++
 				continue
 			}

@@ -8,7 +8,7 @@ import (
 )
 
 func eng(concept, content string) *storage.Engram {
-	return &storage.Engram{Concept: concept, Content: content}
+	return &storage.Engram{ID: storage.NewULID(), Concept: concept, Content: content, Embedding: []float32{1}}
 }
 
 // TestDedup_SeparationGuard_KeepsDivergingNearDuplicate is the end-to-end wiring
@@ -83,6 +83,14 @@ func TestDedup_SeparationGuard_NoTagContamination(t *testing.T) {
 		Concept: "pricing", Content: "Founder pricing is $149 per month",
 		Confidence: 0.4, Relevance: 0.4, Stability: 30, Embedding: embed, Tags: []string{"diverging_tag"},
 	})
+	writeEngramWithEmbedding(t, ctx, store, db, ws, &storage.Engram{
+		Concept: "pricing", Content: "Company pricing is $149 per month",
+		Confidence: 0.4, Relevance: 0.4, Stability: 30, Embedding: embed, Tags: []string{"company"},
+	})
+	writeEngramWithEmbedding(t, ctx, store, db, ws, &storage.Engram{
+		Concept: "pricing", Content: "The founder plan costs $99/mo",
+		Confidence: 0.5, Relevance: 0.5, Stability: 30, Embedding: embed, Tags: []string{"paraphrase"},
+	})
 
 	w := &Worker{Engine: &mockEngineInterface{store: store}, MaxDedup: 100, MaxTransitive: 100}
 	if err := w.runPhase2Dedup(ctx, store, ws, &ConsolidationReport{}, vault); err != nil {
@@ -100,7 +108,10 @@ func TestDedup_SeparationGuard_NoTagContamination(t *testing.T) {
 	if !tags["truedup_tag"] {
 		t.Error("survivor should absorb the TRUE duplicate's tag")
 	}
-	if tags["diverging_tag"] {
+	if !tags["paraphrase"] {
+		t.Error("survivor should absorb the $99 paraphrase's tag")
+	}
+	if tags["diverging_tag"] || tags["company"] {
 		t.Errorf("CONTAMINATION: survivor absorbed the separated $149 member's tag; tags=%v", rep.Tags)
 	}
 }
@@ -181,12 +192,15 @@ func TestDivergesOnLoadBearingToken(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := divergesOnLoadBearingToken(tc.a, tc.b); got != tc.wantDiverge {
-				t.Errorf("diverge(%q | %q) = %v, want %v", tc.a.Content, tc.b.Content, got, tc.wantDiverge)
-			}
-			// Symmetry: the guard must not depend on argument order.
-			if got := divergesOnLoadBearingToken(tc.b, tc.a); got != tc.wantDiverge {
-				t.Errorf("diverge is asymmetric for %q | %q", tc.a.Content, tc.b.Content)
+			w := Worker{DryRun: true, MaxDedup: 1}
+			for _, pair := range [][]*storage.Engram{{tc.a, tc.b}, {tc.b, tc.a}} {
+				report := &ConsolidationReport{}
+				if err := w.deduplicate(t.Context(), [8]byte{}, report, pair); err != nil {
+					t.Fatal(err)
+				}
+				if (report.DedupSeparated == 1) != tc.wantDiverge || report.DedupSeparated+report.MergedEngrams != 1 {
+					t.Errorf("%q and %q: separated %d, merged %d, want divergence %v", pair[0].Content, pair[1].Content, report.DedupSeparated, report.MergedEngrams, tc.wantDiverge)
+				}
 			}
 		})
 	}
@@ -206,15 +220,18 @@ func TestDreamPreservesDistinctClaims(t *testing.T) {
 	rows[6].Content = "My favourite colour is purple."
 	rows[7].Content = "My favourite colour is cyan."
 	rows[7].Embedding = rows[6].Embedding
+	rows[8].Content = "I have a favourite colour."
+	rows[8].Confidence = 1
+	rows[8].Embedding = rows[6].Embedding
 	w, ids := writeDreamRows(t, vault, rows)
 	store := w.Engine.Store()
 	ws := store.ResolveVaultPrefix(vault)
 	for _, dry := range []bool{true, false} {
 		r := runDream(t, w, vault, dry).Reports[0]
-		if r.DedupClusters != 2 || r.DedupSeparated != 5 || r.MergedEngrams != 1 {
-			t.Errorf("dry=%t: got %d clusters, %d separated, %d merged, want 2, 5, 1", dry, r.DedupClusters, r.DedupSeparated, r.MergedEngrams)
+		if r.DedupClusters != 2 || r.DedupSeparated != 6 || r.MergedEngrams != 1 {
+			t.Errorf("dry=%t: got %d clusters, %d separated, %d merged, want 2, 6, 1", dry, r.DedupClusters, r.DedupSeparated, r.MergedEngrams)
 		}
-		for i, id := range ids[:8] {
+		for i, id := range ids[:9] {
 			row, err := store.GetEngramUncached(t.Context(), ws, id)
 			if err != nil {
 				t.Fatal(err)
@@ -227,6 +244,47 @@ func TestDreamPreservesDistinctClaims(t *testing.T) {
 			}
 			if row.State != want {
 				t.Errorf("dry=%t: row %d is %s, want %s", dry, i, row.State, want)
+			}
+		}
+	}
+}
+
+func TestDreamSeparatesSubjectsAcrossClusters(t *testing.T) {
+	const vault = "maintenance"
+	rows := dreamRows(7)
+	rows[0].Concept, rows[0].Content = "development", "The service window opens on Friday."
+	rows[1].Concept, rows[1].Content = "production", "Service starts Friday for Σ"
+	rows[1].Tags = []string{"production"}
+	rows[2].Concept, rows[2].Content = "site Σ", " Service starts Friday for ς "
+	rows[3] = rows[2]
+	rows[3].Concept, rows[3].Confidence = " SITE ς ", .5
+	rows[4].Concept, rows[4].Content = "staging", "Testing starts Monday."
+	rows[5] = rows[4]
+	rows[5].Concept = "production"
+	rows[6] = rows[4]
+	rows[6].Content, rows[6].Confidence = "Testing starts Monday", 1
+	w, ids := writeDreamRows(t, vault, rows)
+	w.MinDedupVaultSize = 3
+	w.MaxDedup = 1
+	store := w.Engine.Store()
+	ws := store.ResolveVaultPrefix(vault)
+	for pass, wantMerges := range []int{1, 1, 0} {
+		dry := pass == 0
+		r := runDream(t, w, vault, dry).Reports[0]
+		if r.MergedEngrams != wantMerges {
+			t.Errorf("pass %d: merged %d, want %d", pass, r.MergedEngrams, wantMerges)
+		}
+		for i, id := range ids {
+			row, err := store.GetEngramUncached(t.Context(), ws, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := storage.StateActive
+			if !dry && i == 3 {
+				want = storage.StateArchived
+			}
+			if row.State != want || i == 0 && len(row.Tags) != 0 {
+				t.Errorf("dry=%t: row %d is %s with tags %v, want %s and original tags, merged %d", dry, i, row.State, row.Tags, want, r.MergedEngrams)
 			}
 		}
 	}

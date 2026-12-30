@@ -1,10 +1,12 @@
 package consolidation
 
 import (
+	"context"
 	"maps"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -38,35 +40,183 @@ var monthMarkers = map[string]bool{
 	"oct": true, "nov": true, "dec": true,
 }
 
-func divergesOnLoadBearingToken(a, b *storage.Engram) bool {
-	sameConcept := strings.EqualFold(strings.TrimSpace(a.Concept), strings.TrimSpace(b.Concept))
-	if !sameConcept && strings.EqualFold(strings.TrimSpace(a.Content), strings.TrimSpace(b.Content)) {
-		return true
-	}
-	ta := loadBearingText(a)
-	tb := loadBearingText(b)
-	return !slices.Equal(quantityTokens(ta), quantityTokens(tb)) ||
-		!slices.Equal(dateTokens(ta), dateTokens(tb)) ||
-		!maps.Equal(negationSet(ta), negationSet(tb)) ||
-		substitutedWords(a.Content, b.Content, sameConcept) ||
-		substitutedWords(a.Concept, b.Concept, false)
+func foldedText(s string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, strings.TrimSpace(s))
 }
 
-func substitutedWords(a, b string, sameConcept bool) bool {
-	if a == b {
-		return false
-	}
-	left, right := reWord.FindAllString(a, -1), reWord.FindAllString(b, -1)
-	if len(left) != len(right) || len(left) < 3 && !sameConcept {
-		return false
-	}
-	changes := 0
-	for i, word := range left {
-		if !strings.EqualFold(word, right[i]) {
-			changes++
+func sharedContent(ctx context.Context, candidates []*storage.Engram) (map[string]bool, error) {
+	firstConcept := make(map[string]string)
+	shared := make(map[string]bool)
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content := foldedText(candidate.Content)
+		concept := strings.TrimSpace(candidate.Concept)
+		if first, ok := firstConcept[content]; !ok {
+			firstConcept[content] = concept
+		} else if !strings.EqualFold(first, concept) {
+			shared[content] = true
 		}
 	}
-	return changes == 1 || changes == 2 && len(left) > 2
+	return shared, nil
+}
+
+type claimMarkers struct{ quantities, dates, negations string }
+
+type dedupClaim struct {
+	concept, content           string
+	shared                     bool
+	conceptWords, contentWords claimWords
+	markers                    claimMarkers
+}
+
+func clusterClaims(ctx context.Context, members []*storage.Engram, shared map[string]bool) (map[*storage.Engram]*dedupClaim, error) {
+	type text struct{ concept, content string }
+	unique := make(map[text]*dedupClaim)
+	claims := make(map[*storage.Engram]*dedupClaim, len(members))
+	groups := make(map[claimMarkers][]*dedupClaim)
+	for _, member := range members {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := text{member.Concept, member.Content}
+		if claim := unique[key]; claim != nil {
+			claims[member] = claim
+			continue
+		}
+		s := loadBearingText(member)
+		claim := &dedupClaim{
+			concept: foldedText(member.Concept),
+			content: foldedText(member.Content),
+			markers: claimMarkers{
+				quantities: strings.Join(quantityTokens(s), "\x00"),
+				dates:      strings.Join(dateTokens(s), "\x00"),
+				negations:  strings.Join(slices.Sorted(maps.Keys(negationSet(s))), "\x00"),
+			},
+		}
+		claim.shared = shared[claim.content]
+		groups[claim.markers] = append(groups[claim.markers], claim)
+		unique[key] = claim
+		claims[member] = claim
+	}
+	for _, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		concepts, contents := wordIndex{}, wordIndex{}
+		for _, claim := range group {
+			claim.contentWords.tokens = reWord.FindAllString(claim.content, -1)
+			claim.conceptWords.tokens = reWord.FindAllString(claim.concept, -1)
+			contents.add(claim.concept, &claim.contentWords)
+			if len(claim.conceptWords.tokens) > maxWordSubstitutions {
+				concepts.add("", &claim.conceptWords)
+			}
+		}
+		if err := concepts.markSubstitutions(ctx); err != nil {
+			return nil, err
+		}
+		if err := contents.markSubstitutions(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return claims, nil
+}
+
+const maxWordSubstitutions = 2
+
+type claimWords struct {
+	tokens   []string
+	distinct bool
+}
+
+type wordKey struct {
+	length    int
+	position  int
+	signature string
+}
+
+type wordIndex map[wordKey][]*claimWords
+
+func (index wordIndex) add(concept string, words *claimWords) {
+	n := len(words.tokens)
+	if n <= maxWordSubstitutions {
+		key := wordKey{n, 0, concept}
+		index[key] = append(index[key], words)
+		return
+	}
+	const parts = maxWordSubstitutions + 1
+	for pos := range parts {
+		var part strings.Builder
+		for i := pos; i < n; i += parts {
+			part.WriteString(words.tokens[i])
+			part.WriteByte(0)
+		}
+		key := wordKey{n, pos, part.String()}
+		index[key] = append(index[key], words)
+	}
+}
+
+func (index wordIndex) markSubstitutions(ctx context.Context) error {
+	for _, group := range index {
+		hasVariants := slices.ContainsFunc(group[1:], func(words *claimWords) bool {
+			return !slices.Equal(words.tokens, group[0].tokens)
+		})
+		if !hasVariants {
+			continue
+		}
+		for _, a := range group {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if a.distinct {
+				continue
+			}
+			for _, b := range group {
+				if a != b && substitutedWords(a.tokens, b.tokens) {
+					a.distinct, b.distinct = true, true
+					break
+				}
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (winner *dedupClaim) canAbsorb(member *dedupClaim) bool {
+	if member.shared && winner.content != member.content {
+		return false
+	}
+	requireConcept := winner.shared || member.shared || winner.conceptWords.distinct || member.conceptWords.distinct
+	if requireConcept && winner.concept != member.concept {
+		return false
+	}
+	requireWording := winner.contentWords.distinct || member.contentWords.distinct
+	if requireWording && !slices.Equal(winner.contentWords.tokens, member.contentWords.tokens) {
+		return false
+	}
+	return winner.markers == member.markers
+}
+
+func substitutedWords(left, right []string) bool {
+	changes := 0
+	for i, word := range left {
+		if word != right[i] {
+			changes++
+			if changes > maxWordSubstitutions {
+				return false
+			}
+		}
+	}
+	return changes == 1 || changes == maxWordSubstitutions && len(left) > maxWordSubstitutions
 }
 
 func loadBearingText(e *storage.Engram) string {
