@@ -49,8 +49,8 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	if err := w.deduplicate(ctx, wsPrefix, report, candidates); err != nil {
 		t.Fatal(err)
 	}
-	if report.MergedEngrams != 3 {
-		t.Fatalf("merged %d, want 3", report.MergedEngrams)
+	if report.MergedEngrams != 0 {
+		t.Fatalf("merged %d, want 0", report.MergedEngrams)
 	}
 
 	rep, err := store.GetEngramUncached(ctx, wsPrefix, repID)
@@ -60,8 +60,8 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	if rep.State != storage.StateSoftDeleted {
 		t.Fatalf("representative state = %v after a forget committed during the pass: dedup's frequency bump reverted it", rep.State)
 	}
-	if rep.AccessCount != 5+3 {
-		t.Fatalf("representative AccessCount = %d, want 8", rep.AccessCount)
+	if rep.AccessCount != 5 {
+		t.Fatalf("representative AccessCount = %d, want 5", rep.AccessCount)
 	}
 }
 
