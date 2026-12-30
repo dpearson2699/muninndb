@@ -55,14 +55,21 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 	defer store.Close()
 	ws := store.VaultPrefix("benchmark")
 	created := time.Unix(1700000000, 0)
+	embed := &benchmarkEmbedder{mockPlugin: mockPlugin{name: "embed", tier: TierEmbed}}
+	historyVector := make([]float32, embed.Dimension())
+	historyVector[len(historyVector)-1] = 1
 	for i := range history {
+		historyVector[len(historyVector)-2] = float32(i) / float32(history)
 		var id ULID
 		binary.BigEndian.PutUint64(id[8:], uint64(i+1))
-		_, err := store.WriteEngram(ctx, ws, &Engram{ID: id, Concept: "queue", Content: "The queue writes to the database.", State: storage.StateActive, CreatedAt: created})
+		_, err := store.WriteEngram(ctx, ws, &Engram{
+			ID: id, Concept: fmt.Sprintf("queue %d", i), Content: "The queue writes to the database.",
+			State: storage.StateActive, CreatedAt: created, Embedding: historyVector,
+		})
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err := store.SetDigestFlag(ctx, ws, id, DigestEmbed|DigestEnrich); err != nil {
+		if err := store.SetDigestFlag(ctx, ws, id, DigestEnrich); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -71,7 +78,7 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 	items := make([]storage.EngramBatchItem, pending)
 	for i := range items {
 		var id ULID
-		binary.BigEndian.PutUint64(id[8:], uint64(history+i+1))
+		binary.BigEndian.PutUint64(id[8:], uint64(history+pending-i))
 		items[i] = storage.EngramBatchItem{WSPrefix: ws, Engram: &Engram{
 			ID: id, Concept: fmt.Sprintf("service %d", i), Content: "The queue writes to the database.",
 			CreatedAt: created,
@@ -84,7 +91,6 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 		}
 	}
 
-	embed := &benchmarkEmbedder{mockPlugin: mockPlugin{name: "embed", tier: TierEmbed}}
 	enrich := &enrichMockForRetro{
 		mockPlugin: mockPlugin{name: "enrich", tier: TierEnrich},
 		enrichFunc: func(_ context.Context, eng *Engram) (*EnrichmentResult, error) {
@@ -99,11 +105,12 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 	processor := NewRetroactiveProcessor(adapter, embed, DigestEmbed)
 	if stage == "enrich" {
 		processor = NewRetroactiveProcessor(adapter, enrich, DigestEnrich)
+	} else if indexed := registry.VaultVectors(ws); indexed != history {
+		b.Fatalf("indexed %d historical vectors, want %d", indexed, history)
 	}
 
 	b.StartTimer()
 	state := processor.processBatch(ctx)
-
 	b.StopTimer()
 
 	stats := processor.Stats()
@@ -111,8 +118,8 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 		b.Fatalf("pass state=%v stats=%+v", state, stats)
 	}
 	if stage == "embed" {
-		if embed.texts != pending || registry.VaultVectors(ws) != pending {
-			b.Fatalf("embedded %d texts, indexed %d vectors", embed.texts, registry.VaultVectors(ws))
+		if indexed := registry.VaultVectors(ws); embed.texts != pending || indexed != history+pending {
+			b.Fatalf("embedded %d texts, indexed %d vectors", embed.texts, indexed)
 		}
 		links, err := store.GetAssociations(ctx, ws, ids, 5)
 		if err != nil || len(links[ids[1]]) == 0 || links[ids[1]][0].TargetID != ids[0] {
