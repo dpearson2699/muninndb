@@ -1,7 +1,6 @@
 package v2bridge
 
 import (
-	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -274,28 +273,6 @@ func (m *memoryScan) ForEach(fn func(storage.EngramFields)) error {
 
 func (s *Store) ScanEngramRecords(ctx context.Context, ws [8]byte, fn func(*storage.Engram) error) error {
 	return s.ScanEngrams(ctx, ws, fn)
-}
-
-func (s *Store) LowestRelevanceIDs(ctx context.Context, ws [8]byte, n int) ([]id, error) {
-	scan, err := s.OpenScan(ctx, ws)
-	if err != nil {
-		return nil, err
-	}
-	defer scan.Close()
-	var rows []storage.EngramFields
-	if err := scan.ForEach(func(f storage.EngramFields) {
-		if f.State != storage.StateSoftDeleted {
-			rows = append(rows, f)
-		}
-	}); err != nil {
-		return nil, err
-	}
-	slices.SortStableFunc(rows, func(a, b storage.EngramFields) int { return cmp.Compare(a.Relevance, b.Relevance) })
-	var keys []id
-	for _, row := range take(rows, n) {
-		keys = append(keys, row.ID)
-	}
-	return keys, nil
 }
 
 func (s *Store) ResetEmbeddings(ctx context.Context, ws [8]byte) (int64, error) {

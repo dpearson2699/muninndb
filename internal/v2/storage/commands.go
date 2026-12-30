@@ -980,12 +980,18 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return HardDeleteResult{}, err
 	}
 	if !found {
+		if cmd.prune != (pruneCondition{}) {
+			return HardDeleteResult{}, nil
+		}
 		return HardDeleteResult{}, ErrNotFound
 	}
 
 	stats, err := readVaultStatsScratch(scratch, scope)
 	if err != nil {
 		return HardDeleteResult{}, err
+	}
+	if !cmd.prune.allows(hdr, stats) {
+		return HardDeleteResult{}, nil
 	}
 	if stats.Total > 0 {
 		stats.Total--

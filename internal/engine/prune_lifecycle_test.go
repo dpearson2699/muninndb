@@ -45,15 +45,14 @@ func TestPruneVaultPastProtectedPrefix(t *testing.T) {
 	_, err = e.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: "decision", Content: "Purchase blue pens", Importance: ptr(float32(.9))})
 	require.NoError(t, err)
 	h := &versionHeadHarness{t: t, eng: e, ctx: ctx, ws: s.VaultPrefix(vault)}
-	noise := h.write("foam", "Porous polyurethane padding")
+	noise, err := s.WriteEngram(ctx, h.ws, &storage.Engram{Concept: "foam", Content: "Porous polyurethane padding", Relevance: 1})
+	require.NoError(t, err)
 	e.WaitWriteTimeIdle()
 	require.NoError(t, a.SetVaultConfig(auth.VaultConfig{Name: vault, Plasticity: &auth.PlasticityConfig{MaxEngrams: ptr(2)}}))
 	n, err := e.PruneVault(ctx, vault)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
-	id, err := storage.ParseULID(noise)
-	require.NoError(t, err)
-	_, err = e.GetEngram(ctx, vault, id)
+	_, err = e.GetEngram(ctx, vault, noise)
 	require.ErrorIs(t, err, storage.ErrNotFound)
 	readOnly := func(req *mbp.ActivateRequest) { req.ReadOnly = true }
 	require.Nil(t, itemByID(h.recall(retentionQuery, readOnly), expired.ID))
@@ -145,7 +144,7 @@ func TestPruneVaultUsesResetImportCreationTime(t *testing.T) {
 	require.NoError(t, a.SetVaultConfig(auth.VaultConfig{Name: dst, Plasticity: &auth.PlasticityConfig{Preset: "working"}}))
 	n, err := e.pruneVaultAt(ctx, dst, imported.CreatedAt.Add(time.Hour))
 	require.NoError(t, err)
-	_, err = e.GetEngram(ctx, dst, id)
 	require.EqualValues(t, 0, n)
+	_, err = e.GetEngram(ctx, dst, id)
 	require.NoError(t, err)
 }

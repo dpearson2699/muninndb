@@ -876,6 +876,7 @@ type PreparedHardDelete struct {
 	id       [16]byte
 	prio     PriorityClass
 	estBytes int64
+	prune    pruneCondition
 }
 
 func (p *PreparedHardDelete) isPrepared() bool                { return p != nil && p.frozen }

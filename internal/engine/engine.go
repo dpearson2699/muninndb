@@ -2826,10 +2826,14 @@ func (e *Engine) hardDelete(ctx context.Context, ws [8]byte, id storage.ULID) (*
 	if err != nil {
 		return nil, err
 	}
+	e.tombstoneDeleted(ws, id)
+	return eng, nil
+}
+
+func (e *Engine) tombstoneDeleted(ws [8]byte, id storage.ULID) {
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.TombstoneNode(ws, id)
 	}
-	return eng, nil
 }
 
 // Stat implements mbp.EngineAPI.Stat.
@@ -4097,126 +4101,67 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	resolved := e.ResolveVaultPlasticity(vaultName)
 
 	var pruned int64
-	prune := func(id storage.ULID) {
-		removed, err := e.hardDelete(opCtx, ws, id)
-		if err != nil {
-			slog.Debug("prune vault: hard-delete failed", "vault", vaultName, "id", id, "err", err)
-		} else if removed != nil {
-			pruned++
-		}
-	}
-
-	// MaxEngrams: two-phase prune — use stale relevance index as pre-filter, then
-	// re-rank candidates by real ACT-R base-level score to delete the worst engrams.
-	if resolved.MaxEngrams > 0 {
-		count := e.store.GetVaultCount(opCtx, ws)
-		excess := count - int64(resolved.MaxEngrams)
-		if excess > 0 {
-			// Phase 1: fetch heuristic candidates from the relevance bucket index.
-			// Over-fetch to compensate for index staleness (new engrams start at relevance=0).
-			topK := int(excess) * 2
-			var candidates []storage.ULID
-			for attempt := 0; attempt < 2; attempt++ {
-				ids, err := e.store.LowestRelevanceIDs(opCtx, ws, topK)
-				if err != nil {
-					return pruned, fmt.Errorf("prune vault %s (max_engrams scan): %w", vaultName, err)
-				}
-				candidates = ids
-				if int64(len(candidates)) >= excess {
-					break
-				}
-				topK = int(excess) * 4
+	prune := func(batch storage.PruneBatch, limit int) error {
+		for _, candidate := range batch.Candidates[:min(limit, len(batch.Candidates))] {
+			deleted, err := batch.Delete(opCtx, candidate)
+			if err != nil {
+				return fmt.Errorf("prune vault %s (hard-delete %s): %w", vaultName, candidate.ID, err)
 			}
-
-			// Phase 2: load metadata and compute real ACT-R base-level score for each candidate.
-			// B(M) = ln(n+1) - d * ln(max(ageDays, 0.1) / n)  where d=0.5 (standard decay).
-			// Engrams with low B(M) are stale and rarely accessed — safest to delete.
-			//
-			// COG-20: candidates with EffectiveImportance >= HighImportanceFloor
-			// are exempt from this retrieval-strength prune path — an important
-			// memory is never deleted just because it is cold. The exemption
-			// deliberately performs NO validity check: an expired-but-important
-			// fact stays findable via as_of (valid-time gives time travel;
-			// importance guarantees the destination still exists). RetentionDays
-			// below remains an authoritative age policy and is NOT exempt.
-			type scoredCandidate struct {
-				id    storage.ULID
-				score float64
-			}
-			const actrDecay = 0.5
-			scored := make([]scoredCandidate, 0, len(candidates))
-			var exempted int
-
-			if len(candidates) > 0 {
-				metas, err := e.store.GetMetadata(opCtx, ws, candidates)
-				if err != nil {
-					// Degrade loudly, never importance-blind: without metadata we
-					// cannot honor the COG-20 exemption, so skip this MaxEngrams
-					// pass entirely (the prune worker retries in ~60s) instead of
-					// deleting candidates in index order.
-					slog.Warn("prune vault: metadata load failed; skipping MaxEngrams prune this cycle (COG-20 exemption needs metadata)",
-						"vault", vaultName, "excess", excess, "err", err)
-					metas = nil
-				}
-				if metas != nil {
-					for i, id := range candidates {
-						var b float64
-						if i < len(metas) && metas[i] != nil {
-							m := metas[i]
-							if m.EffectiveImportance() >= storage.HighImportanceFloor {
-								exempted++
-								continue // COG-20: never pruned by the MaxEngrams path
-							}
-							lastAccess := m.LastAccess
-							if storage.IsUnsetTimestamp(lastAccess) {
-								lastAccess = now
-							}
-							ageDays := math.Max(now.Sub(lastAccess).Hours()/24.0, 0.1)
-							n := float64(m.AccessCount + 1)
-							b = math.Log(n) - actrDecay*math.Log(math.Max(ageDays, 0.1)/n)
-						}
-						scored = append(scored, scoredCandidate{id: id, score: b})
-					}
-					// Sort ascending: lowest base-level (worst engrams) first.
-					sort.Slice(scored, func(i, j int) bool {
-						return scored[i].score < scored[j].score
-					})
-				}
-			}
-
-			// Delete the bottom `excess` by ACT-R base-level score (or all available if fewer).
-			for _, candidate := range scored[:min(int(excess), len(scored))] {
-				prune(candidate.id)
-			}
-
-			// Degrade loudly, no loop (COG-15/COG-20): if importance exemptions
-			// left the vault over MaxEngrams, say so — a vault marking most of
-			// its memories >= HighImportanceFloor cannot shrink via this path.
-			if pruned < excess && exempted > 0 {
-				slog.Warn("prune vault: high-importance exemptions left vault over MaxEngrams",
-					"vault", vaultName, "excess", excess, "pruned", pruned, "exempted", exempted,
-					"floor", storage.HighImportanceFloor)
+			if deleted {
+				e.tombstoneDeleted(ws, candidate.ID)
+				pruned++
 			}
 		}
+		return opCtx.Err()
 	}
 
-	// RetentionDays: hard-delete engrams older than the retention threshold.
 	if resolved.RetentionDays > 0 {
+		const batchSize = 500
 		cutoff := now.Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
-		// Scan 0x01 EngramKey range for engrams created before cutoff.
-		// EngramIDsByCreatedRange with epoch→cutoff returns IDs of old engrams.
-		const retentionBatchSize = 500
-		epoch := time.Unix(0, 0)
-		ids, err := e.store.EngramIDsByCreatedRange(opCtx, ws, epoch, cutoff, retentionBatchSize)
+		batch, err := e.store.RetentionCandidates(opCtx, ws, cutoff, batchSize+1)
 		if err != nil {
 			return pruned, fmt.Errorf("prune vault %s (retention scan): %w", vaultName, err)
 		}
-		for _, id := range ids {
-			prune(id)
+		if err := prune(batch, batchSize); err != nil || len(batch.Candidates) > batchSize {
+			return pruned, err
 		}
 	}
 
+	if resolved.MaxEngrams <= 0 {
+		return pruned, opCtx.Err()
+	}
+	batch, err := e.store.CapacityCandidates(opCtx, ws, resolved.MaxEngrams)
+	if err != nil {
+		slog.Warn("prune vault: metadata load failed; skipping MaxEngrams prune this cycle", "vault", vaultName, "err", err)
+		return pruned, fmt.Errorf("prune vault %s (max_engrams scan): %w", vaultName, err)
+	}
+	rankPruneCandidates(batch.Candidates, now)
+	before := pruned
+	if err := prune(batch, batch.Excess); err != nil {
+		return pruned, err
+	}
+	if len(batch.Candidates) < batch.Excess && batch.Exempted > 0 {
+		slog.Warn("prune vault: high-importance exemptions left vault over MaxEngrams",
+			"vault", vaultName, "excess", batch.Excess, "pruned", pruned-before, "exempted", batch.Exempted,
+			"floor", storage.HighImportanceFloor)
+	}
 	return pruned, nil
+}
+
+func rankPruneCandidates(candidates []storage.PruneCandidate, now time.Time) {
+	const actrDecay = 0.5
+	baseLevel := func(c storage.PruneCandidate) float64 {
+		lastAccess := c.LastAccess
+		if storage.IsUnsetTimestamp(lastAccess) {
+			lastAccess = now
+		}
+		ageDays := math.Max(now.Sub(lastAccess).Hours()/24, 0.1)
+		n := float64(c.AccessCount) + 1
+		return math.Log(n) - actrDecay*math.Log(ageDays/n)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return baseLevel(candidates[i]) < baseLevel(candidates[j])
+	})
 }
 
 // runPruneWorker is a periodic background sweep that prunes vaults according to their

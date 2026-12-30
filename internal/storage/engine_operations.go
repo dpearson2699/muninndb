@@ -85,7 +85,8 @@ type EngineOperations interface {
 	LiveEngramsCreatedSinceNewestFirst(ctx context.Context, wsPrefix [8]byte, since time.Time, before *ULID, offset, limit int) (page []*Engram, total int, err error)
 	LockDuplicateCluster(cluster DuplicateCluster) func()
 	LockEngram(id ULID) func()
-	LowestRelevanceIDs(ctx context.Context, wsPrefix [8]byte, topK int) ([]ULID, error)
+	CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams int) (PruneBatch, error)
+	RetentionCandidates(ctx context.Context, ws [8]byte, cutoff time.Time, limit int) (PruneBatch, error)
 	MarkDigestStageFailed(ctx context.Context, ws [8]byte, id ULID, stageMask uint16, expectedInputHash [32]byte, expectedUpdatedAt time.Time) error
 	MarkIntentionFired(ctx context.Context, ws [8]byte, intentionID ULID, cues []string, oneShot bool) error
 	MergeDuplicatesLocked(ctx context.Context, ws [8]byte, cluster DuplicateCluster) (DuplicateMerge, error)
@@ -142,6 +143,21 @@ type EngineOperations interface {
 	HistoryStore() HistoryStore
 	Metrics() *Metrics
 	CreateEmptyVault(string) (bool, error)
+}
+
+type PruneCandidate struct {
+	ID          ULID
+	RecordRev   uint64
+	LastAccess  time.Time
+	AccessCount uint32
+	Relevance   float32
+}
+
+type PruneBatch struct {
+	Candidates []PruneCandidate
+	Excess     int
+	Exempted   int
+	Delete     func(context.Context, PruneCandidate) (bool, error)
 }
 
 type Metrics = pebble.Metrics
