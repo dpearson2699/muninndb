@@ -237,6 +237,34 @@ func TestTransferExistingTarget(t *testing.T) {
 	f.check(t)
 }
 
+func TestMergeCompletedByAnotherSource(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	ids := []storage.ULID{f.write(t, "pear"), f.write(t, "apple")}
+	clone, dst := f.VaultPrefix("clone"), f.VaultPrefix("orchard")
+	_, err := f.CloneVaultData(ctx, f.ws, clone, nil)
+	require.NoError(t, err)
+	partial, cancel := context.WithCancel(ctx)
+	n, err := f.MergeVaultData(partial, f.ws, dst, func(int64) { cancel() })
+	cancel()
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, n)
+	n, err = f.MergeVaultData(ctx, clone, dst, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	n, err = f.MergeVaultData(ctx, f.ws, dst, nil)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	for _, key := range ids {
+		history, err := f.HistoryStore().Get(ctx, dst, key)
+		require.NoError(t, err)
+		require.NotEmpty(t, history)
+		for _, entry := range history {
+			require.Empty(t, entry.Note)
+		}
+	}
+}
+
 func TestTransferUpsertOwner(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws

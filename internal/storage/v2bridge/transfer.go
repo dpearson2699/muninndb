@@ -524,6 +524,15 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			onCopy(result.EngramCount)
 		}
 	}
+	if first != (id{}) && len(planned) == 0 {
+		finish, err := v2.PrepareFinishTransfer(first, transferID)
+		if err != nil {
+			return result, err
+		}
+		if _, err := s.commit(ctx, grant, finish); err != nil {
+			return result, err
+		}
+	}
 	if t.episodes != nil {
 		if err := copyEpisodes(t.episodes, target, batch); err != nil {
 			return result, err
