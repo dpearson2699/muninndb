@@ -3983,7 +3983,7 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	var cutoff time.Time
 	if resolved.RetentionDays > 0 {
 		const batchSize = 500
-		cutoff = now.Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
+		cutoff = retentionCutoff(now, resolved.RetentionDays)
 		batch, err := e.store.RetentionCandidates(opCtx, ws, cutoff, batchSize)
 		if err != nil {
 			return pruned, fmt.Errorf("prune vault %s (retention scan): %w", vaultName, err)
@@ -4012,6 +4012,19 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 			"floor", storage.HighImportanceFloor)
 	}
 	return pruned, nil
+}
+
+func retentionCutoff(now time.Time, days float32) time.Time {
+	earliest := time.Unix(0, math.MinInt64)
+	whole, fraction := math.Modf(float64(days))
+	if whole > float64((now.Unix()-earliest.Unix())/86400) {
+		return earliest
+	}
+	cutoff := now.UTC().AddDate(0, 0, -int(whole)).Add(-time.Duration(fraction * float64(24*time.Hour)))
+	if cutoff.Before(earliest) {
+		return earliest
+	}
+	return cutoff
 }
 
 func rankPruneCandidates(candidates []storage.PruneCandidate, now time.Time) {
