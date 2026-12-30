@@ -600,6 +600,18 @@ func TestMergeRejectsConcurrentSupersederOnRetry(t *testing.T) {
 	}
 }
 
+func checkTransferLink(t *testing.T, s *v2bridge.Store, dst [8]byte, from, to storage.ULID, weight float32, ordinal int32) {
+	t.Helper()
+	got, err := s.GetAssocWeight(t.Context(), dst, from, to)
+	require.NoError(t, err)
+	assert.Equal(t, weight, got, "%s to %s", from, to)
+	value, ok, err := s.ReadOrdinal(t.Context(), dst, from, to)
+	require.NoError(t, err)
+	if assert.True(t, ok, "missing position from %s to %s", from, to) {
+		assert.Equal(t, ordinal, value)
+	}
+}
+
 func TestTransferRetryLinks(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws
@@ -632,7 +644,7 @@ func TestTransferRetryLinks(t *testing.T) {
 	_, err := f.ExportVaultData(ctx, ws, "sample", storage.ExportOpts{}, &archive)
 	require.NoError(t, err)
 	hash := sha256.Sum256([]byte("pear"))
-	for _, mode := range []string{"merge", "import", "cancel"} {
+	for _, mode := range []string{"merge", "import", "cancel", "independent"} {
 		t.Run(mode, func(t *testing.T) {
 			dst := f.VaultPrefix(mode)
 			_, err := f.WriteEngram(ctx, dst, &storage.Engram{ID: a, Concept: "fruit", Content: "apple"})
@@ -645,7 +657,7 @@ func TestTransferRetryLinks(t *testing.T) {
 				}
 				return f.MergeVaultData(ctx, ws, dst, nil)
 			}
-			if mode == "cancel" {
+			if mode == "cancel" || mode == "independent" {
 				work, cancel := context.WithCancel(ctx)
 				defer cancel()
 				n, err := f.MergeVaultData(work, ws, dst, func(int64) { cancel() })
@@ -664,29 +676,34 @@ func TestTransferRetryLinks(t *testing.T) {
 			owner, err := f.GetUpsertKey(ctx, dst, hash)
 			require.NoError(t, err)
 			require.Zero(t, owner)
-			check := func(from, to storage.ULID, weight float32, ordinal int32) {
-				t.Helper()
-				got, err := f.GetAssocWeight(ctx, dst, from, to)
-				require.NoError(t, err)
-				assert.Equal(t, weight, got)
-				value, ok, err := f.ReadOrdinal(ctx, dst, from, to)
-				require.NoError(t, err)
-				assert.True(t, ok)
-				assert.Equal(t, ordinal, value)
-			}
-			check(x, a, .8, 1)
-			check(a, x, .7, 2)
+			checkTransferLink(t, f.Store, dst, x, a, .8, 1)
+			checkTransferLink(t, f.Store, dst, a, x, .7, 2)
 			_, ok, err := f.ReadOrdinal(ctx, dst, x, b)
 			require.NoError(t, err)
 			require.False(t, ok)
 			link(dst, a, x, .3, 8)
+			if mode == "independent" {
+				require.NoError(t, f.DeleteAssociation(ctx, dst, v2.AssociationKey{Src: x, Dst: a, RelType: codec.RelSupports}))
+				require.NoError(t, f.DeleteOrdinal(ctx, dst, x, a))
+				replace(dst, b, "pear")
+			}
 			n, err := transfer()
 			require.NoError(t, err)
-			require.EqualValues(t, 1, n)
-			check(x, a, .8, 1)
-			check(a, x, .3, 8)
-			check(x, b, .6, 3)
-			check(b, x, .5, 4)
+			if mode == "independent" {
+				require.Zero(t, n)
+				weight, err := f.GetAssocWeight(ctx, dst, x, a)
+				require.NoError(t, err)
+				assert.Zero(t, weight)
+				_, found, err := f.ReadOrdinal(ctx, dst, x, a)
+				require.NoError(t, err)
+				assert.False(t, found)
+			} else {
+				require.EqualValues(t, 1, n)
+				checkTransferLink(t, f.Store, dst, x, a, .8, 1)
+			}
+			checkTransferLink(t, f.Store, dst, a, x, .3, 8)
+			checkTransferLink(t, f.Store, dst, x, b, .6, 3)
+			checkTransferLink(t, f.Store, dst, b, x, .5, 4)
 			value, ok, err := f.ReadOrdinal(ctx, dst, a, b)
 			require.NoError(t, err)
 			require.True(t, ok)
@@ -829,6 +846,18 @@ func TestTransferInterruptedHub(t *testing.T) {
 		}
 	}}, clock)
 	defer s.Close()
+	interrupt := func(t *testing.T, run func(context.Context) error, ready func() bool) {
+		t.Helper()
+		work, cancel := context.WithCancel(ctx)
+		defer cancel()
+		afterCommit = func() {
+			if ready() {
+				cancel()
+			}
+		}
+		defer func() { afterCommit = nil }()
+		require.ErrorIs(t, run(work), context.Canceled)
+	}
 	src := s.VaultPrefix("sample")
 	hub, old := storage.ULID{99}, storage.ULID{1}
 	const count = 48
@@ -869,17 +898,15 @@ func TestTransferInterruptedHub(t *testing.T) {
 				_, err := s.MergeVaultData(ctx, src, dst, nil)
 				return err
 			}
-			work, cancel := context.WithCancel(ctx)
-			defer cancel()
-			afterCommit = func() {
+			interrupt(t, transfer, func() bool {
 				if s.GetVaultCount(ctx, dst) != count+1 {
-					return
+					return false
 				}
 				if mode == "partial-edges" {
 					rows, err := s.GetReverseAssociations(ctx, dst, hub, 0)
 					require.NoError(t, err)
 					if len(rows) == 0 {
-						return
+						return false
 					}
 					require.Less(t, len(rows), count)
 				}
@@ -887,15 +914,12 @@ func TestTransferInterruptedHub(t *testing.T) {
 					rows, err := s.ListChildOrdinals(ctx, dst, hub)
 					require.NoError(t, err)
 					if len(rows) == 0 {
-						return
+						return false
 					}
 					require.Less(t, len(rows), count)
 				}
-				cancel()
-			}
-			err := transfer(work)
-			afterCommit = nil
-			require.ErrorIs(t, err, context.Canceled)
+				return true
+			})
 			owner, err := s.GetUpsertKey(ctx, dst, hash)
 			require.NoError(t, err)
 			require.Equal(t, hub, owner)
@@ -968,21 +992,34 @@ func TestTransferInterruptedHub(t *testing.T) {
 			require.False(t, found)
 		})
 	}
-	t.Run("later peer arrives independently", func(t *testing.T) {
-		dst := s.VaultPrefix("late")
-		peer := storage.ULID{100}
+	peer := storage.ULID{100}
+	write(t, src, peer)
+	require.NoError(t, s.WriteAssociation(ctx, src, peer, hub, &storage.Association{RelType: storage.RelSupports, Weight: .6}))
+	require.NoError(t, s.WriteAssociation(ctx, src, hub, peer, &storage.Association{RelType: storage.RelSupports, Weight: .4}))
+	require.NoError(t, s.WriteOrdinal(ctx, src, hub, peer, 50))
+	require.NoError(t, s.WriteOrdinal(ctx, src, peer, hub, 51))
+	seed := func(t *testing.T, name string) [8]byte {
+		t.Helper()
+		dst := s.VaultPrefix(name)
 		for i := range count {
 			write(t, dst, storage.ULID{byte(i + 1)})
 		}
-		write(t, src, peer)
-		require.NoError(t, s.WriteAssociation(ctx, src, peer, hub, &storage.Association{RelType: storage.RelSupports, Weight: .6}))
-		require.NoError(t, s.WriteOrdinal(ctx, src, hub, peer, 50))
+		return dst
+	}
+	t.Run("later peer arrives independently", func(t *testing.T) {
+		dst := seed(t, "late")
 		work, cancel := context.WithCancel(ctx)
 		defer cancel()
 		afterCommit = cancel
 		_, err := s.MergeVaultData(work, src, dst, nil)
 		afterCommit = nil
 		require.ErrorIs(t, err, context.Canceled)
+		var archive bytes.Buffer
+		_, err = s.ExportVaultData(ctx, src, "another", storage.ExportOpts{}, &archive)
+		require.NoError(t, err)
+		_, err = s.ImportVaultData(ctx, dst, "late", storage.ImportOpts{}, &archive)
+		require.ErrorIs(t, err, v2.ErrConflict)
+		require.EqualValues(t, count+1, s.GetVaultCount(ctx, dst))
 		require.NoError(t, s.WriteOrdinal(ctx, src, hub, peer, 51))
 		_, err = s.MergeVaultData(ctx, src, dst, nil)
 		require.ErrorIs(t, err, v2.ErrConflict)
@@ -1013,4 +1050,103 @@ func TestTransferInterruptedHub(t *testing.T) {
 			require.Empty(t, entry.Note)
 		}
 	})
+	other := s.VaultPrefix("other")
+	write(t, other, peer)
+	for i := range count {
+		key := storage.ULID{byte(i + 1)}
+		write(t, other, key)
+		require.NoError(t, s.WriteAssociation(ctx, other, peer, key, &storage.Association{RelType: storage.RelSupports, Weight: .8}))
+		require.NoError(t, s.WriteOrdinal(ctx, other, peer, key, int32(i+1)))
+	}
+	const outside = 160
+	child := func(i int) storage.ULID { return storage.ULID{101, byte(i)} }
+	for i := 0; i <= outside; i++ {
+		require.NoError(t, s.WriteOrdinal(ctx, src, hub, child(i), int32(100+i)))
+	}
+	for _, mode := range []string{"merge", "import"} {
+		transfer := func(t *testing.T, name, source string) func(context.Context) error {
+			t.Helper()
+			from, dst := s.VaultPrefix(source), s.VaultPrefix(name)
+			if mode == "merge" {
+				return func(ctx context.Context) error {
+					_, err := s.MergeVaultData(ctx, from, dst, nil)
+					return err
+				}
+			}
+			var archive bytes.Buffer
+			_, err := s.ExportVaultData(ctx, from, source, storage.ExportOpts{}, &archive)
+			require.NoError(t, err)
+			return func(ctx context.Context) error {
+				_, err := s.ImportVaultData(ctx, dst, name, storage.ImportOpts{}, bytes.NewReader(archive.Bytes()))
+				return err
+			}
+		}
+		for _, scenario := range []string{"completed", "overlapping"} {
+			t.Run(mode+"/"+scenario, func(t *testing.T) {
+				name := mode + "-" + scenario
+				dst := seed(t, name)
+				run := transfer(t, name, "sample")
+				if scenario == "completed" {
+					interrupt(t, run, func() bool {
+						rows, err := s.ListChildOrdinals(ctx, dst, hub)
+						require.NoError(t, err)
+						return len(rows) == count
+					})
+					write(t, dst, peer)
+				} else {
+					interrupt(t, run, func() bool { return s.GetVaultCount(ctx, dst) == count+1 })
+					second := transfer(t, name, "other")
+					interrupt(t, second, func() bool { return s.GetVaultCount(ctx, dst) == count+2 })
+					for _, parent := range []storage.ULID{hub, peer} {
+						rows, err := s.ListChildOrdinals(ctx, dst, parent)
+						require.NoError(t, err)
+						require.Less(t, len(rows), count)
+					}
+					if err := run(ctx); err != nil {
+						require.ErrorIs(t, err, v2.ErrConflict)
+					}
+					require.NoError(t, second(ctx))
+					checkTransferLink(t, s, dst, peer, old, .8, 1)
+				}
+				require.NoError(t, run(ctx))
+				checkTransferLink(t, s, dst, hub, storage.ULID{count}, .7, count)
+				checkTransferLink(t, s, dst, hub, peer, .4, 50)
+				checkTransferLink(t, s, dst, peer, hub, .6, 51)
+			})
+		}
+		t.Run(mode+"/deleted outside child", func(t *testing.T) {
+			name := mode + "-outside"
+			dst := seed(t, name)
+			write(t, dst, peer)
+			run := transfer(t, name, "sample")
+			interrupt(t, run, func() bool { return s.GetVaultCount(ctx, dst) == count+2 })
+			for i := range outside {
+				write(t, dst, child(i))
+			}
+			interrupt(t, run, func() bool {
+				_, found, err := s.ReadOrdinal(ctx, dst, hub, child(0))
+				require.NoError(t, err)
+				return found
+			})
+			_, found, err := s.ReadOrdinal(ctx, dst, hub, child(outside-1))
+			require.NoError(t, err)
+			require.False(t, found)
+			_, err = s.DeleteEngram(ctx, dst, child(0))
+			require.NoError(t, err)
+			require.NoError(t, run(ctx))
+			_, err = s.GetEngram(ctx, dst, child(0))
+			require.ErrorIs(t, err, storage.ErrNotFound)
+			rows, err := s.ListChildOrdinals(ctx, dst, hub)
+			require.NoError(t, err)
+			positions := make(map[storage.ULID]int32)
+			for _, row := range rows {
+				positions[row.ChildID] = row.Ordinal
+			}
+			assert.NotContains(t, positions, child(0))
+			assert.NotContains(t, positions, child(outside))
+			for i := 1; i < outside; i++ {
+				assert.EqualValues(t, 100+i, positions[child(i)], "outside child %d", i)
+			}
+		})
+	}
 }

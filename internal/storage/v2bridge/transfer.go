@@ -11,8 +11,6 @@ import (
 	"io"
 	"maps"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/prefix"
@@ -32,7 +30,7 @@ type transferRecord struct {
 	stages        []codec.DigestState
 	upsert        *transferredUpsert
 	edges         []v2.AssocRecord
-	incoming      []v2.AssocRecord
+	superseded    bool
 	ordinals      []codec.Ordinal
 	entities      []v2.InlineEntityInput
 	relationships []v2.InlineRelationshipInput
@@ -66,6 +64,7 @@ type transfer struct {
 	space    codec.SpaceSpec
 	ids      []id
 	owners   map[[32]byte]id
+	body     func(id) (*storage.Engram, error)
 	read     func(id) (*transferRecord, error)
 	edges    func(id) ([]v2.AssocRecord, error)
 	ordinals func([16]byte) ([]codec.Ordinal, error)
@@ -124,6 +123,7 @@ func pinnedTransfer(ctx context.Context, v v2.View, nowNs int64) (transfer, erro
 			return t, v2.ErrNotFound
 		}
 	}
+	t.body = func(key id) (*storage.Engram, error) { return readRecord(v, key) }
 	t.edges = func(key id) ([]v2.AssocRecord, error) { return v.Relations().GetForward(key, 0) }
 	t.ordinals = v.ListOrdinals
 	t.read = func(key id) (*transferRecord, error) {
@@ -132,14 +132,6 @@ func pinnedTransfer(ctx context.Context, v v2.View, nowNs int64) (transfer, erro
 			return nil, err
 		}
 		e := r.memory
-		r.edges, err = t.edges(key)
-		if err != nil {
-			return nil, err
-		}
-		r.incoming, err = v.Relations().GetReverse(key, 0)
-		if err != nil {
-			return nil, err
-		}
 		for bit := uint8(1); bit != 0; bit <<= 1 {
 			row, found, err := v.Memories().GetDigestState(key, bit, [32]byte{})
 			if err != nil {
@@ -216,15 +208,6 @@ func (s *Store) copyVault(ctx context.Context, source, target [8]byte, merge boo
 	return result.EngramCount, err
 }
 
-func (t *transfer) identity(reset bool) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s/%t/", t.source, reset)
-	for _, key := range t.ids {
-		h.Write(key[:])
-	}
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
 func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, reset bool, onCopy func(int64)) (*storage.ExportResult, error) {
 	result := &storage.ExportResult{}
 	grant, err := s.resolve(ctx, ws, policy.OpMutate, true)
@@ -271,39 +254,57 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			}
 		}
 	}
-	var resume []id
-	pending := make(map[id]string)
+	delivery := transferDelivery{batch: batch, stats: stats, result: result}
+	delivery.progress.Source = fmt.Sprintf("%x", sha256.Sum256([]byte(t.source)))
 	planned := make(map[id]bool)
-	position := make(map[id]int, len(t.ids))
-	parents := make(map[id][]id)
-	superseded := make(map[id]bool)
-	transferID := t.identity(reset)
-	var first id
+	arrivals := make(map[id]uint64, len(t.ids))
 	start := stats.NextOrdinal
-	existing := make(map[id]uint64)
+	foreign := make(map[id]bool)
 	for _, key := range t.ids {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if h, found, err := target.Memories().GetHeader(key); err != nil {
+		h, found, err := target.Memories().GetHeader(key)
+		if err != nil {
 			return result, err
-		} else if found {
-			progress, err := target.Memories().PendingImport(key)
-			if err != nil {
-				return result, err
+		}
+		if !found {
+			if stats.NextOrdinal > stats.Total {
+				deleted, err := target.Memories().IsHardDeleted(key)
+				if err != nil {
+					return result, err
+				}
+				if deleted {
+					return result, v2.ErrConflict
+				}
 			}
-			if progress.Transfer == transferID {
-				first, start = key, h.DenseOrdinal
-			}
-			if progress.Links != "" {
-				pending[key] = progress.Links
-				resume = append(resume, key)
-			}
-			existing[key] = h.DenseOrdinal
-			position[key] = 0
+			planned[key] = true
 			continue
 		}
-		planned[key] = true
+		arrivals[key] = h.DenseOrdinal
+		progress, err := target.Memories().PendingImport(key)
+		if err != nil {
+			return result, err
+		}
+		if progress.Source == delivery.progress.Source {
+			delivery.first, start = key, h.DenseOrdinal
+			delivery.progress = progress
+		} else if progress.Source != "" {
+			foreign[key] = true
+		}
+	}
+	if delivery.first != (id{}) {
+		foreign = nil
+	} else if len(planned) == 0 && len(foreign) != 0 {
+		return result, v2.ErrConflict
+	}
+	parents := make(map[id][]id)
+	superseded := make(map[id]bool)
+	lineage := make(map[id][]v2.AssocRecord)
+	for key := range planned {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		rows, err := t.edges(key)
 		if err != nil {
 			return result, err
@@ -312,22 +313,12 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			if a.Edge.RelType == codec.RelSupersedes {
 				parents[key] = append(parents[key], a.TargetID)
 				superseded[a.TargetID] = true
-			}
-		}
-	}
-	if len(pending) > 0 && stats.NextOrdinal > stats.Total {
-		for key := range planned {
-			deleted, err := target.Memories().IsHardDeleted(key)
-			if err != nil {
-				return result, err
-			}
-			if deleted {
-				return result, v2.ErrConflict
+				lineage[key] = append(lineage[key], a)
 			}
 		}
 	}
 	dest := mergeDestination{superseded: superseded, copied: make(map[id]uint64)}
-	for key, ordinal := range existing {
+	for key, ordinal := range arrivals {
 		if ordinal >= start {
 			dest.copied[key] = ordinal
 		}
@@ -355,104 +346,31 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 	if err != nil {
 		return result, err
 	}
-	order = append(resume, order...)
 	for i, key := range order {
-		position[key] = i + 1
+		arrivals[key] = stats.NextOrdinal + uint64(i)
 	}
-	endpoint := func(key id) (int, error) {
-		if i, ok := position[key]; ok {
-			return i, nil
-		}
-		h, found, err := target.Memories().GetHeader(key)
-		if !found {
-			return -1, err
-		}
-		existing[key] = h.DenseOrdinal
-		return 0, err
+	if delivery.first == (id{}) && len(order) > 0 {
+		delivery.first = order[0]
 	}
-	ordinals := make(map[id][]codec.Ordinal)
-	for _, key := range t.ids {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		rows, err := t.ordinals(key)
+	var links transferLinks
+	if delivery.first != (id{}) {
+		links, err = t.planLinks(ctx, target, arrivals, foreign, reset, &delivery)
 		if err != nil {
 			return result, err
 		}
-		for _, o := range rows {
-			if position[key] > 0 {
-				ordinals[key] = append(ordinals[key], o)
-			}
-			if position[o.ChildID] > 0 && o.ChildID != key {
-				ordinals[o.ChildID] = append(ordinals[o.ChildID], o)
+		if len(links.outstanding) > 0 || len(order) == 0 {
+			if err := delivery.deliver(nil, links.outstanding, len(order) == 0); err != nil {
+				return result, err
 			}
 		}
 	}
-	for _, key := range order {
+	for i, key := range order {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		r, err := t.read(key)
 		if err != nil {
 			return result, err
-		}
-		var links transferLinks
-		marker := pending[key]
-		group := func(peer id) *linkGroup {
-			if marker == "" || existing[peer] <= existing[key] {
-				return &links.linkGroup
-			}
-			return links.forArrival(existing[peer])
-		}
-		for _, o := range ordinals[key] {
-			peer := id(o.ChildID)
-			if peer == key {
-				peer = o.ParentID
-			}
-			dst, err := endpoint(peer)
-			if err != nil {
-				return result, err
-			}
-			if dst >= 0 && dst <= position[key] {
-				g := group(peer)
-				g.ordinals = append(g.ordinals, o)
-			}
-		}
-		var lineage []v2.Prepared
-		for _, a := range r.edges {
-			dst, err := endpoint(a.TargetID)
-			if err != nil {
-				return result, err
-			}
-			if dst < 0 || dst > position[key] {
-				continue
-			}
-			if a.Edge.RelType != codec.RelSupersedes {
-				g := group(a.TargetID)
-				g.edges = append(g.edges, a)
-			} else if planned[key] {
-				p, err := v2.PrepareImportAssociation(a, s.clock)
-				if err != nil {
-					return result, err
-				}
-				lineage = append(lineage, p)
-			}
-		}
-		for _, a := range r.incoming {
-			src, ok := position[a.SourceID]
-			if ok && src < position[key] && a.Edge.RelType != codec.RelSupersedes {
-				g := group(a.SourceID)
-				g.edges = append(g.edges, a)
-			}
-		}
-		if marker != "" {
-			if len(planned) > 0 {
-				links.finishCheck = v2.PrepareCheckImportOrdinal(stats.NextOrdinal)
-			}
-			if err := links.finish(batch, transferID, r, ordinals[key], marker); err != nil {
-				return result, err
-			}
-			continue
 		}
 		e := r.memory
 		if reset {
@@ -481,12 +399,6 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		meta := recordMetadata(e, codec.ProvenanceRecord{Event: event, Actor: e.CreatedBy})
 		meta.Stages = r.stages
 		meta.Superseded = superseded[key]
-		var progress v2.ImportProgress
-		if merge && first == (id{}) && position[key] < len(order) {
-			first = key
-			progress.Transfer = transferID
-			meta.Provenance.Detail = progress.Detail()
-		}
 		var native [32]byte
 		if in.DedupByContent {
 			window := contentKey(e, r.implicitStart)
@@ -508,7 +420,20 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 				return result, err
 			}
 		}
-		b.commands = append(b.commands, lineage...)
+		for _, a := range lineage[key] {
+			if _, found := arrivals[a.TargetID]; !found {
+				delivery.hasLinks = true
+				if _, found, err := target.Memories().GetHeader(a.TargetID); err != nil {
+					return result, err
+				} else if !found {
+					continue
+				}
+			}
+			p, err := v2.PrepareImportAssociation(a, s.clock)
+			if err := b.add(ctx, ws, p, err); err != nil {
+				return result, err
+			}
+		}
 		if err := t.reclaimContent(b, owners, parents[key]); err != nil {
 			return result, err
 		}
@@ -519,60 +444,11 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			}
 			delete(owners.unindexed, native)
 		}
-		core := len(b.commands)
-		if err := links.prepare(b); err != nil {
+		if err := delivery.deliver(b.commands, links.groups[arrivals[key]], i == len(order)-1); err != nil {
 			return result, err
 		}
-		hasLinks := len(b.commands) > core
-		last := position[key] == len(order)
-		if first != (id{}) && last {
-			finish, err := v2.PrepareFinishTransfer(first, transferID)
-			if err := b.add(ctx, ws, finish, err); err != nil {
-				return result, err
-			}
-		}
-		err = b.Commit()
-		if errors.Is(err, v2.ErrTooLarge) && hasLinks {
-			progress.Links, err = links.sortAndMark(transferID, r, ordinals[key])
-			if err != nil {
-				return result, err
-			}
-			meta.Provenance.Detail = progress.Detail()
-			p, err = v2.PrepareRecord(in, meta, s.clock)
-			if err != nil {
-				return result, err
-			}
-			check := v2.PrepareCheckImportOrdinal(stats.NextOrdinal + uint64(result.EngramCount))
-			coreBatch := batch()
-			coreBatch.commands = append([]v2.Prepared{check, p}, b.commands[1:core]...)
-			err = coreBatch.Commit()
-		} else if last {
-			first = id{}
-		}
-		if err != nil {
-			return result, err
-		}
-		result.EngramCount++
-		if progress.Links != "" {
-			if !last {
-				links.finishCheck = v2.PrepareCheckImportOrdinal(stats.NextOrdinal + uint64(result.EngramCount))
-			}
-			if err := links.commit(batch, key, progress.Links, 0); err != nil {
-				return result, err
-			}
-		}
-		result.TotalKeys += int64(len(b.commands))
 		if onCopy != nil {
 			onCopy(result.EngramCount)
-		}
-	}
-	if first != (id{}) {
-		finish, err := v2.PrepareFinishTransfer(first, transferID)
-		if err != nil {
-			return result, err
-		}
-		if _, err := s.commit(ctx, grant, finish); err != nil {
-			return result, err
 		}
 	}
 	if t.episodes != nil {
@@ -603,114 +479,172 @@ func (t *transfer) reclaimContent(b *StoreBatch, owners contentSelection, predec
 	return nil
 }
 
-type linkGroup struct {
-	edges    []v2.AssocRecord
-	ordinals []codec.Ordinal
+type transferLink struct {
+	key     string
+	edge    *v2.AssocRecord
+	ordinal *codec.Ordinal
 }
 
 type transferLinks struct {
-	linkGroup
-	later       map[uint64]*linkGroup
-	finishCheck v2.Prepared
+	outstanding []transferLink
+	groups      map[uint64][]transferLink
 }
 
-func (l *transferLinks) forArrival(ordinal uint64) *linkGroup {
-	if l.later == nil {
-		l.later = make(map[uint64]*linkGroup)
-	}
-	if l.later[ordinal] == nil {
-		l.later[ordinal] = &linkGroup{}
-	}
-	return l.later[ordinal]
+func arrivalStart(ordinal uint64) string {
+	return fmt.Sprintf("%016x", ordinal)
 }
 
-func (l linkGroup) sortAndMark(transferID string, r *transferRecord, incident []codec.Ordinal) (string, error) {
-	slices.SortFunc(l.edges, func(a, b v2.AssocRecord) int {
-		return cmp.Or(storage.CompareULIDs(a.SourceID, b.SourceID), storage.CompareULIDs(a.TargetID, b.TargetID), cmp.Compare(a.Edge.RelType, b.Edge.RelType))
-	})
-	slices.SortFunc(l.ordinals, func(a, b codec.Ordinal) int {
-		return cmp.Or(storage.CompareULIDs(a.ParentID, b.ParentID), storage.CompareULIDs(a.ChildID, b.ChildID))
-	})
-	h := sha256.New()
-	if err := msgpack.NewEncoder(h).Encode([]any{transferID, r.memory.Concept, r.memory.Content, r.edges, r.incoming, incident, l.edges, l.ordinals}); err != nil {
-		return "", err
+func (t *transfer) planLinks(ctx context.Context, target v2.View, arrivals map[id]uint64, foreign map[id]bool, reset bool, d *transferDelivery) (transferLinks, error) {
+	links := transferLinks{groups: make(map[uint64][]transferLink)}
+	cursor := cmp.Or(d.progress.Links, arrivalStart(d.stats.NextOrdinal))
+	enqueue := func(from, to id, link transferLink) error {
+		if foreign[from] || foreign[to] {
+			return v2.ErrConflict
+		}
+		d.hasLinks = true
+		peer, found := arrivals[to]
+		if !found {
+			h, found, err := target.Memories().GetHeader(to)
+			if err != nil || !found {
+				return err
+			}
+			peer = h.DenseOrdinal
+			arrivals[to] = peer
+		}
+		arrival := max(arrivals[from], peer)
+		if link.edge != nil {
+			link.key = fmt.Sprintf("%016x0%x%x%04x", arrival, from[:], to[:], uint16(link.edge.Edge.RelType))
+		} else {
+			link.key = fmt.Sprintf("%016x1%x%x", arrival, from[:], to[:])
+		}
+		if link.key <= cursor {
+			return nil
+		}
+		if arrival < d.stats.NextOrdinal {
+			links.outstanding = append(links.outstanding, link)
+		} else {
+			links.groups[arrival] = append(links.groups[arrival], link)
+		}
+		return nil
 	}
-	return fmt.Sprintf("%s%x", v2.PendingLinkPrefix, h.Sum(nil)), nil
-}
 
-func (l linkGroup) prepare(b *StoreBatch) error {
-	for _, a := range l.edges {
-		p, err := v2.PrepareImportAssociation(a, b.s.clock)
-		if err := b.add(b.ctx, b.ws, p, err); err != nil {
-			return err
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%s/%t/", t.source, reset)
+	encoder := msgpack.NewEncoder(hash)
+	for _, key := range t.ids {
+		if err := ctx.Err(); err != nil {
+			return transferLinks{}, err
+		}
+		e, err := t.body(key)
+		if err != nil {
+			return transferLinks{}, err
+		}
+		edges, err := t.edges(key)
+		if err != nil {
+			return transferLinks{}, err
+		}
+		ordinals, err := t.ordinals(key)
+		if err != nil {
+			return transferLinks{}, err
+		}
+		if err := encoder.Encode([]any{key, e.Concept, e.Content, edges, ordinals}); err != nil {
+			return transferLinks{}, err
+		}
+		for i, a := range edges {
+			if a.Edge.RelType == codec.RelSupersedes {
+				continue
+			}
+			if err := enqueue(key, a.TargetID, transferLink{edge: &edges[i]}); err != nil {
+				return transferLinks{}, err
+			}
+		}
+		for i, o := range ordinals {
+			if err := enqueue(key, o.ChildID, transferLink{ordinal: &ordinals[i]}); err != nil {
+				return transferLinks{}, err
+			}
 		}
 	}
-	for _, o := range l.ordinals {
-		p, err := v2.PrepareImportOrdinal(o)
-		if err := b.add(b.ctx, b.ws, p, err); err != nil {
-			return err
-		}
+	fingerprint := fmt.Sprintf("%x", hash.Sum(nil))
+	if d.progress.Transfer != "" && d.progress.Transfer != fingerprint {
+		return transferLinks{}, fmt.Errorf("unfinished copy of %s requires the original source: %w", d.first, v2.ErrConflict)
 	}
+	d.progress.Transfer = fingerprint
+	return links, nil
+}
+
+type transferDelivery struct {
+	batch    func() *StoreBatch
+	stats    codec.VaultStats
+	result   *storage.ExportResult
+	first    id
+	progress v2.ImportProgress
+	hasLinks bool
+}
+
+func (d *transferDelivery) commit(core, links []v2.Prepared, cursor string) error {
+	next := d.progress
+	next.Links = cursor
+	stats := d.stats
+	if len(core) > 0 {
+		stats.NextOrdinal++
+		stats.Total++
+	}
+	b := d.batch()
+	b.commands = append(b.commands, core...)
+	b.commands = append(b.commands, links...)
+	b.commands = append(b.commands, v2.PrepareAdvanceImport(d.first, d.progress, next, stats, d.hasLinks))
+	if err := b.Commit(); err != nil {
+		return err
+	}
+	d.progress = next
+	d.stats = stats
+	if len(core) > 0 {
+		d.result.EngramCount++
+	}
+	d.result.TotalKeys += int64(len(core) + len(links))
 	return nil
 }
 
-func (l transferLinks) finish(batch func() *StoreBatch, transferID string, r *transferRecord, incident []codec.Ordinal, pending string) error {
-	marker, err := l.sortAndMark(transferID, r, incident)
-	if err != nil {
-		return err
-	}
-	original, cursor, ok := strings.Cut(pending, "/")
-	if marker != original {
-		return fmt.Errorf("unfinished copy of %s requires the original links: %w", r.memory.ID, v2.ErrConflict)
-	}
-	var completed int
-	if ok {
-		completed, err = strconv.Atoi(cursor)
-		if err != nil || completed <= 0 {
-			return v2.ErrConflict
+func (d *transferDelivery) deliver(core []v2.Prepared, links []transferLink, last bool) error {
+	slices.SortFunc(links, func(a, b transferLink) int { return cmp.Compare(a.key, b.key) })
+	b := d.batch()
+	for _, link := range links {
+		var p v2.Prepared
+		var err error
+		if link.edge != nil {
+			p, err = v2.PrepareImportAssociation(*link.edge, b.s.clock)
+		} else {
+			p, err = v2.PrepareImportOrdinal(*link.ordinal)
 		}
-	}
-	return l.commit(batch, r.memory.ID, marker, completed)
-}
-
-func (l transferLinks) commit(batch func() *StoreBatch, key id, marker string, completed int) error {
-	remaining := batch()
-	skip := completed
-	prepare := func(group linkGroup) error {
-		edges := min(skip, len(group.edges))
-		group.edges = group.edges[edges:]
-		skip -= edges
-		ordinals := min(skip, len(group.ordinals))
-		group.ordinals = group.ordinals[ordinals:]
-		skip -= ordinals
-		return group.prepare(remaining)
-	}
-	if err := prepare(l.linkGroup); err != nil {
-		return err
-	}
-	for _, ordinal := range slices.Sorted(maps.Keys(l.later)) {
-		if err := prepare(*l.later[ordinal]); err != nil {
+		if err := b.add(b.ctx, b.ws, p, err); err != nil {
 			return err
 		}
 	}
-	commands := remaining.commands
-	if len(commands) == 0 {
-		return v2.ErrConflict
+	through := d.stats.NextOrdinal
+	if len(core) > 0 {
+		through++
 	}
-	size := len(commands)
-	for len(commands) > 0 {
-		size = min(size, len(commands))
-		final := size == len(commands)
-		progress, err := v2.PrepareAdvanceImportLinks(key, marker, completed, completed+size, final)
-		if err != nil {
+	next := arrivalStart(through)
+	if last {
+		next = ""
+	}
+	err := d.commit(core, b.commands, next)
+	if !errors.Is(err, v2.ErrTooLarge) || len(links) == 0 {
+		return err
+	}
+	if len(core) > 0 {
+		if err := d.commit(core, nil, arrivalStart(d.stats.NextOrdinal)); err != nil {
 			return err
 		}
-		b := batch()
-		b.commands = append([]v2.Prepared{progress}, commands[:size]...)
-		if final && l.finishCheck != nil {
-			b.commands = append(b.commands, l.finishCheck)
+	}
+	size := len(links)
+	for i := 0; i < len(links); {
+		end := min(i+size, len(links))
+		cursor := next
+		if end < len(links) {
+			cursor = links[end-1].key
 		}
-		err = b.Commit()
+		err := d.commit(nil, b.commands[i:end], cursor)
 		if errors.Is(err, v2.ErrTooLarge) && size > 1 {
 			size /= 2
 			continue
@@ -718,8 +652,7 @@ func (l transferLinks) commit(batch func() *StoreBatch, key id, marker string, c
 		if err != nil {
 			return err
 		}
-		completed += size
-		commands = commands[size:]
+		i = end
 	}
 	return nil
 }
@@ -972,7 +905,9 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 			edge := v2.AssocRecord{SourceID: id(k[9:25]), TargetID: a.TargetID, Edge: archiveEdge(a)}
 			src, dst := get(edge.SourceID), get(edge.TargetID)
 			src.edges = append(src.edges, edge)
-			dst.incoming = append(dst.incoming, edge)
+			if edge.Edge.RelType == codec.RelSupersedes {
+				dst.superseded = true
+			}
 		case prefix.Ordinal:
 			if len(k) != 41 || len(raw) != 4 {
 				return v2.ErrInvalidRequest
@@ -1027,6 +962,7 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 	if err != nil {
 		return nil, err
 	}
+	t.body = func(key id) (*storage.Engram, error) { return records[key].memory, nil }
 	t.read = func(key id) (*transferRecord, error) { return records[key], nil }
 	t.edges = func(key id) ([]v2.AssocRecord, error) { return records[key].edges, nil }
 	t.ordinals = func(key [16]byte) ([]codec.Ordinal, error) { return records[key].ordinals, nil }
@@ -1058,7 +994,7 @@ func archiveContentOwners(ctx context.Context, records map[id]*transferRecord, h
 		if codec.LifecycleState(e.State).IsRetired() || e.IsExpired(now) {
 			continue
 		}
-		if slices.ContainsFunc(rec.incoming, func(a v2.AssocRecord) bool { return a.Edge.RelType == codec.RelSupersedes }) {
+		if rec.superseded {
 			continue
 		}
 		window := contentKey(e, rec.implicitStart)

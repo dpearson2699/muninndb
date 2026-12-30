@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -84,105 +83,73 @@ func PrepareImportOrdinal(o codec.Ordinal) (Prepared, error) {
 	}), nil
 }
 
-const PendingLinkPrefix = "pending links "
-
 const transferPrefix = "pending transfer "
 
 type ImportProgress struct {
+	Source   string
 	Transfer string
 	Links    string
 }
 
-func (p ImportProgress) Detail() string {
-	if p.Transfer == "" {
-		return p.Links
+func (p ImportProgress) detail() string {
+	if p.Links == "" {
+		return ""
 	}
-	detail := transferPrefix + p.Transfer
-	if p.Links != "" {
-		detail += "\n" + p.Links
-	}
-	return detail
-}
-
-func importProgress(row codec.ProvenanceRecord) ImportProgress {
-	var p ImportProgress
-	if !isCopy(row.Event) {
-		return p
-	}
-	detail := row.Detail
-	if rest, found := strings.CutPrefix(detail, transferPrefix); found {
-		p.Transfer, detail, _ = strings.Cut(rest, "\n")
-	}
-	if strings.HasPrefix(detail, PendingLinkPrefix) {
-		p.Links = detail
-	}
-	return p
-}
-
-type importProgressChange struct {
-	id             [16]byte
-	transfer       string
-	expected, next string
-}
-
-func PrepareCheckImportOrdinal(expected uint64) Prepared {
-	return newMutation(cmdDomain, expected, 0, func(w *cmdScratch, s prefix.Scope, _ int64, expected uint64) (any, error) {
-		stats, err := readVaultStatsScratch(w, s)
-		if err != nil {
-			return nil, err
-		}
-		if stats.NextOrdinal != expected {
-			return nil, ErrConflict
-		}
-		return nil, nil
-	})
-}
-
-func PrepareAdvanceImportLinks(id [16]byte, marker string, completed, next int, done bool) (Prepared, error) {
-	if id == [16]byte{} || !strings.HasPrefix(marker, PendingLinkPrefix) || completed < 0 || next <= completed {
-		return nil, ErrInvalidRequest
-	}
-	p := importProgressChange{id: id, expected: marker}
-	if completed > 0 {
-		p.expected += "/" + strconv.Itoa(completed)
-	}
-	if !done {
-		p.next = marker + "/" + strconv.Itoa(next)
-	}
-	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImport), nil
-}
-
-func PrepareFinishTransfer(id [16]byte, transfer string) (Prepared, error) {
-	if id == [16]byte{} || transfer == "" {
-		return nil, ErrInvalidRequest
-	}
-	p := importProgressChange{id: id, transfer: transfer}
-	return newMutation(cmdDomain, p, len(transfer), advanceImport), nil
+	return transferPrefix + p.Source + "/" + p.Transfer + "/" + p.Links
 }
 
 func (m *viewMemories) PendingImport(id [16]byte) (ImportProgress, error) {
 	_, row, err := m.validity().origin(id)
-	return importProgress(row), err
+	if err != nil || !isCopy(row.Event) {
+		return ImportProgress{}, err
+	}
+	detail, pending := strings.CutPrefix(row.Detail, transferPrefix)
+	if !pending {
+		return ImportProgress{}, nil
+	}
+	source, rest, _ := strings.Cut(detail, "/")
+	transfer, links, _ := strings.Cut(rest, "/")
+	if source == "" || transfer == "" || links == "" {
+		return ImportProgress{}, ErrConflict
+	}
+	return ImportProgress{Source: source, Transfer: transfer, Links: links}, nil
+}
+
+type importProgressChange struct {
+	id             [16]byte
+	expected, next string
+	ordinal        uint64
+	deleted        uint64
+	hasLinks       bool
+}
+
+func PrepareAdvanceImport(id [16]byte, expected, next ImportProgress, stats codec.VaultStats, hasLinks bool) Prepared {
+	p := importProgressChange{
+		id: id, expected: expected.detail(), next: next.detail(),
+		ordinal: stats.NextOrdinal, deleted: stats.NextOrdinal - stats.Total, hasLinks: hasLinks,
+	}
+	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImport)
 }
 
 func advanceImport(w *cmdScratch, s prefix.Scope, _ int64, p importProgressChange) (any, error) {
+	stats, err := readVaultStatsScratch(w, s)
+	if err != nil {
+		return nil, err
+	}
+	if (p.hasLinks && stats.NextOrdinal != p.ordinal) || stats.NextOrdinal-stats.Total != p.deleted {
+		return nil, ErrConflict
+	}
 	key, record, err := w.validity(s).origin(p.id)
 	if err != nil {
 		return nil, err
 	}
-	progress := importProgress(record)
-	if p.transfer != "" {
-		if progress.Transfer != p.transfer {
-			return nil, ErrConflict
-		}
-		progress.Transfer = ""
-	} else {
-		if progress.Links != p.expected {
-			return nil, ErrConflict
-		}
-		progress.Links = p.next
+	if !isCopy(record.Event) || record.Detail != p.expected {
+		return nil, ErrConflict
 	}
-	record.Detail = progress.Detail()
+	if p.expected == p.next {
+		return nil, nil
+	}
+	record.Detail = p.next
 	raw, err := codec.EncodeProvenance(record)
 	if err != nil {
 		return nil, err
