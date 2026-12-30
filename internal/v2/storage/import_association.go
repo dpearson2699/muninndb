@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/lineage"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -79,6 +82,52 @@ func PrepareImportOrdinal(o codec.Ordinal) (Prepared, error) {
 		w.Set(key, row.value)
 		return nil, nil
 	}), nil
+}
+
+const PendingLinkPrefix = "pending links "
+
+type importLinkProgress struct {
+	id             [16]byte
+	expected, next string
+}
+
+func PrepareAdvanceImportLinks(id [16]byte, marker string, completed, next int, done bool) (Prepared, error) {
+	if id == [16]byte{} || !strings.HasPrefix(marker, PendingLinkPrefix) || completed < 0 || next <= completed {
+		return nil, ErrInvalidRequest
+	}
+	p := importLinkProgress{id: id, expected: marker}
+	if completed > 0 {
+		p.expected += "/" + strconv.Itoa(completed)
+	}
+	if !done {
+		p.next = marker + "/" + strconv.Itoa(next)
+	}
+	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImportLinks), nil
+}
+
+func advanceImportLinks(w *cmdScratch, s prefix.Scope, _ int64, p importLinkProgress) (any, error) {
+	lo := prefix.ProvenanceEngramPrefix(s, p.id)
+	rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		record, err := codec.DecodeProvenance(row.Value)
+		if err != nil {
+			return nil, err
+		}
+		if record.Event != "copy" || record.Detail != p.expected {
+			continue
+		}
+		record.Detail = p.next
+		raw, err := codec.EncodeProvenance(record)
+		if err != nil {
+			return nil, err
+		}
+		w.Set(row.Key, raw)
+		return nil, nil
+	}
+	return nil, ErrConflict
 }
 
 type historicalLineage struct{ *scratchLineageReader }

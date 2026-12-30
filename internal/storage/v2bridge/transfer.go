@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -405,7 +406,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		err = b.Commit()
 		if errors.Is(err, v2.ErrTooLarge) && len(b.commands) > core {
-			meta.Provenance.Detail, err = links.marker(t.source, e)
+			meta.Provenance.Detail, err = links.sortAndMark(t.source, e)
 			if err != nil {
 				return result, err
 			}
@@ -422,7 +423,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		result.EngramCount++
 		if meta.Provenance.Detail != "" {
-			if err := commitLinks(batch, key, b.commands[core:]); err != nil {
+			if err := links.commit(batch, key, meta.Provenance.Detail, 0); err != nil {
 				return result, err
 			}
 		}
@@ -439,20 +440,13 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 	return result, nil
 }
 
-const pendingLinkPrefix = "pending links "
-const linksCopied = "copy-links"
-
 func pendingLinks(rows []codec.ProvenanceRecord) string {
-	var marker string
 	for _, row := range rows {
-		if row.Event == linksCopied {
-			return ""
-		}
-		if row.Event == "copy" && strings.HasPrefix(row.Detail, pendingLinkPrefix) {
-			marker = row.Detail
+		if row.Event == "copy" && strings.HasPrefix(row.Detail, v2.PendingLinkPrefix) {
+			return row.Detail
 		}
 	}
-	return marker
+	return ""
 }
 
 type transferLinks struct {
@@ -460,7 +454,7 @@ type transferLinks struct {
 	ordinals []codec.Ordinal
 }
 
-func (l transferLinks) marker(source string, e *storage.Engram) (string, error) {
+func (l transferLinks) sortAndMark(source string, e *storage.Engram) (string, error) {
 	slices.SortFunc(l.edges, func(a, b v2.AssocRecord) int {
 		return cmp.Or(storage.CompareULIDs(a.SourceID, b.SourceID), storage.CompareULIDs(a.TargetID, b.TargetID), cmp.Compare(a.Edge.RelType, b.Edge.RelType))
 	})
@@ -471,7 +465,7 @@ func (l transferLinks) marker(source string, e *storage.Engram) (string, error) 
 	if err := msgpack.NewEncoder(h).Encode([]any{source, e.Concept, e.Content, l.edges, l.ordinals}); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s%x", pendingLinkPrefix, h.Sum(nil)), nil
+	return fmt.Sprintf("%s%x", v2.PendingLinkPrefix, h.Sum(nil)), nil
 }
 
 func (l transferLinks) prepare(b *StoreBatch) error {
@@ -491,32 +485,44 @@ func (l transferLinks) prepare(b *StoreBatch) error {
 }
 
 func (l transferLinks) finish(batch func() *StoreBatch, source string, e *storage.Engram, pending string) error {
-	marker, err := l.marker(source, e)
+	marker, err := l.sortAndMark(source, e)
 	if err != nil {
 		return err
 	}
-	if marker != pending {
+	original, cursor, ok := strings.Cut(pending, "/")
+	if marker != original {
 		return fmt.Errorf("unfinished copy of %s requires the original links: %w", e.ID, v2.ErrConflict)
 	}
-	b := batch()
-	if err := l.prepare(b); err != nil {
-		return err
+	var completed int
+	if ok {
+		completed, err = strconv.Atoi(cursor)
+		if err != nil || completed <= 0 || completed >= len(l.edges)+len(l.ordinals) {
+			return v2.ErrConflict
+		}
 	}
-	return commitLinks(batch, e.ID, b.commands)
+	return l.commit(batch, e.ID, marker, completed)
 }
 
-func commitLinks(batch func() *StoreBatch, key id, commands []v2.Prepared) error {
-	done, err := v2.PrepareAppendProvenance(key, codec.ProvenanceRecord{Event: linksCopied})
-	if err != nil {
+func (l transferLinks) commit(batch func() *StoreBatch, key id, marker string, completed int) error {
+	skipEdges := min(completed, len(l.edges))
+	l.edges = l.edges[skipEdges:]
+	l.ordinals = l.ordinals[completed-skipEdges:]
+	remaining := batch()
+	if err := l.prepare(remaining); err != nil {
 		return err
 	}
-	commands = append(commands, done)
+	commands := remaining.commands
 	size := len(commands)
 	for len(commands) > 0 {
-		b := batch()
 		size = min(size, len(commands))
-		b.commands = commands[:size]
-		err := b.Commit()
+		final := size == len(commands)
+		progress, err := v2.PrepareAdvanceImportLinks(key, marker, completed, completed+size, final)
+		if err != nil {
+			return err
+		}
+		b := batch()
+		b.commands = append([]v2.Prepared{progress}, commands[:size]...)
+		err = b.Commit()
 		if errors.Is(err, v2.ErrTooLarge) && size > 1 {
 			size /= 2
 			continue
@@ -524,6 +530,7 @@ func commitLinks(batch func() *StoreBatch, key id, commands []v2.Prepared) error
 		if err != nil {
 			return err
 		}
+		completed += size
 		commands = commands[size:]
 	}
 	return nil

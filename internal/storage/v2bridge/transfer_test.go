@@ -652,7 +652,7 @@ func TestTransferInterruptedHub(t *testing.T) {
 		require.NoError(t, s.WriteAssociation(ctx, src, key, hub, link))
 		require.NoError(t, s.WriteOrdinal(ctx, src, hub, key, int32(i+1)))
 	}
-	for _, mode := range []string{"merge", "import"} {
+	for _, mode := range []string{"merge", "partial-edges", "import"} {
 		t.Run(mode, func(t *testing.T) {
 			dst := s.VaultPrefix(mode)
 			importArchive := func(ctx context.Context) error {
@@ -675,6 +675,14 @@ func TestTransferInterruptedHub(t *testing.T) {
 				if s.GetVaultCount(ctx, dst) != count+1 {
 					return
 				}
+				if mode == "partial-edges" {
+					rows, err := s.GetReverseAssociations(ctx, dst, hub, 0)
+					require.NoError(t, err)
+					if len(rows) == 0 {
+						return
+					}
+					require.Less(t, len(rows), count)
+				}
 				if mode == "import" {
 					rows, err := s.ListChildOrdinals(ctx, dst, hub)
 					require.NoError(t, err)
@@ -694,7 +702,7 @@ func TestTransferInterruptedHub(t *testing.T) {
 			heads, err := s.SupersedersOf(ctx, dst, old)
 			require.NoError(t, err)
 			require.Equal(t, []storage.ULID{hub}, heads)
-			clock.Advance(time.Hour)
+			clock.Advance(-time.Hour)
 			if mode == "import" {
 				require.NoError(t, s.WriteOrdinal(ctx, src, hub, old, 99))
 			}
@@ -703,18 +711,52 @@ func TestTransferInterruptedHub(t *testing.T) {
 			edited := storage.ULID{2}
 			require.NoError(t, s.WriteAssociation(ctx, dst, hub, edited, &storage.Association{RelType: storage.RelSupports, Weight: .3}))
 			require.NoError(t, s.WriteOrdinal(ctx, dst, hub, edited, 100))
+			deleteDelivered := func() {
+				t.Helper()
+				weight, err := s.GetAssocWeight(ctx, dst, old, hub)
+				require.NoError(t, err)
+				require.Equal(t, float32(.7), weight)
+				require.NoError(t, s.DeleteAssociation(ctx, dst, v2.AssociationKey{Src: old, Dst: hub, RelType: codec.RelSupports}))
+				if mode != "partial-edges" {
+					_, found, err := s.ReadOrdinal(ctx, dst, hub, old)
+					require.NoError(t, err)
+					require.True(t, found)
+					require.NoError(t, s.DeleteOrdinal(ctx, dst, hub, old))
+				}
+			}
+			if mode == "merge" {
+				completed := false
+				stale := v2test.BeforeBatch(ctx, func() {
+					if completed {
+						return
+					}
+					require.NoError(t, transfer(ctx))
+					completed = true
+					deleteDelivered()
+				})
+				require.ErrorIs(t, transfer(stale), v2.ErrConflict)
+			} else {
+				deleteDelivered()
+			}
 			require.NoError(t, transfer(ctx))
 			incoming, err := s.GetReverseAssociations(ctx, dst, hub, 0)
 			require.NoError(t, err)
-			require.Len(t, incoming, count)
+			assert.Len(t, incoming, count-1)
+			removed, err := s.GetAssocWeight(ctx, dst, old, hub)
+			require.NoError(t, err)
+			assert.Zero(t, removed)
 			outgoing, err := s.GetAssociations(ctx, dst, []storage.ULID{hub}, 0)
 			require.NoError(t, err)
 			require.Len(t, outgoing[hub], count+1)
 			positions, err := s.ListChildOrdinals(ctx, dst, hub)
 			require.NoError(t, err)
-			require.Len(t, positions, count)
-			require.Equal(t, edited, positions[count-1].ChildID)
-			require.EqualValues(t, 100, positions[count-1].Ordinal)
+			wantPositions := count - 1
+			if mode == "partial-edges" {
+				wantPositions = count
+			}
+			require.Len(t, positions, wantPositions)
+			require.Equal(t, edited, positions[wantPositions-1].ChildID)
+			require.EqualValues(t, 100, positions[wantPositions-1].Ordinal)
 			weight, err := s.GetAssocWeight(ctx, dst, hub, edited)
 			require.NoError(t, err)
 			require.Equal(t, float32(.3), weight)
