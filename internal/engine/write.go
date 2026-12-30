@@ -27,8 +27,17 @@ type preparedWrite struct {
 }
 
 type contentKey struct {
-	ws   [8]byte
-	hash [32]byte
+	ws                    [8]byte
+	hash                  [32]byte
+	validFrom, validUntil time.Time
+}
+
+func writeContentKey(ws [8]byte, eng *storage.Engram) contentKey {
+	return contentKey{ws, storage.ContentHash(eng.Content), eng.ValidFrom.UTC(), eng.ValidUntil.UTC()}
+}
+
+func (k contentKey) match(content string) storage.ContentMatch {
+	return storage.ContentMatch{Content: content, ValidFrom: k.validFrom, ValidUntil: k.validUntil}
 }
 
 func (e *Engine) replayOperation(ctx context.Context, id string) (*mbp.WriteResponse, error) {
@@ -58,9 +67,17 @@ func (e *Engine) callerVector(vector []float32) bool {
 }
 
 func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteRequest, now time.Time) (preparedWrite, error) {
-	trust, err := resolveTrust(ctx, req.Trust)
+	eng, err := newWriteEngram(ctx, req)
 	if err != nil {
 		return preparedWrite{}, err
+	}
+	return e.prepareNewWrite(ctx, ws, req, eng, now)
+}
+
+func newWriteEngram(ctx context.Context, req *mbp.WriteRequest) (*storage.Engram, error) {
+	trust, err := resolveTrust(ctx, req.Trust)
+	if err != nil {
+		return nil, err
 	}
 	eng := &storage.Engram{
 		DedupMode:  dedupMode(req.UpsertMode),
@@ -76,14 +93,17 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	}
 	if req.CreatedAt != nil {
 		if err := validateCreatedAt(*req.CreatedAt); err != nil {
-			return preparedWrite{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 		eng.CreatedAt = *req.CreatedAt
 	}
 	if err := applyValidity(eng, req.ValidFrom, req.ValidUntil); err != nil {
-		return preparedWrite{}, err
+		return nil, err
 	}
+	return eng, nil
+}
 
+func (e *Engine) prepareNewWrite(ctx context.Context, ws [8]byte, req *mbp.WriteRequest, eng *storage.Engram, now time.Time) (preparedWrite, error) {
 	vault := req.Vault
 	if vault == "" {
 		vault = "default"
@@ -106,6 +126,7 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	callerProvided := eng.Summary != "" || eng.TypeLabel != "" ||
 		len(p.entities) != 0 || len(p.relationships) != 0 || len(links) != 0
 	p.skipEnrichment = mode == "disabled" || (mode == "caller_only" && callerProvided)
+	var err error
 	eng.Associations, err = parseWriteAssociations(req.Associations, links, now)
 	if err != nil {
 		return preparedWrite{}, err

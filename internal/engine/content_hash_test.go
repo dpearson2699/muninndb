@@ -508,7 +508,7 @@ func TestContentOwnerFollowsReplicatedChanges(t *testing.T) {
 	check := func(text, id string) {
 		t.Helper()
 		pair.Sync(t, nil)
-		owner, err := target.FindDuplicate(ctx, target.VaultPrefix(vault), storage.ContentHash(text), text, time.Time{})
+		owner, err := target.FindDuplicate(ctx, target.VaultPrefix(vault), storage.ContentMatch{Content: text}, time.Time{})
 		require.NoError(t, err)
 		require.NotNil(t, owner)
 		require.Equal(t, id, owner.ID.String())
@@ -534,7 +534,7 @@ func TestContentOwnerFollowsReplicatedChanges(t *testing.T) {
 	_, err = source.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: replacement, Hard: true})
 	require.NoError(t, err)
 	pair.Sync(t, nil)
-	owner, err := target.FindDuplicate(ctx, ws, storage.ContentHash("first"), "first", time.Time{})
+	owner, err := target.FindDuplicate(ctx, ws, storage.ContentMatch{Content: "first"}, time.Time{})
 	require.NoError(t, err)
 	require.Nil(t, owner)
 }
@@ -642,9 +642,9 @@ type unreadableStore struct{ *v2bridge.Store }
 func (s unreadableStore) GetUpsertKey(context.Context, [8]byte, [32]byte) (storage.ULID, error) {
 	return storage.ULID{}, codec.ErrMalformedPayload
 }
-func (s unreadableStore) FindDuplicate(context.Context, [8]byte, [32]byte, string, time.Time) (*storage.Engram, error) {
+func (s unreadableStore) FindDuplicate(context.Context, [8]byte, storage.ContentMatch, time.Time) (*storage.Engram, error) {
 	return nil, codec.ErrMalformedPayload
 }
-func (s unreadableStore) FindDuplicates(context.Context, [8]byte, []string, time.Time) (map[string]*storage.Engram, error) {
+func (s unreadableStore) FindDuplicates(context.Context, [8]byte, []storage.ContentMatch, time.Time) (map[storage.ContentMatch]*storage.Engram, error) {
 	return nil, codec.ErrMalformedPayload
 }

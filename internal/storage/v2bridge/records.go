@@ -223,19 +223,28 @@ func (s *Store) GetUpsertKey(ctx context.Context, ws [8]byte, hash [32]byte) (id
 	return v2.LookupUpsertKey(v, hash)
 }
 
-func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, content string, now time.Time) (*storage.Engram, error) {
-	if storage.ContentHash(content) != hash {
-		return nil, nil
+func (s *Store) IsCurrentHead(ctx context.Context, ws [8]byte, key id) (bool, error) {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return false, emptyVaultError(err)
 	}
-	rows, err := s.FindDuplicates(ctx, ws, []string{content}, now)
-	return rows[content], err
+	defer v.Close()
+	return v2.IsCurrentHead(v, key)
 }
-func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, contents []string, now time.Time) (map[string]*storage.Engram, error) {
-	pending := make(map[string]bool, len(contents))
-	for _, content := range contents {
-		pending[content] = true
+
+func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, match storage.ContentMatch, now time.Time) (*storage.Engram, error) {
+	rows, err := s.FindDuplicates(ctx, ws, []storage.ContentMatch{match}, now)
+	return rows[match], err
+}
+
+func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storage.ContentMatch, now time.Time) (map[storage.ContentMatch]*storage.Engram, error) {
+	pending := make(map[storage.ContentMatch]bool, len(matches))
+	bodies := make(map[string]bool, len(matches))
+	for _, match := range matches {
+		pending[match] = true
+		bodies[match.Content] = true
 	}
-	found := make(map[string]*storage.Engram)
+	found := make(map[storage.ContentMatch]*storage.Engram)
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return nil, emptyVaultError(err)
@@ -245,22 +254,38 @@ func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, contents []strin
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if !pending[body] {
+		if !bodies[body] {
 			return false, nil
 		}
 		h, ok, err := v.Memories().GetHeader(k)
 		if err != nil {
 			return false, err
 		}
-		if !ok || h.Ownership != codec.OwnershipContent || h.State == codec.StateSoftDeleted || meta(h).IsExpired(now) {
+		if !ok || !v2.EligibleContentOwner(h, now.UnixNano()) {
 			return false, nil
+		}
+		from, hasFrom, err := v2.ContentValidFrom(v, h)
+		if err != nil {
+			return false, err
+		}
+		match := storage.ContentMatch{
+			Content:    body,
+			ValidFrom:  timestamp(from, hasFrom),
+			ValidUntil: timestamp(h.ValidUntilNs, h.HasValidUntil()),
+		}
+		if !pending[match] {
+			return false, nil
+		}
+		current, err := v2.IsCurrentHead(v, k)
+		if err != nil || !current {
+			return false, err
 		}
 		e, err := readEngram(v, k)
 		if err != nil {
 			return false, err
 		}
-		found[body] = e
-		delete(pending, body)
+		found[match] = e
+		delete(pending, match)
 		return len(pending) == 0, nil
 	})
 	return found, err

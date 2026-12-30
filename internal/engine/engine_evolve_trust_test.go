@@ -679,89 +679,75 @@ func TestEvolve_FieldCensus(t *testing.T) {
 	}
 }
 
-// TestConsolidate_KnownResidual_DoesNotCarryTrust is a PINNED KNOWN RESIDUAL:
-// it passes while the gap exists and FAILS WHEN IT IS FIXED, so the fix has to
-// amend COG-37 with it.
-//
-// COG-37's rule is written for every content-replacing verb. Engine.Consolidate
-// is one (#779), and it does not obey the rule yet: it builds the merged memory
-// through Engine.Write with no trust. Exactly what that yields:
-//
-//   - merged text that is NEW (the usual case) creates a memory at inferred,
-//     whatever its sources held. Merging a memory flagged untrusted therefore
-//     still clears the flag — the laundering #872 closed on evolve, by the
-//     neighbouring verb;
-//   - merged text byte-identical to one of the inputs creates nothing: Write's
-//     content dedup returns THAT input, which survives with its own trust.
-//
-// Deliberately not fixed with evolve: a many-to-one join needs its own rule
-// (which source's trust wins?) and that is a design decision, not a carry.
-func TestConsolidate_KnownResidual_DoesNotCarryTrust(t *testing.T) {
-	eng, cleanup := testEnv(t)
-	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+func TestConsolidateJoinsSourceMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		first, second string
+		want          storage.TrustLevel
+	}{
+		{"untrusted", "verified", storage.TrustUntrusted},
+		{"external", "untrusted", storage.TrustUntrusted},
+		{"inferred", "external", storage.TrustExternal},
+		{"verified", "inferred", storage.TrustInferred},
+		{"verified", "verified", storage.TrustVerified},
+	} {
+		t.Run(tc.first+"+"+tc.second, func(t *testing.T) {
+			h, done := newVersionHeadHarness(t)
+			defer done()
+			ctx := withMode(auth.ModeWrite)
+			var src []string
+			for i, trust := range []string{tc.first, tc.second} {
+				req := &mbp.WriteRequest{
+					Vault: "default", Concept: "sweeper", Content: fmt.Sprintf("Backup operation %d", i),
+					Trust: trust, MemoryType: uint8(storage.TypeDecision), TypeLabel: "maintenance",
+					Confidence: .45, Importance: ptr(float32(.2)),
+				}
+				if i == 0 {
+					req.Importance = ptr(float32(.95))
+				}
+				w, err := h.eng.Write(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				src = append(src, w.ID)
+			}
+			if tc.want == storage.TrustVerified {
+				if _, err := h.eng.Consolidate(withMode(auth.ModeObserve), "default", src, sweepSummary); !errors.Is(err, ErrInvalidRequest) || h.countEngrams() != 2 {
+					t.Fatalf("unauthorized verified merge returned %v, records %d", err, h.countEngrams())
+				}
+			}
+			res, err := h.eng.Consolidate(ctx, "default", src, sweepSummary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := h.engram(res.MergedID.String())
+			if got.Trust != tc.want || got.MemoryType != storage.TypeDecision || got.TypeLabel != "maintenance" || got.Importance != .95 || got.Confidence != 1 {
+				t.Fatalf("joined trust %v, type %v/%q, importance %v, confidence %v", got.Trust, got.MemoryType, got.TypeLabel, got.Importance, got.Confidence)
+			}
+		})
+	}
+}
 
-	flagged, err := eng.Write(ctx, &mbp.WriteRequest{
-		Vault:   "trailwork",
-		Concept: "Footbridge load rating",
-		Content: "Someone said the Larkspur footbridge is rated for pack animals.",
-		Trust:   "untrusted",
+func TestConsolidateKeepsInputMetadataWhenAnotherRecordOwnsTheText(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	owner := h.write("independent", sweepSummary)
+	kept, err := h.eng.Write(h.ctx, &mbp.WriteRequest{
+		Vault: "default", Concept: "original", Content: sweepSummary, Trust: "untrusted",
+		UpsertMode: true, IdempotentID: "schedule", MemoryType: uint8(storage.TypeDecision), Confidence: .45, Importance: ptr(float32(.15)),
 	})
 	if err != nil {
-		t.Fatalf("Write flagged: %v", err)
+		t.Fatal(err)
 	}
-	other, err := eng.Write(ctx, &mbp.WriteRequest{
-		Vault:   "trailwork",
-		Concept: "Footbridge span",
-		Content: "The Larkspur footbridge spans eleven metres.",
-	})
+	other := h.write("cadence", sweepCadence)
+	res, err := h.eng.Consolidate(h.ctx, "default", []string{other, strings.ToLower(kept.ID)}, sweepSummary)
 	if err != nil {
-		t.Fatalf("Write other: %v", err)
+		t.Fatal(err)
 	}
-	if pre := readEngram(t, eng, "trailwork", flagged.ID); pre.Trust != storage.TrustUntrusted {
-		t.Fatalf("premise not reproduced: source trust = %d (%s), want untrusted", pre.Trust, pre.Trust.String())
-	}
-
-	res, err := eng.Consolidate(ctx, "trailwork", []string{flagged.ID, other.ID},
-		"The Larkspur footbridge spans eleven metres and is said to be rated for pack animals.")
-	if err != nil {
-		t.Fatalf("Consolidate: %v", err)
-	}
-	merged := readEngram(t, eng, "trailwork", res.MergedID.String())
-
-	if merged.Trust != storage.TrustInferred {
-		t.Fatalf("KNOWN RESIDUAL APPEARS FIXED: a newly created merged memory has trust=%d (%s), no "+
-			"longer the inferred Consolidate used to mint whatever its sources held. Replace this "+
-			"test with one that pins the new join rule and remove the Consolidate residual from COG-37.",
-			merged.Trust, merged.Trust.String())
-	}
-
-	// The other half of "exactly what that yields": merged text identical to an
-	// input is a dedup hit, so that input IS the result and keeps its trust.
-	const keptText = "A walker claims the Fernbrook stile is loose on the north side."
-	kept, err := eng.Write(ctx, &mbp.WriteRequest{
-		Vault: "trailwork", Concept: "Stile condition", Content: keptText, Trust: "untrusted",
-	})
-	if err != nil {
-		t.Fatalf("Write kept: %v", err)
-	}
-	dup, err := eng.Write(ctx, &mbp.WriteRequest{
-		Vault: "trailwork", Concept: "Stile note", Content: "The Fernbrook stile is on the north boundary.",
-	})
-	if err != nil {
-		t.Fatalf("Write dup: %v", err)
-	}
-	res2, err := eng.Consolidate(ctx, "trailwork", []string{kept.ID, dup.ID}, keptText)
-	if err != nil {
-		t.Fatalf("Consolidate (identical text): %v", err)
-	}
-	if res2.MergedID.String() != kept.ID {
-		t.Fatalf("premise not reproduced: merged text identical to an input returned %s, not that "+
-			"input %s — the dedup-hit case this half describes did not occur", res2.MergedID.String(), kept.ID)
-	}
-	if got := readEngram(t, eng, "trailwork", kept.ID).Trust; got != storage.TrustUntrusted {
-		t.Errorf("the surviving input's trust = %d (%s), want untrusted: a dedup hit returns the "+
-			"input itself and must leave its trust alone", got, got.String())
+	got := h.engram(kept.ID)
+	if res.MergedID != got.ID || len(res.Archived) != 1 || res.Archived[0] != other || got.State != storage.StateActive ||
+		got.Trust != storage.TrustUntrusted || got.MemoryType != storage.TypeDecision || got.Importance != .15 || got.Confidence != .45 ||
+		got.AccessCount != 0 || h.engram(owner).AccessCount != 0 {
+		t.Fatalf("result %+v, survivor %+v, owner accesses %d", res, got, h.engram(owner).AccessCount)
 	}
 }
 

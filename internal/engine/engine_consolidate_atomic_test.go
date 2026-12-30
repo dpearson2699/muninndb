@@ -3,9 +3,12 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -128,5 +131,110 @@ func TestConsolidatePublishesCompleteHistoryBeforeWriteHook(t *testing.T) {
 	res, err := h.eng.Consolidate(ctx, "default", src, sweepSummary)
 	if err != nil || len(observed) != 1 || observed[0] != res.MergedID.String() || len(res.Archived) != 2 {
 		t.Fatalf("hook saw %v, merge returned %+v, %v", observed, res, err)
+	}
+}
+
+func TestConsolidateSingleReplacementInstant(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	future := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	first, err := h.eng.Write(h.ctx, &mbp.WriteRequest{Vault: "default", Concept: "cadence", Content: sweepCadence, MemoryType: uint8(storage.TypeDecision), TypeLabel: "maintenance", ValidUntil: &future})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := h.write("owner", "The platform team runs the vacuum sweeper.")
+	src := []string{first.ID, second}
+	for i := 2; i < 50; i++ {
+		src = append(src, h.write("audit", fmt.Sprintf("Monthly audit report %d", i)))
+	}
+	res, err := h.eng.Consolidate(h.ctx, "default", src, sweepCadence+" Ownership changed.")
+	if err != nil || len(res.Archived) != 50 || len(res.Warnings) != 0 {
+		t.Fatalf("merge: %+v, %v", res, err)
+	}
+	id := res.MergedID.String()
+	merged := h.engram(id)
+	at := merged.CreatedAt
+	if merged.Importance != 0 || merged.DedupMode != storage.DedupIndependent || merged.MemoryType != storage.TypeFact || merged.TypeLabel != "" {
+		t.Fatalf("unexpected importance %g, ownership %v or type %v/%q", merged.Importance, merged.DedupMode, merged.MemoryType, merged.TypeLabel)
+	}
+	for _, input := range src {
+		row := h.engram(input)
+		if !row.ValidUntil.Equal(at) || !row.ValidUntil.After(row.EffectiveValidFrom()) {
+			t.Fatalf("source %s interval [%v,%v) merged at %v", input, row.EffectiveValidFrom(), row.ValidUntil, at)
+		}
+	}
+	before := at.Add(-time.Nanosecond)
+	for _, tc := range []struct {
+		when         time.Time
+		want, absent string
+	}{{before, first.ID, id}, {at, id, first.ID}} {
+		got := h.recall(retentionQuery, func(req *mbp.ActivateRequest) { req.AsOf = &tc.when })
+		if itemByID(got, tc.want) == nil || itemByID(got, tc.absent) != nil {
+			t.Fatalf("at %v got %v, want %s without %s", tc.when, ids(got), tc.want, tc.absent)
+		}
+	}
+}
+
+func TestConsolidateLeavesFutureAndHistoricalInputsIntact(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	current := h.write("current", sweepCadence)
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	future := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, req := range []*mbp.WriteRequest{
+		{Vault: "default", Concept: "scheduled", Content: "Scheduled future rotation", ValidFrom: &future},
+		{Vault: "default", Concept: "history", Content: "Prior maintenance rota", CreatedAt: &past, ValidUntil: ptr(past.Add(time.Hour))},
+	} {
+		w, err := h.eng.Write(h.ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := h.engram(w.ID)
+		res, err := h.eng.Consolidate(h.ctx, "default", []string{current, w.ID}, sweepCadence)
+		after := h.engram(w.ID)
+		if err == nil || res != nil || after.State != before.State || after.ValidUntil != before.ValidUntil || len(h.successors(w.ID)) != 0 {
+			t.Fatalf("ineligible input %s returned %+v, %v, state %v until %v", w.ID, res, err, after.State, after.ValidUntil)
+		}
+	}
+}
+
+func TestConsolidateRestoredPredecessorsCannotFork(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	a, b, head := seedConsolidation(h)
+	if _, err := h.eng.Forget(h.ctx, &mbp.ForgetRequest{Vault: "default", ID: head, Hard: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{a, b} {
+		if _, err := h.eng.Restore(h.ctx, "default", src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := h.eng.Consolidate(h.ctx, "default", []string{a, b}, sweepSummary)
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || res != nil || h.countEngrams() != 2 {
+		t.Fatalf("stale merge returned %+v, %v, records %d", res, err, h.countEngrams())
+	}
+}
+
+func TestConsolidatePreservesUntrustedVisibility(t *testing.T) {
+	eng, settings, store, done := testEnvWithAuth(t)
+	defer done()
+	h := &versionHeadHarness{eng: eng, t: t, ctx: t.Context(), ws: store.ResolveVaultPrefix("default")}
+	if err := settings.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true, Plasticity: &auth.PlasticityConfig{ExcludeUntrusted: ptr(true)}}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := eng.Write(h.ctx, &mbp.WriteRequest{Vault: "default", Concept: "cadence", Content: sweepCadence, Trust: "untrusted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := h.write("operations", "The platform team runs backups.")
+	res, err := eng.Consolidate(h.ctx, "default", []string{first.ID, other}, sweepSummary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{retentionQuery, "quarterly instrumentation compaction"} {
+		if got := h.recall(query); itemByID(got, res.MergedID.String()) != nil {
+			t.Fatalf("untrusted summary visible for %q: %v", query, ids(got))
+		}
 	}
 }

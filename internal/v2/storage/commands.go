@@ -111,7 +111,7 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 	case *PreparedEvolve:
 		return s.execEvolve(scratch, scope, cmd, nowNs)
 	case *PreparedConsolidate:
-		return s.execConsolidate(scratch, scope, cmd, nowNs)
+		return s.execConsolidate(scratch, grant, scope, cmd, nowNs)
 	case *PreparedLink:
 		return s.execLink(scratch, scope, cmd, nowNs)
 	case *PreparedResolveFork:
@@ -213,6 +213,86 @@ func (s *Store) execCreateVault(scratch *cmdScratch, grant policy.Grant, physica
 	}, nil
 }
 
+func EligibleContentOwner(h *codec.HeaderV2, nowNs int64) bool {
+	return h.Ownership == codec.OwnershipContent && !h.State.IsRetired() && !h.IsExpired(nowNs)
+}
+
+func ContentValidFrom(view View, h *codec.HeaderV2) (int64, bool, error) {
+	return contentValidFrom(h, (*viewLineage)(view.(*pinnedView)).firstProvenance)
+}
+
+func contentValidFrom(h *codec.HeaderV2, first func([16]byte) (codec.ProvenanceRecord, error)) (int64, bool, error) {
+	if h.LineageID != [16]byte{} && h.HasValidFrom() && h.HasCreatedAt() && h.ValidFromNs == h.CreatedAtNs {
+		row, err := first(h.ID)
+		if err != nil || row.Event == "evolve" {
+			return 0, false, err
+		}
+	}
+	return h.ValidFromNs, h.HasValidFrom(), nil
+}
+
+func (r *viewLineage) firstProvenance(id [16]byte) (codec.ProvenanceRecord, error) {
+	lo := prefix.ProvenanceEngramPrefix(r.scope, id)
+	rows, err := listRows((*pinnedView)(r), lo, 1, codec.DecodeProvenance)
+	if err != nil || len(rows) == 0 {
+		return codec.ProvenanceRecord{}, err
+	}
+	return rows[0], nil
+}
+
+func (r *scratchLineageReader) firstProvenance(id [16]byte) (codec.ProvenanceRecord, error) {
+	lo := prefix.ProvenanceEngramPrefix(r.scope, id)
+	rows, err := r.scratch.scanWindow(lo, prefix.PrefixUpperBound(lo), 1)
+	if err != nil || len(rows) == 0 {
+		return codec.ProvenanceRecord{}, err
+	}
+	return codec.DecodeProvenance(rows[0].Value)
+}
+
+func IsCurrentHead(view View, id [16]byte) (bool, error) {
+	return isCurrentHead((*viewLineage)(view.(*pinnedView)), id)
+}
+
+func isCurrentHead(reader lineage.StoreReader, id [16]byte) (bool, error) {
+	member, ok, err := reader.GetLineageMember(id)
+	if err != nil || !ok {
+		return !ok, err
+	}
+	head, ok, err := reader.GetLineageHead(member.LineageID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, ErrConflict
+	}
+	return head.State == codec.LineageStateClean && head.CanonicalHead == id, nil
+}
+
+func (cmd *PreparedRemember) duplicateOwner(scratch *cmdScratch, scope prefix.Scope, nowNs int64) (*codec.HeaderV2, error) {
+	ptr, found, err := scratchRow(scratch, prefix.ContentOwnerKey(scope, cmd.contentHash), codec.DecodeOwnerPointer)
+	if err != nil || !found {
+		return nil, err
+	}
+	h, found, err := readHeaderScratch(scratch, scope, ptr.OwnerID)
+	if err != nil || !found || !EligibleContentOwner(h, nowNs) {
+		return nil, err
+	}
+	reader := &scratchLineageReader{scratch: scratch, scope: scope}
+	from, hasFrom, err := contentValidFrom(h, reader.firstProvenance)
+	if err != nil {
+		return nil, err
+	}
+	if hasFrom != cmd.hasValidFrom || from != cmd.validFromNs ||
+		h.HasValidUntil() != cmd.hasValidUntil || h.ValidUntilNs != cmd.validUntilNs {
+		return nil, nil
+	}
+	current, err := isCurrentHead(reader, h.ID)
+	if err != nil || !current {
+		return nil, err
+	}
+	return h, nil
+}
+
 func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope prefix.Scope, cmd *PreparedRemember, nowNs int64) (RememberResult, error) {
 	if cmd.editRev != 0 {
 		return s.editInput(scratch, scope, cmd, nowNs)
@@ -307,32 +387,22 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		}
 	}
 
-	if cmd.dedupByContent {
-		ownerRaw, found, err := scratch.Get(prefix.ContentOwnerKey(scope, cmd.contentHash))
+	if cmd.dedupByContent && (cmd.initial == nil || cmd.initial.Provenance.Event != "evolve") {
+		existing, err := cmd.duplicateOwner(scratch, scope, nowNs)
 		if err != nil {
 			return RememberResult{}, err
 		}
-		if found {
-			ptr, err := codec.DecodeOwnerPointer(ownerRaw)
-			if err != nil {
+		if existing != nil {
+			if err := writeReceiptIfNeeded(scratch, scope, cmd, existing.ID, nowNs); err != nil {
 				return RememberResult{}, err
 			}
-			existing, ok, err := readHeaderScratch(scratch, scope, ptr.OwnerID)
-			if err != nil {
-				return RememberResult{}, err
-			}
-			if ok && !existing.State.IsRetired() && !existing.IsExpired(nowNs) && (cmd.initial == nil || cmd.initial.Provenance.Event != "evolve") {
-				if err := writeReceiptIfNeeded(scratch, scope, cmd, existing.ID, nowNs); err != nil {
-					return RememberResult{}, err
-				}
-				return RememberResult{
-					ID:               existing.ID,
-					RecordRev:        existing.RecordRev,
-					BodyRev:          existing.BodyRev,
-					DuplicateContent: true,
-					LineageID:        existing.LineageID,
-				}, nil
-			}
+			return RememberResult{
+				ID:               existing.ID,
+				RecordRev:        existing.RecordRev,
+				BodyRev:          existing.BodyRev,
+				DuplicateContent: true,
+				LineageID:        existing.LineageID,
+			}, nil
 		}
 	}
 
@@ -1239,78 +1309,58 @@ func (s *Store) execEvolve(scratch *cmdScratch, scope prefix.Scope, cmd *Prepare
 	}, nil
 }
 
-func (s *Store) execConsolidate(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedConsolidate, nowNs int64) (ConsolidateResult, error) {
-	if err := checkFreshIdentityScratch(scratch, scope, cmd.mergedID); err != nil {
-		return ConsolidateResult{}, err
+func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope prefix.Scope, cmd *PreparedConsolidate, nowNs int64) (ConsolidateResult, error) {
+	at := nowNs
+	if cmd.create != nil {
+		if _, err := s.execRemember(scratch, grant, scope, cmd.create, nowNs); err != nil {
+			return ConsolidateResult{}, err
+		}
+	} else {
+		at = cmd.effectiveAtNs
+		for _, input := range cmd.expected {
+			h, ok, err := readHeaderScratch(scratch, scope, input.id)
+			if err != nil {
+				return ConsolidateResult{}, err
+			}
+			if !ok || h.RecordRev != input.rev || h.State.IsRetired() || !h.ValidAt(at) {
+				return ConsolidateResult{}, ErrConflict
+			}
+		}
 	}
+
 	stats, err := readVaultStatsScratch(scratch, scope)
 	if err != nil {
 		return ConsolidateResult{}, err
 	}
-	ordinal := stats.NextOrdinal
-	stats.NextOrdinal++
-	stats.Total++
-
-	mergedHdr := &codec.HeaderV2{
-		ID:           cmd.mergedID,
-		RecordRev:    1,
-		BodyRev:      1,
-		InputRev:     1,
-		DenseOrdinal: ordinal,
-		State:        codec.StateActive,
-		Ownership:    codec.OwnershipIndependent,
-		Trust:        codec.TrustInferred,
-		Confidence:   1.0,
-		Concept:      cmd.concept,
-		Tags:         cloneStrings(cmd.tags),
-	}
-	mergedHdr.SetCreatedAt(nowNs)
-	mergedHdr.SetUpdatedAt(nowNs)
-
 	lr := &scratchLineageReader{scratch: scratch, scope: scope}
 	gate := buildGate(cmd.viewPolicy, lr, nowNs)
 	plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
-		Kind:            codec.SupersedeKindConsolidate,
-		SuccessorID:     mergedHdr.ID,
-		SuccessorHeader: mergedHdr,
-		PredecessorIDs:  cmd.sourceIDs,
-		DeclaredAtNs:    nowNs,
-		Reason:          cmd.reason,
-		NewLineageID:    cmd.newLineageID,
+		Kind:           codec.SupersedeKindConsolidate,
+		SuccessorID:    cmd.mergedID,
+		PredecessorIDs: cmd.sourceIDs,
+		DeclaredAtNs:   at,
+		Reason:         cmd.reason,
+		NewLineageID:   cmd.newLineageID,
 	})
 	if err != nil {
 		return ConsolidateResult{}, err
 	}
-	mergedHdr.LineageID = plan.LineageID
-
 	if err := applyLineagePlanScratch(scratch, scope, &stats, plan, nowNs); err != nil {
 		return ConsolidateResult{}, err
 	}
-	if err := writeHeaderScratch(scratch, scope, mergedHdr); err != nil {
-		return ConsolidateResult{}, err
-	}
-	scratch.Set(prefix.BodyV2Key(scope, mergedHdr.ID), cmd.encodedBody)
-
 	if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
 		return ConsolidateResult{}, err
 	}
-	if err := indexMemoryHeaderScratch(scratch, scope, mergedHdr); err != nil {
-		return ConsolidateResult{}, err
-	}
 
-	if err := applyFTSUpsert(scratch, scope, mergedHdr.ID, cmd.ftsLedger); err != nil {
-		return ConsolidateResult{}, err
+	edge := codec.AssocEdge{
+		RelType: codec.RelSupersedes, Weight: 1, Confidence: 1, PeakWeight: 1,
+		TimePresenceMask: codec.AssocTimeCreated, CreatedAtNs: at,
 	}
-
 	for _, src := range cmd.sourceIDs {
-		if err := writeAssocScratch(scratch, scope, mergedHdr.ID, src, codec.AssocEdge{
-			RelType:          codec.RelSupersedes,
-			Weight:           1.0,
-			Confidence:       1.0,
-			PeakWeight:       1.0,
-			TimePresenceMask: codec.AssocTimeCreated,
-			CreatedAtNs:      nowNs,
-		}); err != nil {
+		if err := checkAssociationSlot(scratch, scope, cmd.mergedID, src, edge); err != nil {
+			return ConsolidateResult{}, err
+		}
+		if err := writeAssocScratch(scratch, scope, cmd.mergedID, src, edge); err != nil {
 			return ConsolidateResult{}, err
 		}
 	}
@@ -1321,7 +1371,7 @@ func (s *Store) execConsolidate(scratch *cmdScratch, scope prefix.Scope, cmd *Pr
 	}
 	return ConsolidateResult{
 		SourceIDs: append([][16]byte(nil), cmd.sourceIDs...),
-		MergedID:  mergedHdr.ID,
+		MergedID:  cmd.mergedID,
 		LineageID: plan.LineageID,
 		HeadRev:   headRev,
 	}, nil
@@ -2080,7 +2130,7 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		if patch.SetLineageID {
 			hdr.LineageID = patch.LineageID
 		}
-		if patch.StampValidUntil && !hdr.HasValidUntil() {
+		if patch.StampValidUntil && (!hdr.HasValidUntil() || patch.ValidUntilNs < hdr.ValidUntilNs) {
 			hdr.SetValidUntil(patch.ValidUntilNs)
 		}
 		if patch.SoftDelete {

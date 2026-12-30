@@ -1241,10 +1241,6 @@ func observeWriteFloor(vaultName, inlineMode string, eng *storage.Engram) {
 
 // Write implements mbp.EngineAPI.Write.
 func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {
-	return e.writeWithPreflight(ctx, req, nil)
-}
-
-func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, preflight func([8]byte) error) (*mbp.WriteResponse, error) {
 	// Label pipeline: create/evolve provenance records the writer's hashed
 	// session and credential, so a later label can tell self-labelling.
 	ctx = e.withWriterIdentity(ctx)
@@ -1290,15 +1286,14 @@ func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, 
 			return response, err
 		}
 	}
-	key := contentKey{wsPrefix, storage.ContentHash(req.Content)}
+	eng, err := newWriteEngram(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	key := writeContentKey(wsPrefix, eng)
 	unlock := sync.OnceFunc(e.contentLocks.Lock(key))
 	defer unlock()
-	if preflight != nil {
-		if err := preflight(wsPrefix); err != nil {
-			return nil, err
-		}
-	}
-	existing, err := e.store.FindDuplicate(ctx, key.ws, key.hash, req.Content, time.Now())
+	existing, err := e.store.FindDuplicate(ctx, key.ws, key.match(req.Content), time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -1311,11 +1306,11 @@ func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, 
 		return e.reinforceDuplicate(ctx, wsPrefix, existing), nil
 	}
 
-	p, err := e.prepareWrite(ctx, wsPrefix, req, writeStart)
+	p, err := e.prepareNewWrite(ctx, wsPrefix, req, eng, writeStart)
 	if err != nil {
 		return nil, err
 	}
-	eng, vaultName := p.eng, p.vault
+	vaultName := p.vault
 	if declaresSupersedes {
 		edges := eng.Associations
 		ordinary, declared, splitErr := splitInlineSupersedes(edges)
@@ -3639,136 +3634,6 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	}
 
 	return newEng, nil
-}
-
-// Consolidate merges multiple engrams into a single new engram and SUPERSEDES
-// the originals. Returns a ConsolidateResult with the new ID, the superseded
-// (Archived) IDs, and any non-fatal warnings.
-//
-// Consolidation is content REPLACEMENT, and it declares that the same way its
-// siblings do (issue #779): each source gets a `RelSupersedes` edge from the
-// merged engram plus a soft-delete and a CLOSED `ValidUntil` stamp, in one
-// atomic batch per source — the exact shape `EvolveAt` writes.
-//
-// Before this, sources were archived with a plain soft-delete: no edge, an OPEN
-// `ValidUntil`. That is the signature COG-28 reads as "trash, not history", so
-// consolidation was the ONE content-replacing operation excluded from the
-// mechanism built to close exactly this hole — a query phrased against a
-// source's wording reached a record the lifecycle cut discards, with nothing
-// declaring where the content went, and recall returned nothing about the fact
-// the merge was meant to PRESERVE. Unlike the embed-lag race #779 describes
-// (already closed: `Write` fires `onWrite`, #767), that hole was permanent.
-//
-// Two consequences of declaring it, both deliberate and both user-visible:
-//
-//   - Sources become time-travellable lineage. `as_of` before the merge and
-//     `include_invalid` now return them, and `muninn_read` reports
-//     `superseded_by` = the merged id instead of a bare soft-delete.
-//   - Their FTS postings are KEPT, exactly as evolve keeps a predecessor's.
-//     That is what lets the old wording reach the source and be redirected to
-//     the merged memory; deleting them (what the old `Forget` path did) is
-//     precisely what made the hole unreachable from the lexical side.
-//
-// A JOIN is not a FORK: many sources point at ONE merged engram, so each source
-// still has exactly one superseder and every chain resolves.
-func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, mergedContent string) (*ConsolidateResult, error) {
-	if err := e.refuseWrite(ctx); err != nil {
-		return nil, err
-	}
-	if len(ids) > 50 {
-		return nil, fmt.Errorf("consolidate: too many ids (max 50, got %d)", len(ids))
-	}
-	wsPrefix, release, err := e.beginSpaceWrite(vault)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	var warnings []string
-	var targets []storage.ULID
-	names := make(map[storage.ULID]string, len(ids))
-	for _, id := range ids {
-		parsed, err := storage.ParseULID(id)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", id, err))
-			continue
-		}
-		if _, seen := names[parsed]; !seen {
-			targets = append(targets, parsed)
-			names[parsed] = id
-		}
-	}
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("%w: consolidate requires a valid source id", ErrInvalidID)
-	}
-	var eligible []storage.ULID
-	var unlock func()
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	mergedResp, err := e.writeWithPreflight(ctx, &mbp.WriteRequest{
-		Vault:   vault,
-		Concept: "Consolidated memory",
-		Content: mergedContent,
-	}, func(ws [8]byte) error {
-		unlock = e.lockSupersedeTargets(ws, targets)
-		var refused []error
-		for _, id := range targets {
-			if err := e.checkSupersedeTarget(ctx, vault, ws, id, storage.ULID{}); err != nil {
-				refused = append(refused, err)
-				warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", names[id], err))
-				continue
-			}
-			eligible = append(eligible, id)
-		}
-		if len(eligible) == 0 {
-			return fmt.Errorf("no eligible consolidation sources: %w", errors.Join(refused...))
-		}
-		return ctx.Err()
-	})
-	if err != nil {
-		return nil, fmt.Errorf("consolidate: write merged: %w", err)
-	}
-	mergedULID, err := storage.ParseULID(mergedResp.ID)
-	if err != nil {
-		return nil, fmt.Errorf("consolidate: parse merged id: %w", err)
-	}
-
-	var archived []string
-	now := time.Now()
-	for _, inputULID := range eligible {
-		if inputULID == mergedULID {
-			continue
-		}
-		id := names[inputULID]
-		supersedes := &storage.Association{
-			TargetID:      inputULID,
-			RelType:       storage.RelSupersedes,
-			Weight:        1.0,
-			Confidence:    1.0,
-			CreatedAt:     now,
-			LastActivated: int32(now.Unix()),
-		}
-		supersedeErr := func() error {
-			batch := e.store.NewBatch()
-			defer batch.Discard()
-			if err := batch.WriteAssociation(ctx, wsPrefix, mergedULID, inputULID, supersedes); err != nil {
-				return err
-			}
-			if err := batch.SupersedeEngram(ctx, wsPrefix, inputULID, now); err != nil {
-				return err
-			}
-			return batch.Commit()
-		}()
-		if supersedeErr != nil {
-			warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", id, supersedeErr))
-			continue
-		}
-		archived = append(archived, id)
-	}
-
-	return &ConsolidateResult{MergedID: mergedULID, Archived: archived, Warnings: warnings}, nil
 }
 
 // SessionDefaultLimit / SessionMaxLimit bound one page of the session timeline.

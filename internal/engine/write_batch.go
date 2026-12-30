@@ -25,6 +25,11 @@ type indexedWrite struct {
 	preparedWrite
 }
 
+type pendingWrite struct {
+	index int
+	eng   *storage.Engram
+}
+
 func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*mbp.WriteResponse, []error) {
 	ctx = e.withWriterIdentity(ctx)
 	n := len(reqs)
@@ -112,7 +117,7 @@ func (b *writeBatch) writePlain(ctx context.Context, e *Engine, plain []int, ope
 	}
 	unlock := e.operationLocks.Lock(operations...)
 	defer unlock()
-	pending := plain[:0]
+	pending := make([]pendingWrite, 0, len(plain))
 	keys := make([]contentKey, 0, len(plain))
 	for _, i := range plain {
 		req := b.requests[i]
@@ -122,14 +127,21 @@ func (b *writeBatch) writePlain(ctx context.Context, e *Engine, plain []int, ope
 				continue
 			}
 		}
-		pending = append(pending, i)
-		keys = append(keys, contentKey{workspaces[req.Vault], storage.ContentHash(req.Content)})
+		ws := workspaces[req.Vault]
+		eng, err := newWriteEngram(ctx, req)
+		if err != nil {
+			b.errs[i] = err
+			continue
+		}
+		pending = append(pending, pendingWrite{index: i, eng: eng})
+		keys = append(keys, writeContentKey(ws, eng))
 	}
 	if len(pending) == 0 {
 		return nil
 	}
 	prepared := b.commitContent(ctx, e, pending, keys)
-	for _, i := range pending {
+	for _, p := range pending {
+		i := p.index
 		if opID := b.requests[i].IdempotentID; opID != "" && b.responses[i] != nil {
 			e.recordOperation(ctx, opID, b.responses[i].ID)
 		}
@@ -137,45 +149,46 @@ func (b *writeBatch) writePlain(ctx context.Context, e *Engine, plain []int, ope
 	return prepared
 }
 
-func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []int, keys []contentKey) []indexedWrite {
+func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []pendingWrite, keys []contentKey) []indexedWrite {
 	unlock := sync.OnceFunc(e.contentLocks.Lock(keys...))
 	defer unlock()
 	firstByContent := make(map[contentKey]int, len(keys))
 	duplicates := make(map[int]int)
-	byVault := make(map[[8]byte][]string)
-	for j, i := range pending {
-		ws := keys[j].ws
-		byVault[ws] = append(byVault[ws], b.requests[i].Content)
+	byVault := make(map[[8]byte][]storage.ContentMatch)
+	for j, p := range pending {
+		k := keys[j]
+		byVault[k.ws] = append(byVault[k.ws], k.match(p.eng.Content))
 	}
-	matches := make(map[[8]byte]map[string]*storage.Engram)
+	matches := make(map[[8]byte]map[storage.ContentMatch]*storage.Engram)
 	failures := make(map[[8]byte]error)
+	now := time.Now()
 	for ws, contents := range byVault {
-		matches[ws], failures[ws] = e.store.FindDuplicates(ctx, ws, contents, time.Now())
+		matches[ws], failures[ws] = e.store.FindDuplicates(ctx, ws, contents, now)
 	}
 	existing := make([]*storage.Engram, len(keys))
 	items := make([]storage.EngramBatchItem, 0, len(keys))
 	prepared := make([]indexedWrite, 0, len(keys))
-	for j, i := range pending {
-		req, k := b.requests[i], keys[j]
-		if req.ValidFrom == nil && req.ValidUntil == nil {
-			if first, seen := firstByContent[k]; seen {
-				duplicates[i] = first
-				continue
-			}
-			firstByContent[k] = i
-		}
+	for j, item := range pending {
+		i, k := item.index, keys[j]
 		if err := failures[k.ws]; err != nil {
 			b.errs[i] = err
 			continue
 		}
-		if eng := matches[k.ws][req.Content]; eng != nil {
+		if eng := matches[k.ws][k.match(item.eng.Content)]; eng != nil {
 			existing[j] = eng
 			continue
 		}
-		p, err := e.prepareWrite(ctx, k.ws, req, time.Now())
+		if first, seen := firstByContent[k]; seen {
+			duplicates[i] = first
+			continue
+		}
+		p, err := e.prepareNewWrite(ctx, k.ws, b.requests[i], item.eng, now)
 		if err != nil {
 			b.errs[i] = err
 			continue
+		}
+		if !p.eng.IsExpired(now) {
+			firstByContent[k] = i
 		}
 		items = append(items, storage.EngramBatchItem{WSPrefix: p.ws, Engram: p.eng})
 		prepared = append(prepared, indexedWrite{index: i, preparedWrite: p})
@@ -191,9 +204,9 @@ func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []int
 		e.noteTwinWrite(ctx, p.ws, p.vault, ids[j], twinBatch)
 		b.responses[p.index] = &mbp.WriteResponse{ID: ids[j].String(), CreatedAt: p.eng.CreatedAt.UnixNano()}
 	}
-	for j, i := range pending {
+	for j, p := range pending {
 		if eng := existing[j]; eng != nil {
-			b.responses[i] = e.reinforceDuplicate(ctx, keys[j].ws, eng)
+			b.responses[p.index] = e.reinforceDuplicate(ctx, keys[j].ws, eng)
 		}
 	}
 	for i, first := range duplicates {

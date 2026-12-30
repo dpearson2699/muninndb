@@ -1053,19 +1053,21 @@ type ConsolidateInput struct {
 }
 
 type PreparedConsolidate struct {
-	frozen       bool
-	sourceIDs    [][16]byte
-	mergedID     [16]byte
-	concept      string
-	content      string
-	encodedBody  []byte
-	contentHash  [32]byte
-	tags         []string
-	ftsLedger    codec.FTSDocLedger
-	reason       string
-	viewPolicy   frozenViewPolicy
-	newLineageID [16]byte
-	estBytes     int64
+	frozen        bool
+	sourceIDs     [][16]byte
+	mergedID      [16]byte
+	create        *PreparedRemember
+	expected      []consolidationRevision
+	effectiveAtNs int64
+	reason        string
+	viewPolicy    frozenViewPolicy
+	newLineageID  [16]byte
+	estBytes      int64
+}
+
+type consolidationRevision struct {
+	id  [16]byte
+	rev uint64
 }
 
 func (p *PreparedConsolidate) isPrepared() bool                { return p != nil && p.frozen }
@@ -1079,11 +1081,10 @@ func (p *PreparedConsolidate) cloneOwned() Prepared {
 	}
 	cp := *p
 	cp.sourceIDs = append([][16]byte(nil), p.sourceIDs...)
-	cp.concept = strings.Clone(p.concept)
-	cp.content = strings.Clone(p.content)
-	cp.encodedBody = cloneBytesExact(p.encodedBody)
-	cp.tags = cloneStrings(p.tags)
-	cp.ftsLedger = cloneFTSLedger(p.ftsLedger)
+	cp.expected = append([]consolidationRevision(nil), p.expected...)
+	if p.create != nil {
+		cp.create = p.create.cloneOwned().(*PreparedRemember)
+	}
 	cp.reason = strings.Clone(p.reason)
 	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
 	return &cp
@@ -1093,67 +1094,43 @@ func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConso
 	if len(in.SourceIDs) == 0 {
 		return nil, ErrInvalidRequest
 	}
-	if uint64(len(in.Content)) > uint64(codec.MaxBodyRawLen) {
-		return nil, codec.ErrBodyTooLarge
-	}
-	if err := validateTags(in.Tags); err != nil {
-		return nil, err
-	}
-	ts := int64(0)
-	if clock != nil {
-		ts = clock.NowUnixNano()
-	}
-	var zeroID [16]byte
-	mergedID := in.MergedID
-	if mergedID == zeroID {
-		mergedID = NewULIDAt(ts)
-	}
-	newLineageID := in.NewLineageID
-	if newLineageID == zeroID {
-		newLineageID = NewULIDAt(ts)
-	}
-	concept := strings.Clone(in.Concept)
-	content := strings.Clone(in.Content)
-	reason := strings.Clone(in.Reason)
-	encodedBody, err := codec.EncodeBodyV2([]byte(content), true)
+	create, err := PrepareRemember(RememberInput{
+		ID: in.MergedID, Concept: in.Concept, Content: in.Content, Tags: in.Tags,
+		ViewPolicy: in.ViewPolicy, NewLineageID: in.NewLineageID,
+	}, clock)
 	if err != nil {
 		return nil, err
 	}
-	tags := cloneStrings(in.Tags)
-	ledger := BuildDocLedger(FTSDocument{
-		Concept: concept,
-		Content: content,
-		Tags:    tags,
-	})
-	srcIDs := append([][16]byte(nil), in.SourceIDs...)
-	vp, err := freezeViewPolicy(in.ViewPolicy)
-	if err != nil {
-		return nil, err
+	p := &PreparedConsolidate{
+		frozen: true, sourceIDs: append([][16]byte(nil), in.SourceIDs...), mergedID: create.id,
+		create: create, reason: strings.Clone(in.Reason), viewPolicy: create.viewPolicy, newLineageID: create.newLineageID,
 	}
-	est := int64(unsafe.Sizeof(PreparedConsolidate{}))
-	est = addSaturatingBytes(est, int64(cap(encodedBody)))
-	est = addSaturatingBytes(est, int64(len(concept)))
-	est = addSaturatingBytes(est, int64(len(content)))
-	est = addSaturatingBytes(est, int64(len(reason)))
-	est = addSaturatingBytes(est, mulSaturatingBytes(int64(cap(srcIDs)), 16))
-	est = addSaturatingBytes(est, stringSliceBytes(tags))
-	est = addSaturatingBytes(est, ftsLedgerBytes(ledger))
-	est = addSaturatingBytes(est, frozenViewPolicyBytes(vp))
-	return &PreparedConsolidate{
-		frozen:       true,
-		sourceIDs:    srcIDs,
-		mergedID:     mergedID,
-		concept:      concept,
-		content:      content,
-		encodedBody:  encodedBody,
-		contentHash:  hashLengthDelimited(concept, content),
-		tags:         tags,
-		ftsLedger:    ledger,
-		reason:       reason,
-		viewPolicy:   vp,
-		newLineageID: newLineageID,
-		estBytes:     est,
-	}, nil
+	p.estBytes = addSaturatingBytes(int64(unsafe.Sizeof(*p)), create.estimatedBytes())
+	p.estBytes = addSaturatingBytes(p.estBytes, int64(len(p.reason)))
+	p.estBytes = addSaturatingBytes(p.estBytes, mulSaturatingBytes(int64(cap(p.sourceIDs)), 16))
+	return p, nil
+}
+
+func PrepareConsolidateInto(v View, inputs [][16]byte, merged [16]byte, at int64) (*PreparedConsolidate, error) {
+	p := &PreparedConsolidate{frozen: true, mergedID: merged, effectiveAtNs: at, newLineageID: NewULIDAt(at)}
+	for _, id := range inputs {
+		h, ok, err := v.Memories().GetHeader(id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrConflict
+		}
+		p.expected = append(p.expected, consolidationRevision{id, h.RecordRev})
+		if id != merged {
+			p.sourceIDs = append(p.sourceIDs, id)
+		}
+	}
+	if len(p.sourceIDs) == 0 || merged == [16]byte{} {
+		return nil, ErrInvalidRequest
+	}
+	p.estBytes = int64(unsafe.Sizeof(*p)) + int64(cap(p.sourceIDs))*16 + int64(cap(p.expected))*int64(unsafe.Sizeof(consolidationRevision{}))
+	return p, nil
 }
 
 type LinkInput struct {

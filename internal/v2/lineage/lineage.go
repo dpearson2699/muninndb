@@ -505,7 +505,7 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 		hasValidUntil := ph.HasValidUntil()
 		validUntilNs := ph.ValidUntilNs
 		stampValidUntil := false
-		if !hasValidUntil {
+		if !hasValidUntil || (req.Kind == codec.SupersedeKindConsolidate && validUntilNs > req.DeclaredAtNs) {
 			hasValidUntil = true
 			validUntilNs = req.DeclaredAtNs
 			stampValidUntil = true

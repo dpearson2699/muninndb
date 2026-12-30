@@ -10,6 +10,11 @@ import (
 	"github.com/scrypster/muninndb/internal/scoring"
 )
 
+type ContentMatch struct {
+	Content               string
+	ValidFrom, ValidUntil time.Time
+}
+
 type EngineOperations interface {
 	RebuildFTS(context.Context, [8]byte) (int64, error)
 	RetireVault(context.Context, string, string) ([][]byte, error)
@@ -27,6 +32,8 @@ type EngineOperations interface {
 	ClearVault(ctx context.Context, ws [8]byte) (int64, error)
 	CloneVaultData(ctx context.Context, source, target [8]byte, onCopy func(int64)) (int64, error)
 	CompareAndSet(ctx context.Context, wsPrefix [8]byte, id ULID, cond CASCondition, mut CASMutation) (CASOutcome, error)
+	IsCurrentHead(context.Context, [8]byte, ULID) (bool, error)
+	CommitConsolidation(context.Context, [8]byte, []ULID, *Engram, time.Time) error
 	ContradictsWriteGen(ws [8]byte) uint64
 	CountEmbeddedInVault(ctx context.Context, wsPrefix [8]byte, flag uint16) (int64, error)
 	CountRecallEventsSince(ctx context.Context, wsPrefix [8]byte, since time.Time) (int, error)
@@ -45,8 +52,8 @@ type EngineOperations interface {
 		w io.Writer,
 	) (*ExportResult, error)
 	FailedStagesForEngram(ctx context.Context, ws [8]byte, eng *Engram) (uint16, error)
-	FindDuplicates(context.Context, [8]byte, []string, time.Time) (map[string]*Engram, error)
-	FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, content string, now time.Time) (*Engram, error)
+	FindDuplicates(context.Context, [8]byte, []ContentMatch, time.Time) (map[ContentMatch]*Engram, error)
+	FindDuplicate(ctx context.Context, ws [8]byte, match ContentMatch, now time.Time) (*Engram, error)
 	ForkKeepDescendants(ctx context.Context, ws [8]byte, root, keep ULID) ([]ULID, error)
 	GCArchivedEdges(ctx context.Context, wsPrefix [8]byte) (int, error)
 	GetAssociationsFiltered(ctx context.Context, ws [8]byte, ids []ULID, limit int, allowed map[RelType]struct{}) (map[ULID][]Association, error)
