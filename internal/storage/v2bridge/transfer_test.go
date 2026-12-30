@@ -661,7 +661,7 @@ func TestResetThenCopyPreservesContentWindows(t *testing.T) {
 	f.clock.Advance(time.Hour)
 	reset := copyArchive("sample", "reset", true)
 	f.clock.Advance(-time.Minute)
-	require.NoError(t, f.UpdateTags(ctx, reset, implicit, []string{"orchard"}))
+	require.NoError(t, f.TouchAccess(ctx, reset, implicit))
 	dst := copyArchive("reset", "second", false)
 	for _, key := range []storage.ULID{implicit, explicit} {
 		got, err := f.GetEngram(ctx, dst, key)
@@ -764,6 +764,7 @@ func TestTransferInterruptedHub(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []storage.ULID{hub}, heads)
 			clock.Advance(-time.Hour)
+			require.NoError(t, s.TouchAccess(ctx, dst, hub))
 			if mode == "import" {
 				require.NoError(t, s.WriteOrdinal(ctx, src, hub, old, 99))
 			}
