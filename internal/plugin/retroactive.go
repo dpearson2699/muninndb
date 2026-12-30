@@ -310,7 +310,7 @@ func (guard *retroactiveVaultGuard) signalLocked() {
 func (guard *retroactiveVaultGuard) release() {
 	guard.mu.Lock()
 	guard.readers--
-	if guard.readers == 0 {
+	if guard.readers == 0 && guard.clearing {
 		guard.signalLocked()
 	}
 	guard.mu.Unlock()
@@ -702,7 +702,13 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) passState {
 		if embedder == nil {
 			return record(rp.enrichOne(ctx, item))
 		}
-		if err := rp.store.CheckEmbedDim(ctx, item.ref, embedder.Dimension()); err != nil {
+		guard, current := rp.lockCurrentVault(item.ref.WS)
+		if !current {
+			return passInvalidated
+		}
+		err := rp.store.CheckEmbedDim(ctx, item.ref, embedder.Dimension())
+		guard.release()
+		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return passComplete
 			}
@@ -770,15 +776,23 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) passState {
 func (rp *RetroactiveProcessor) scanPending(ctx context.Context, visit func(pendingEngram) passState) passState {
 	left := maxBatchSize
 	for left > 0 && len(rp.pending) > 0 {
-		iter := rp.store.ScanPending(ctx, rp.pending[0])
+		span := rp.pending[0]
+		iter := rp.store.ScanPending(ctx, span)
 		if iter == nil {
 			slog.Error("retroactive processor: failed to create iterator", "plugin", rp.plugin.Name())
 			return passFailed
 		}
 		rp.pending = rp.pending[1:]
 		state := passComplete
-		for left > 0 && iter.Next() {
-			if ctx.Err() != nil {
+		for left > 0 {
+			guard, current := rp.lockCurrentVault(span.Workspace)
+			if !current {
+				state = passInvalidated
+				break
+			}
+			more := iter.Next()
+			guard.release()
+			if !more || ctx.Err() != nil {
 				break
 			}
 			left--
