@@ -59,18 +59,18 @@ A memory consists of:
 - **entities** — caller-provided entity list (skips background entity extraction)
 - **relationships** — caller-provided links to existing memories
 
-#### Can you write historical memories?
+#### How do dates affect a write?
 
-**Yes.** Pass `created_at` with a past ISO 8601 timestamp. The ULID is still generated with current time (for ordering), but the engram's `CreatedAt` field stores the historical date. This affects temporal scoring — a memory from 2 years ago will score differently than one from today. Use case: seeding an agent's memory with historical knowledge.
+Use `created_at` to record when you created a memory. Retention uses this date. The engine accepts dates from 2000 onwards and allows five minutes of clock skew into the future.
 
-#### Can you write future memories?
+Use `valid_from` and `valid_until` to describe when a fact holds. An `as_of` query includes the start and excludes the end. Default recall excludes expired facts but can return future facts. A future start does not schedule a reminder.
 
-**Yes.** Pass `created_at` with a future timestamp. Use case: recording planned events, scheduled tasks, or anticipated deadlines. ACT-R temporal scoring will give them high activation until that time passes and access frequency determines their ongoing weight.
+Ordinary writes can reuse a current memory with the same content and validity bounds. Different bounds keep the records separate, even within a batch. An ordinary retry with a known `idempotent_id` returns the original ID. Key-based upserts follow the key instead.
 
 ### What happens on write (automatically):
 
 1. Persisted to Pebble (durable immediately)
-2. Indexed in BM25 FTS (async, ~100ms lag)
+2. Indexed for BM25 keyword search in the same commit
 3. Indexed in HNSW vector index (if embedding exists)
 4. Contradiction detection (async) — checks for conflicting memories
 5. Bayesian confidence update (if contradiction found)
@@ -209,13 +209,12 @@ The `filters` array accepts `created_after`, `created_before`, `tags_all`, `tags
 3. **On write** — semantic neighbor worker finds vector-similar memories via HNSW
 4. **On write** — novelty detector finds near-duplicates, creates `refines` links
 5. **On contradiction** — contradiction detector creates `contradicts` links
-6. **During consolidation** — transitive inference (A→B, B→C ⇒ A→C)
+6. **During explicit consolidation**, the result links to the memories it supersedes
 
 #### How associations are strengthened
 
 - **Hebbian learning** (automatic) — when two memories are co-activated in the same query, their association weight increases. "Neurons that fire together wire together." Managed by the HebbianWorker background goroutine
 - **Manual weight update** — set weight 0.0–1.0 when creating a link
-- **Consolidation** — transitive inference can create and strengthen edges
 
 ---
 
@@ -235,32 +234,32 @@ The `filters` array accepts `created_after`, `created_before`, `tags_all`, `tags
 
 ### 5. Other Core Operations
 
-| Operation                      | REST                                                       | gRPC                        | MCP                     |
-| ------------------------------ | ---------------------------------------------------------- | --------------------------- | ----------------------- |
-| Read a single memory by ID     | `GET /api/engrams/{id}`                                    | `Read()`                    | `muninn_read`           |
-| Soft-delete (recoverable)      | `DELETE /api/engrams/{id}`                                 | `Forget()`                  | `muninn_forget`         |
-| Hard-delete (permanent)        | `DELETE /api/engrams/{id}?hard=true`                       | `Forget(hard=true)`         | —                       |
-| Restore soft-deleted           | —                                                          | —                           | `muninn_restore`        |
-| List deleted (recovery window) | —                                                          | —                           | `muninn_list_deleted`   |
-| Evolve (update + archive old)  | —                                                          | —                           | `muninn_evolve`         |
-| Consolidate (merge N into 1)   | —                                                          | —                           | `muninn_consolidate`    |
-| Record a decision              | —                                                          | —                           | `muninn_decide`         |
-| Change lifecycle state         | —                                                          | —                           | `muninn_state`          |
-| Traverse graph (BFS)           | —                                                          | —                           | `muninn_traverse`       |
-| Explain score breakdown        | —                                                          | —                           | `muninn_explain`        |
-| Retry enrichment               | —                                                          | —                           | `muninn_retry_enrich`   |
-| Get usage guide                | —                                                          | —                           | `muninn_guide`          |
-| Get session activity           | `GET /api/session`                                         | —                           | `muninn_session`        |
-| Get activity counts            | `GET /api/activity-counts?days=N&until=YYYY-MM-DD&tz=IANA` | —                           | —                       |
-| Get contradictions             | —                                                          | —                           | `muninn_contradictions` |
-| Stats + coherence              | `GET /api/stats`                                           | `Stat()`                    | `muninn_status`         |
-| List engrams                   | `GET /api/engrams`                                         | —                           | —                       |
-| Get engram links               | `GET /api/engrams/{id}/links`                              | —                           | —                       |
-| List vaults                    | `GET /api/vaults`                                          | —                           | —                       |
-| Subscribe (SSE)                | `GET /api/subscribe`                                       | `Subscribe()` (bidi stream) | —                       |
-| Health check                   | `GET /api/health`                                          | —                           | —                       |
-| Readiness probe                | `GET /api/ready`                                           | —                           | —                       |
-| Worker stats                   | `GET /api/workers`                                         | —                           | —                       |
+| Operation                     | REST                                                       | gRPC                        | MCP                     |
+| ----------------------------- | ---------------------------------------------------------- | --------------------------- | ----------------------- |
+| Read a single memory by ID    | `GET /api/engrams/{id}`                                    | `Read()`                    | `muninn_read`           |
+| Soft-delete (recoverable)     | `DELETE /api/engrams/{id}`                                 | `Forget()`                  | `muninn_forget`         |
+| Hard-delete (permanent)       | `DELETE /api/engrams/{id}?hard=true`                       | `Forget(hard=true)`         | —                       |
+| Restore soft-deleted          | —                                                          | —                           | `muninn_restore`        |
+| List soft-deleted memories    | —                                                          | —                           | `muninn_list_deleted`   |
+| Evolve (update + archive old) | —                                                          | —                           | `muninn_evolve`         |
+| Consolidate (merge N into 1)  | `POST /api/consolidate`                                    | —                           | `muninn_consolidate`    |
+| Record a decision             | —                                                          | —                           | `muninn_decide`         |
+| Change lifecycle state        | —                                                          | —                           | `muninn_state`          |
+| Traverse graph (BFS)          | —                                                          | —                           | `muninn_traverse`       |
+| Explain score breakdown       | —                                                          | —                           | `muninn_explain`        |
+| Retry enrichment              | —                                                          | —                           | `muninn_retry_enrich`   |
+| Get usage guide               | —                                                          | —                           | `muninn_guide`          |
+| Get session activity          | `GET /api/session`                                         | —                           | `muninn_session`        |
+| Get activity counts           | `GET /api/activity-counts?days=N&until=YYYY-MM-DD&tz=IANA` | —                           | —                       |
+| Get contradictions            | —                                                          | —                           | `muninn_contradictions` |
+| Stats + coherence             | `GET /api/stats`                                           | `Stat()`                    | `muninn_status`         |
+| List engrams                  | `GET /api/engrams`                                         | —                           | —                       |
+| Get engram links              | `GET /api/engrams/{id}/links`                              | —                           | —                       |
+| List vaults                   | `GET /api/vaults`                                          | —                           | —                       |
+| Subscribe (SSE)               | `GET /api/subscribe`                                       | `Subscribe()` (bidi stream) | —                       |
+| Health check                  | `GET /api/health`                                          | —                           | —                       |
+| Readiness probe               | `GET /api/ready`                                           | —                           | —                       |
+| Worker stats                  | `GET /api/workers`                                         | —                           | —                       |
 
 `GET /api/workers` returns the three configured background-worker slots
 (`hebbian`, `contradict`, and `confidence`). Each retains the existing numeric
@@ -336,17 +335,21 @@ Per-vault metrics tracking memory graph health:
 
 ---
 
-## Consolidation (Background Maintenance)
+## Consolidation and dreaming
 
-Runs every 6 hours (configurable). 5-phase pipeline per vault:
+### Merge specific memories
 
-| Phase | Name                 | What It Does                                                    |
-| ----- | -------------------- | --------------------------------------------------------------- |
-| 1     | Activation Replay    | Replays recent activation patterns to reinforce Hebbian weights |
-| 2     | Semantic Dedup       | Finds near-duplicate memories, merges them (max 100 per run)    |
-| 3     | Schema Promotion     | Promotes frequently-referenced concepts to schema nodes         |
-| 4     | Decay Acceleration   | _(Disabled)_ — ACT-R handles temporal scoring at query time     |
-| 5     | Transitive Inference | Infers new edges: if A→B and B→C, create A→C (max 1000 per run) |
+Send 2 to 50 distinct memory IDs and nonblank `merged_content` to `POST /api/consolidate` or `muninn_consolidate`. Check the response for warnings about skipped sources. The result can reuse a current input if its text matches exactly. A matching memory outside the request never becomes the result.
+
+A new summary takes the most restrictive trust level in the group and the highest explicit importance. It keeps a shared memory type and falls back to `fact` for mixed types. An existing input keeps its own metadata.
+
+The result and the history links commit together. Searching for the old wording can still find the result. Use `as_of` before the merge to retrieve the originals while the vault retains them.
+
+### Preview near-duplicates offline
+
+Dreaming is opt-in. Stop the server, then run `muninn dream --dry-run --scope work` to preview one vault. The preview requires an existing v2 database and makes no changes. To apply the pass, run `muninn dream --scope work`. Omitting `--scope` selects all vaults. Embedded callers can use `DB.Dream` and check each vault's `Errors` in the report.
+
+Dream uses stored embeddings. It skips protected legal vaults and requires at least 20 eligible memories with embeddings per vault. It excludes archived and deleted records, version histories, key-based upserts and memories with explicit validity bounds. A pass can archive up to 100 near-duplicates per vault. Similarity and text checks can miss paraphrases or differences in meaning.
 
 ---
 
@@ -357,6 +360,8 @@ Memories have a state machine:
 `planning` → `active` → `paused` / `blocked` → `completed` / `cancelled` → `archived`
 
 Soft deletion hides a memory from recall. You can restore it while it remains in the vault. Soft deletion sets no recovery deadline. Permanent deletion and vault retention can still remove the memory.
+
+The background pruner first deletes up to 500 records older than `retention_days` per vault per pass, including important memories and history. If more remain, it defers capacity pruning. The `max_engrams` limit counts records that are neither archived nor soft-deleted. Capacity pruning protects memories with effective importance of 0.7 or higher, so a vault can stay above its limit. Both policies permanently delete records.
 
 Default on write: `active`
 
@@ -420,8 +425,8 @@ Every cognitive behavior is tunable per vault:
 | `multi_user`            | false                | bool                                                  | Vault is shared by multiple users/agents: guide + recall hints steer clients to per-user scoped recall; `muninn_where_left_off`/`muninn_session` are flagged vault-global (admin/audit)                             |
 | `inline_enrichment`     | `"caller_preferred"` | caller_only/caller_preferred/background_only/disabled | How inline vs background enrichment interact (see below)                                                                                                                                                            |
 | `enrichment_enabled`    | true                 | bool                                                  | Kill switch for all enrichment on this vault                                                                                                                                                                        |
-| `max_engrams`           | 0 (unlimited)        | int                                                   | Auto-prune when exceeded                                                                                                                                                                                            |
-| `retention_days`        | 0 (unlimited)        | float                                                 | Auto-prune older than N days                                                                                                                                                                                        |
+| `max_engrams`           | 0 (unlimited)        | int                                                   | Limit live memories, subject to importance protection                                                                                                                                                               |
+| `retention_days`        | 0 (unlimited)        | float                                                 | Permanently delete records older than this many days by creation time                                                                                                                                               |
 
 ### Presets
 
@@ -538,7 +543,6 @@ All via `POST/GET/PUT/DELETE /api/admin/*` (require admin session):
 - Vault lifecycle: delete, clear, clone, merge, export, import, reindex FTS
 - Plugin management (list, configure, embed status)
 - Online backup (Pebble checkpoint)
-- Consolidation trigger (`POST /api/consolidation/run`)
 
 ---
 

@@ -10,14 +10,14 @@ import (
 // DreamOpts configures a dream consolidation pass.
 type DreamOpts struct {
 	DryRun bool
-	Force  bool   // bypass trigger gates
+	Force  bool
 	Scope  string // limit to single vault ("" = all vaults)
 }
 
 // DreamReport collects results across all vaults for a single dream run.
 type DreamReport struct {
 	Reports       []*ConsolidationReport
-	Skipped       []string // vault names skipped (legal, no LLM, etc.)
+	Skipped       []string
 	TotalDuration time.Duration
 }
 
@@ -25,9 +25,6 @@ type DreamReport struct {
 func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, error) {
 	start := time.Now()
 	dreport := &DreamReport{}
-
-	// TODO: enforce trigger gates (time >= 12h + volume >= 3 engrams) when Force is false.
-	// ReadDreamState/WriteDreamState are implemented but gate logic is deferred to PR #2.
 
 	// Resolve which vaults to process.
 	var vaults []string

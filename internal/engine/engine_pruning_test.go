@@ -584,9 +584,6 @@ func TestPruneVault_ImportanceProtection_Measured(t *testing.T) {
 	now := time.Now()
 	const nImportant, nNoise = 8, 24
 
-	// Important decisions: explicit importance 0.9, but the COLDEST in the vault —
-	// lowest relevance and oldest
-	// access (lowest B(M)). A recency/relevance pruner targets these FIRST.
 	important := make([]storage.ULID, 0, nImportant)
 	for i := 0; i < nImportant; i++ {
 		id, err := store.WriteEngram(ctx, ws, &storage.Engram{
