@@ -15,23 +15,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func pruneWriterEnv(t *testing.T, vault string, config *auth.PlasticityConfig) (*Engine, *v2bridge.Store, *v2test.Publisher) {
+	t.Helper()
+	db := v2test.New(t)
+	publisher := &v2test.Publisher{Store: db}
+	clock := policy.NewSystemClock()
+	s := v2bridge.New(publisher, clock)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	a := auth.NewV2Store(db, clock)
+	e := NewEngine(EngineConfig{Store: s, AuthStore: a})
+	t.Cleanup(e.Stop)
+	ws := s.VaultPrefix(vault)
+	require.NoError(t, s.WriteVaultName(ws, vault))
+	require.NoError(t, a.SetVaultConfig(auth.VaultConfig{Name: vault, Plasticity: config}))
+	return e, s, publisher
+}
+
 func TestPruneVaultWriter(t *testing.T) {
 	for _, change := range []string{"verify", "delete other", "archive", "cancel", "overload"} {
 		t.Run(change, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(withMode(auth.ModeWrite))
 			defer cancel()
-			db := v2test.New(t)
-			publisher := &v2test.Publisher{Store: db}
-			clock := policy.NewSystemClock()
-			s := v2bridge.New(publisher, clock)
-			defer s.Close()
-			a := auth.NewV2Store(db, clock)
-			e := NewEngine(EngineConfig{Store: s, AuthStore: a})
-			defer e.Stop()
 			const vault = "sweep"
+			e, s, publisher := pruneWriterEnv(t, vault, &auth.PlasticityConfig{MaxEngrams: ptr(1)})
 			ws := s.VaultPrefix(vault)
-			require.NoError(t, s.WriteVaultName(ws, vault))
-			require.NoError(t, a.SetVaultConfig(auth.VaultConfig{Name: vault, Plasticity: &auth.PlasticityConfig{MaxEngrams: ptr(1)}}))
 			now := time.Date(2030, 1, 10, 0, 0, 0, 0, time.UTC)
 			candidate, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "decision", Content: "Purchase blue pens", CreatedAt: now.Add(-24 * time.Hour), MemoryType: storage.TypeDecision, Trust: storage.TrustInferred})
 			require.NoError(t, err)
@@ -88,6 +95,51 @@ func TestPruneVaultWriter(t *testing.T) {
 			case "archive":
 				require.Equal(t, storage.StateArchived, row.State)
 			}
+		})
+	}
+}
+
+func TestPruneVaultLateImport(t *testing.T) {
+	const vault = "sweep"
+	now := time.Date(2030, 1, 10, 0, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	for _, tc := range []struct {
+		phase        string
+		otherCreated time.Time
+		wantPruned   int64
+	}{
+		{"retention", cutoff.Add(-24 * time.Hour), 1},
+		{"capacity", cutoff, 0},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			ctx := withMode(auth.ModeWrite)
+			e, s, publisher := pruneWriterEnv(t, vault, &auth.PlasticityConfig{RetentionDays: ptr(float32(7)), MaxEngrams: ptr(1)})
+			ws := s.VaultPrefix(vault)
+			write := func(content string, at time.Time, importance float32) storage.ULID {
+				t.Helper()
+				id, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "history", Content: content, CreatedAt: at, Importance: importance})
+				require.NoError(t, err)
+				return id
+			}
+			fresh := write("Current observation", now, .1)
+			other := write("Earlier observation", tc.otherCreated, .9)
+			publisher.BeforeSubmit = func() error {
+				publisher.BeforeSubmit = nil
+				if tc.phase == "capacity" {
+					_, err := e.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: other.String(), Hard: true})
+					require.NoError(t, err)
+				}
+				write("Late import", cutoff.Add(-time.Microsecond), .9)
+				return nil
+			}
+			for _, want := range []int64{tc.wantPruned, 1} {
+				n, err := e.pruneVaultAt(ctx, vault, now)
+				require.NoError(t, err)
+				require.Equal(t, want, n)
+				_, err = e.GetEngram(ctx, vault, fresh)
+				require.NoError(t, err)
+			}
+			require.EqualValues(t, 1, s.GetVaultCount(ctx, ws))
 		})
 	}
 }
