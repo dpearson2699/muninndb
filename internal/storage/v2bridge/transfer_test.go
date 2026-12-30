@@ -34,12 +34,17 @@ func TestVaultTransfer(t *testing.T) {
 	require.NoError(t, f.SetActiveSpacePtr(ctx, ws, codec.ActiveSpacePtr{HasServing: true, ServingSpaceID: reg.SpaceID, Epoch: 1}, 0))
 	a := f.write(t, "orchard", 1, 0)
 	b := f.write(t, "pear", 0, 1)
+	legacy := f.write(t, "apple")
+	_, err = f.PutVector(ctx, ws, legacy, reg.SpaceID, codec.Vector{
+		InputRev: 1, Origin: codec.VectorOriginLegacyUnattributed, Codec: codec.VectorCodecRawFloat32, Dim: 2, Float32: []float32{0, 1},
+	})
+	require.NoError(t, err)
 	require.NoError(t, f.WriteAssociation(ctx, ws, a, b, &storage.Association{RelType: storage.RelSupports, Weight: .8, Confidence: .7}))
 	require.NoError(t, f.WriteOrdinal(ctx, ws, a, b, 3))
 	require.NoError(t, f.WriteEntityEngramLink(ctx, ws, a, "fruit"))
 	check := func(dst [8]byte) {
 		t.Helper()
-		require.Equal(t, int64(2), f.GetVaultCount(ctx, dst))
+		require.EqualValues(t, 3, f.GetVaultCount(ctx, dst))
 		got, err := f.GetEngram(ctx, dst, a)
 		require.NoError(t, err)
 		require.Equal(t, "orchard", got.Concept)
@@ -48,6 +53,9 @@ func TestVaultTransfer(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, codec.VectorOriginCaller, vec.Origin)
 		require.InDelta(t, 1, vec.ToFloat32()[0], .01)
+		unattributed, err := f.GetEmbedding(ctx, dst, legacy)
+		require.NoError(t, err)
+		require.Empty(t, unattributed)
 		weight, err := f.GetAssocWeight(ctx, dst, a, b)
 		require.NoError(t, err)
 		require.InDelta(t, .8, weight, .001)
@@ -59,7 +67,7 @@ func TestVaultTransfer(t *testing.T) {
 	dst := f.VaultPrefix("clone")
 	n, err := f.CloneVaultData(ctx, ws, dst, nil)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), n)
+	require.EqualValues(t, 3, n)
 	check(dst)
 	n, err = f.MergeVaultData(ctx, ws, dst, nil)
 	require.NoError(t, err)
@@ -69,7 +77,7 @@ func TestVaultTransfer(t *testing.T) {
 	var buf bytes.Buffer
 	result, err := f.ExportVaultData(ctx, ws, "sample", storage.ExportOpts{}, &buf)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), result.EngramCount)
+	require.EqualValues(t, 3, result.EngramCount)
 	dst = f.VaultPrefix("copy")
 	_, err = f.ImportVaultData(ctx, dst, "copy", storage.ImportOpts{}, bytes.NewReader(buf.Bytes()[:buf.Len()/2]))
 	require.Error(t, err)
@@ -77,7 +85,7 @@ func TestVaultTransfer(t *testing.T) {
 	require.False(t, exists)
 	result, err = f.ImportVaultData(ctx, dst, "copy", storage.ImportOpts{}, &buf)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), result.EngramCount)
+	require.EqualValues(t, 3, result.EngramCount)
 	check(dst)
 	f.check(t)
 }
@@ -252,6 +260,13 @@ func TestMergeCompletedByAnotherSource(t *testing.T) {
 	n, err = f.MergeVaultData(ctx, clone, dst, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
+	n, err = f.MergeVaultData(ctx, clone, dst, nil)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	f.clock.Advance(time.Hour)
+	for _, key := range ids {
+		require.NoError(t, f.TouchAccess(ctx, f.ws, key))
+	}
 	n, err = f.MergeVaultData(ctx, f.ws, dst, nil)
 	require.NoError(t, err)
 	require.Zero(t, n)
@@ -263,6 +278,78 @@ func TestMergeCompletedByAnotherSource(t *testing.T) {
 			require.Empty(t, entry.Note)
 		}
 	}
+}
+
+func TestMergeRetryAfterSourceRestore(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, dst := t.Context(), f.VaultPrefix("orchard")
+	first := f.write(t, "pear")
+	f.clock.Advance(time.Hour)
+	second := f.write(t, "apple")
+	require.NoError(t, f.SoftDelete(ctx, f.ws, first))
+	partial, cancel := context.WithCancel(ctx)
+	n, err := f.MergeVaultData(partial, f.ws, dst, func(int64) { cancel() })
+	cancel()
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, n)
+	copied, err := f.GetEngram(ctx, dst, first)
+	require.NoError(t, err)
+	require.Equal(t, storage.StateSoftDeleted, copied.State)
+
+	require.NoError(t, f.Restore(ctx, f.ws, first))
+	n, err = f.MergeVaultData(ctx, f.ws, dst, nil)
+	assert.ErrorIs(t, err, v2.ErrConflict)
+	assert.Zero(t, n)
+	_, err = f.GetEngram(ctx, dst, second)
+	require.ErrorIs(t, err, storage.ErrNotFound)
+}
+
+func TestImportRetryMissingUpsertKeyOrFirstRecord(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, dst := t.Context(), f.VaultPrefix("orchard")
+	first := f.write(t, "pear")
+	f.clock.Advance(time.Hour)
+	second := f.write(t, "apple")
+	export := func() []byte {
+		var buf bytes.Buffer
+		_, err := f.ExportVaultData(ctx, f.ws, "sample", storage.ExportOpts{}, &buf)
+		require.NoError(t, err)
+		return buf.Bytes()
+	}
+	older := export()
+	hash := sha256.Sum256([]byte("recipe"))
+	batch := f.NewBatch()
+	batch.RepointUpsertKey(f.ws, hash, second)
+	require.NoError(t, batch.Commit())
+	keyed := export()
+	_, err := f.DeleteEngram(ctx, f.ws, first)
+	require.NoError(t, err)
+	withoutFirst := export()
+
+	partial, cancel := context.WithCancel(ctx)
+	defer cancel()
+	importer := v2bridge.New(v2test.Publisher{Store: f.db, AfterCommit: func() {
+		if f.GetVaultCount(ctx, dst) == 1 {
+			cancel()
+		}
+	}}, f.clock)
+	_, err = importer.ImportVaultData(partial, dst, "orchard", storage.ImportOpts{}, bytes.NewReader(keyed))
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, f.GetVaultCount(ctx, dst))
+	_, err = f.GetEngram(ctx, dst, first)
+	require.NoError(t, err)
+
+	for _, changed := range [][]byte{older, withoutFirst} {
+		_, err = f.ImportVaultData(ctx, dst, "orchard", storage.ImportOpts{}, bytes.NewReader(changed))
+		require.ErrorIs(t, err, v2.ErrConflict)
+		_, err = f.GetEngram(ctx, dst, second)
+		require.ErrorIs(t, err, storage.ErrNotFound)
+	}
+	_, err = f.ImportVaultData(ctx, dst, "orchard", storage.ImportOpts{}, bytes.NewReader(keyed))
+	require.NoError(t, err)
+	owner, err := f.GetUpsertKey(ctx, dst, hash)
+	require.NoError(t, err)
+	require.Equal(t, second, owner)
 }
 
 func TestTransferUpsertOwner(t *testing.T) {

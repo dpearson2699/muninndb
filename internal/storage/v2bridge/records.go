@@ -298,8 +298,9 @@ type contentSelection struct {
 }
 
 type mergeDestination struct {
-	superseded map[id]bool
-	copied     map[id]uint64
+	superseded   map[id]bool
+	copied       map[id]uint64
+	checkPending func(id) error
 }
 
 func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string, dest *mergeDestination) (contentSelection, error) {
@@ -333,6 +334,11 @@ func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]b
 	err := memories.ScanBodies(func(k [16]byte, body string) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if dest != nil {
+			if err := dest.checkPending(k); err != nil {
+				return false, err
+			}
 		}
 		if wanted != nil && !bodies[body] {
 			return false, nil
