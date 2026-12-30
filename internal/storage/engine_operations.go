@@ -108,6 +108,7 @@ type EngineOperations interface {
 	ScanArmedForEntity(ctx context.Context, ws [8]byte, entityName string) ([]ArmedIntention, error)
 	ScanEngramRecords(ctx context.Context, ws [8]byte, fn func(*Engram) error) error
 	ScanEngramRelationshipsStrict(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error
+	ScanDedupEngrams(ctx context.Context, ws [8]byte, fn func(*Engram) error) error
 	ScanEngrams(ctx context.Context, ws [8]byte, fn func(*Engram) error) error
 	ScanEngramsByState(ctx context.Context, ws [8]byte, state LifecycleState, fn func(id ULID) error) error
 	ScanRawTagRange(ctx context.Context, wsPrefix [8]byte, tagKey string, lower, upper []byte, limit int) ([]ULID, error)

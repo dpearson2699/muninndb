@@ -21,11 +21,11 @@ func scanDedupVault(ctx context.Context, store storage.EngineStore, ws [8]byte, 
 	summary := &VaultSummary{Vault: vault, IsLegal: isLegalVault(vault)}
 	var candidates []*storage.Engram
 	var relevance, stability float64
-	err := store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
+	err := store.ScanDedupEngrams(ctx, ws, func(eng *storage.Engram) error {
 		summary.EngramCount++
 		relevance += float64(eng.Relevance)
 		stability += float64(eng.Stability)
-		if len(eng.Embedding) != 0 && eng.State != storage.StateArchived && eng.State != storage.StateSoftDeleted {
+		if len(eng.Embedding) != 0 {
 			candidates = append(candidates, eng)
 		}
 		return nil

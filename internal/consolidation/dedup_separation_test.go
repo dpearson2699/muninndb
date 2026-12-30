@@ -126,6 +126,8 @@ func TestDivergesOnLoadBearingToken(t *testing.T) {
 		{"contraction", eng("policy", "We ship"), eng("policy", "We don't ship"), true},
 		{"curly contraction", eng("policy", "We should ship"), eng("policy", "We shouldn’t ship"), true},
 		{"signed amount", eng("floor", "+5"), eng("floor", "-5"), true},
+		{"signed fraction", eng("floor", "+.5"), eng("floor", "−.5"), true},
+		{"month order", eng("launch", "March to April"), eng("launch", "April to March"), true},
 		{"date order", eng("launch", "2025-03-04"), eng("launch", "2025-04-03"), true},
 		{"negation asymmetry", eng("policy", "We ship on Fridays"),
 			eng("policy", "We do not ship on Fridays"), true},

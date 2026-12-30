@@ -353,6 +353,17 @@ func (s *Store) ScanLastAccessDesc(ctx context.Context, ws [8]byte, fn func(id, 
 }
 
 func (s *Store) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*storage.Engram) error) error {
+	return s.scanEngrams(ctx, ws, readEngram, fn)
+}
+
+func (s *Store) ScanDedupEngrams(ctx context.Context, ws [8]byte, fn func(*storage.Engram) error) error {
+	return s.scanEngrams(ctx, ws, func(v v2.View, key id) (*storage.Engram, error) {
+		e, _, err := readDuplicate(v, key)
+		return e, err
+	}, fn)
+}
+
+func (s *Store) scanEngrams(ctx context.Context, ws [8]byte, read func(v2.View, id) (*storage.Engram, error), fn func(*storage.Engram) error) error {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return emptyVaultError(err)
@@ -366,7 +377,7 @@ func (s *Store) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*storage.En
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		e, err := readEngram(v, key)
+		e, err := read(v, key)
 		if err != nil {
 			return err
 		}

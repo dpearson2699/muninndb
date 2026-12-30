@@ -44,7 +44,7 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 	if len(vaults) == 0 {
 		slog.Info("dream: no vaults to process")
 		dreport.TotalDuration = time.Since(start)
-		return dreport, nil
+		return dreport, ctx.Err()
 	}
 
 	store := w.Engine.Store()
@@ -92,6 +92,11 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 			slog.Warn("dream: phase 1 (replay) failed", "vault", vault, "error", err)
 			report.Errors = append(report.Errors, "phase1_replay: "+err.Error())
 		}
+		if ctx.Err() != nil {
+			report.Duration = time.Since(report.StartedAt)
+			dreport.Reports = append(dreport.Reports, report)
+			break
+		}
 
 		minSize := dw.MinDedupVaultSize
 		if minSize <= 0 {
@@ -113,5 +118,5 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 	}
 
 	dreport.TotalDuration = time.Since(start)
-	return dreport, nil
+	return dreport, ctx.Err()
 }

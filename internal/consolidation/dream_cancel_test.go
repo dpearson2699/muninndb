@@ -22,9 +22,9 @@ type cancelDreamScan struct {
 	cancel context.CancelFunc
 }
 
-func (s cancelDreamScan) ScanEngrams(ctx context.Context, ws [8]byte, visit func(*storage.Engram) error) error {
+func (s cancelDreamScan) ScanDedupEngrams(ctx context.Context, ws [8]byte, visit func(*storage.Engram) error) error {
 	s.cancel()
-	return s.EngineStore.ScanEngrams(ctx, ws, visit)
+	return s.EngineStore.ScanDedupEngrams(ctx, ws, visit)
 }
 
 func TestDreamOnceCancellationInLastVault(t *testing.T) {

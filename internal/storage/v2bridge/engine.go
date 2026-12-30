@@ -197,7 +197,12 @@ func (s *Store) LockEngram(key id) func() {
 }
 
 func (s *Store) LockDuplicateCluster(c storage.DuplicateCluster) func() {
-	return s.lockEngrams(append([]id{c.Survivor}, c.Duplicates...))
+	keys := make([]id, 1, len(c.Duplicates)+1)
+	keys[0] = c.Survivor.ID
+	for _, member := range c.Duplicates {
+		keys = append(keys, member.ID)
+	}
+	return s.lockEngrams(keys)
 }
 func (s *Store) lockEngrams(ids []id) func() {
 	var stripes [256]bool
@@ -342,54 +347,69 @@ func (s *Store) RelinkProspectiveIntent(ctx context.Context, ws [8]byte, old, ne
 
 func (s *Store) MergeDuplicatesLocked(ctx context.Context, ws [8]byte, c storage.DuplicateCluster) (storage.DuplicateMerge, error) {
 	var result storage.DuplicateMerge
-	e, err := s.GetEngramUncached(ctx, ws, c.Survivor)
-	if err != nil || e.State == storage.StateArchived {
-		return storage.DuplicateMerge{}, err
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return result, err
 	}
-	old := e.Tags
-	e = e.Clone()
-	seen := map[id]bool{c.Survivor: true}
-	b := &StoreBatch{s: s}
-	for _, k := range c.Duplicates {
+	defer v.Close()
+	e, winner, err := readDuplicate(v, c.Survivor.ID)
+	if err != nil {
+		return result, err
+	}
+	if e == nil {
+		return result, storage.ErrNotFound
+	}
+	if !unchangedDuplicate(e, c.Survivor) {
+		return result, nil
+	}
+	old := slices.Clone(e.Tags)
+	seen := map[id]bool{e.ID: true}
+	var commands []v2.Prepared
+	for _, scanned := range c.Duplicates {
+		k := scanned.ID
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
-		row, err := s.GetEngramUncached(ctx, ws, k)
-		if errors.Is(err, storage.ErrNotFound) {
-			continue
-		}
+		row, member, err := readDuplicate(v, k)
 		if err != nil {
 			return storage.DuplicateMerge{}, err
 		}
-		if row.State == storage.StateArchived || row.State == storage.StateSoftDeleted {
+		if !unchangedDuplicate(row, scanned) {
 			continue
 		}
-		if err := b.UpdateEngramState(ctx, ws, k, storage.StateArchived); err != nil {
-			return storage.DuplicateMerge{}, err
-		}
-		result.Archived++
+		commands = append(commands, v2.PrepareArchiveDuplicate(member))
 		for _, tag := range row.Tags {
 			if !slices.Contains(e.Tags, tag) {
 				e.Tags = append(e.Tags, tag)
 			}
 		}
 	}
-	if result.Archived == 0 {
+	if len(commands) == 0 {
 		return result, nil
 	}
+	result.Archived = len(commands)
+	commands = append(commands, v2.PrepareAbsorbDuplicates(winner, uint32(result.Archived)))
 	if len(e.Tags) > len(old) {
 		p, err := v2.PrepareUpdateTags(e.ID, e.Tags)
-		if err = b.add(ctx, ws, p, err); err != nil {
+		if err != nil {
 			return storage.DuplicateMerge{}, err
 		}
+		commands = append(commands, p)
 		result.Tags = &storage.TagChange{Engram: e, PreviousTags: old}
 	}
-	touch, err := v2.PrepareTouchAccess(e.ID, s.clock.NowUnixNano(), uint32(result.Archived))
-	if err = b.add(ctx, ws, touch, err); err != nil {
+	batch, err := v2.PrepareBatch(commands...)
+	if err != nil {
 		return storage.DuplicateMerge{}, err
 	}
-	if err := b.Commit(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return storage.DuplicateMerge{}, err
+	}
+	_, err = s.SubmitPinned(context.WithoutCancel(ctx), v.Stamp(), batch)
+	if errors.Is(err, v2.ErrConflict) {
+		return storage.DuplicateMerge{}, nil
+	}
+	if err != nil {
 		return storage.DuplicateMerge{}, err
 	}
 	return result, nil

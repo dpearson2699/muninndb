@@ -1029,7 +1029,7 @@ func TestKeywordMaintenanceExcludesSameVaultWriters(t *testing.T) {
 	if _, err := e.Restore(ctx, vault, resp.ID); !errors.Is(err, auth.ErrVaultBusy) {
 		t.Errorf("restore during maintenance: %v", err)
 	}
-	if _, err := e.MergeDuplicates(ctx, vault, ws, storage.DuplicateCluster{Survivor: id}); !errors.Is(err, auth.ErrVaultBusy) {
+	if _, err := e.MergeDuplicates(ctx, vault, ws, storage.DuplicateCluster{Survivor: &storage.Engram{ID: id}}); !errors.Is(err, auth.ErrVaultBusy) {
 		t.Errorf("merge during maintenance: %v", err)
 	}
 	if _, err := e.Write(ctx, writeReq("forest", "cedar", "evergreen tree")); err != nil {

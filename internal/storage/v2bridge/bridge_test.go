@@ -790,10 +790,14 @@ func TestPendingAfterVectorRestore(t *testing.T) {
 func TestMergeDuplicateTagsAndArchive(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx := t.Context()
-	survivor := f.write(t, "tree")
-	duplicate := f.write(t, "orchard")
+	survivor := f.write(t, "tree", 1, 0)
+	duplicate := f.write(t, "orchard", 1, 0)
 	require.NoError(t, f.UpdateTags(ctx, f.ws, duplicate, []string{"fruit:apple", "ripe"}))
-	cluster := storage.DuplicateCluster{Survivor: survivor, Duplicates: []storage.ULID{survivor, duplicate, duplicate}}
+	tree, err := f.GetEngramUncached(ctx, f.ws, survivor)
+	require.NoError(t, err)
+	orchard, err := f.GetEngramUncached(ctx, f.ws, duplicate)
+	require.NoError(t, err)
+	cluster := storage.DuplicateCluster{Survivor: tree, Duplicates: []*storage.Engram{tree, orchard, orchard}}
 	unlock := f.LockDuplicateCluster(cluster)
 	merge, err := f.MergeDuplicatesLocked(ctx, f.ws, cluster)
 	unlock()

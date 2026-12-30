@@ -1,7 +1,9 @@
 package consolidation
 
 import (
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/scrypster/muninndb/internal/storage"
@@ -31,17 +33,18 @@ import (
 // separate increment.
 
 var (
+	negatedContraction = regexp.MustCompile(`n['’]t\b`)
 	// numbers: digit runs with optional thousands separators / decimals, so
 	// "$1,299.00" and "80" are captured. NOTE: currency/unit SYMBOLS are dropped by
 	// tokenization, so "$99" and "99 euros" both reduce to "99" and are NOT
 	// distinguished — a same-magnitude currency swap is a documented blind spot
 	// (see the follow-ups note below), same class as the entity-swap gap.
-	reNumber = regexp.MustCompile(`\d[\d,]*(?:\.\d+)?`)
+	reNumber = regexp.MustCompile(`[+−-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)`)
 	// 4-digit years (1900–2099) — the common date token in memories.
 	reYear = regexp.MustCompile(`\b(?:19|20)\d{2}\b`)
 	// US thousands grouping only: 1-3 digits then one-or-more ",ddd" groups, whole
 	// token. Used to safely strip commas ONLY when unambiguous.
-	reUSThousands = regexp.MustCompile(`^\d{1,3}(?:,\d{3})+$`)
+	reUSThousands = regexp.MustCompile(`^[+−-]?\d{1,3}(?:,\d{3})+$`)
 )
 
 // negationMarkers are words whose presence flips or corrects a claim. If one
@@ -62,24 +65,12 @@ var monthMarkers = map[string]bool{
 	"oct": true, "nov": true, "dec": true,
 }
 
-// divergesOnLoadBearingToken reports whether two engrams differ in a way that
-// makes them distinct facts despite high embedding similarity: a differing set of
-// numbers, of dates (years/months), or an asymmetric negation. When true, dedup
-// must NOT merge/archive them.
 func divergesOnLoadBearingToken(a, b *storage.Engram) bool {
 	ta := loadBearingText(a)
 	tb := loadBearingText(b)
-
-	if !equalStringSet(numberSet(ta), numberSet(tb)) {
-		return true
-	}
-	if !equalStringSet(dateSet(ta), dateSet(tb)) {
-		return true
-	}
-	if !equalStringSet(negationSet(ta), negationSet(tb)) {
-		return true
-	}
-	return false
+	return !slices.Equal(numbers(ta), numbers(tb)) ||
+		!slices.Equal(dateTokens(ta), dateTokens(tb)) ||
+		!maps.Equal(negationSet(ta), negationSet(tb))
 }
 
 func loadBearingText(e *storage.Engram) string {
@@ -87,12 +78,12 @@ func loadBearingText(e *storage.Engram) string {
 	return strings.ToLower(e.Concept + " " + e.Content)
 }
 
-func numberSet(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range reNumber.FindAllString(s, -1) {
-		out[normalizeNumber(m)] = true
+func numbers(s string) []string {
+	matches := reNumber.FindAllString(s, -1)
+	for i, n := range matches {
+		matches[i] = normalizeNumber(n)
 	}
-	return out
+	return matches
 }
 
 // normalizeNumber collapses ONLY unambiguous formatting equivalences, and leaves
@@ -111,14 +102,11 @@ func normalizeNumber(n string) string {
 	return n
 }
 
-func dateSet(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, y := range reYear.FindAllString(s, -1) {
-		out[y] = true
-	}
+func dateTokens(s string) []string {
+	out := reYear.FindAllString(s, -1)
 	for _, w := range strings.FieldsFunc(s, splitNonWord) {
 		if monthMarkers[w] {
-			out[canonicalMonth(w)] = true
+			out = append(out, canonicalMonth(w))
 		}
 	}
 	return out
@@ -133,6 +121,9 @@ func canonicalMonth(m string) string {
 
 func negationSet(s string) map[string]bool {
 	out := map[string]bool{}
+	if negatedContraction.MatchString(s) {
+		out["not"] = true
+	}
 	for _, w := range strings.FieldsFunc(s, splitNonWord) {
 		if negationMarkers[w] {
 			out[w] = true
@@ -141,21 +132,6 @@ func negationSet(s string) map[string]bool {
 	return out
 }
 
-// splitNonWord splits on anything that isn't a letter or digit, so "don't" and
-// "$149" tokenize as "dont"/"don"? — apostrophes are dropped, matching the
-// apostrophe-free negation keys.
 func splitNonWord(r rune) bool {
 	return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
-}
-
-func equalStringSet(a, b map[string]bool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if !b[k] {
-			return false
-		}
-	}
-	return true
 }
