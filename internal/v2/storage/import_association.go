@@ -126,7 +126,7 @@ func advanceImportLinks(w *cmdScratch, s prefix.Scope, _ int64, p importLinkProg
 	if err != nil {
 		return nil, err
 	}
-	w.Set(key, raw)
+	w.setGrouped(prefix.ProvenanceEngramPrefix(s, p.id), key, raw)
 	return nil, nil
 }
 

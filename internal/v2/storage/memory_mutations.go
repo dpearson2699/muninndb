@@ -66,10 +66,7 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 		if err := writeHeaderScratch(w, s, h); err != nil {
 			return nil, err
 		}
-		if err := releaseContentOwnerScratch(w, s, &previous); err != nil {
-			return nil, err
-		}
-		if err := claimContentOwnerScratch(w, s, h, now, claimOnRestore); err != nil {
+		if err := changeContentOwner(w, s, &previous, h, now, nil); err != nil {
 			return nil, err
 		}
 		return true, appendProvenance(w, s, u.id, codec.ProvenanceRecord{Event: "stamp-valid-until", RecordedAtNs: now, LineageID: h.LineageID})
@@ -243,7 +240,7 @@ func appendProvenance(w *cmdScratch, s prefix.Scope, id [16]byte, row codec.Prov
 			return err
 		}
 		if !ok {
-			w.Set(key, raw)
+			w.setGrouped(prefix.ProvenanceEngramPrefix(s, id), key, raw)
 			return nil
 		}
 	}
@@ -272,6 +269,7 @@ func PrepareFlagContradiction(a, b [16]byte) (*PreparedFlagContradiction, error)
 }
 
 type RecordMetadata struct {
+	ContentOwner              [16]byte
 	Superseded                bool
 	ExpectedUpsertOwner       [16]byte
 	Stages                    []codec.DigestState
@@ -346,11 +344,9 @@ func (s *Store) editInput(w *cmdScratch, scope prefix.Scope, cmd *PreparedRememb
 			h.TimePresenceMask &^= codec.TimeMaskValidFrom
 			h.ValidFromNs = 0
 		}
-		if err := releaseContentOwnerScratch(w, scope, h); err != nil {
-			return result, err
-		}
+		previous := *h
 		h.OwnerHash = cmd.contentHash
-		if err := claimContentOwnerScratch(w, scope, h, now, claimOnEdit); err != nil {
+		if err := changeContentOwner(w, scope, &previous, h, now, &cmd.content); err != nil {
 			return result, err
 		}
 	}

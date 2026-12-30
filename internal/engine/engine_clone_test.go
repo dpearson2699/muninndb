@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -554,34 +555,51 @@ func TestMergePreservesContentOwner(t *testing.T) {
 	defer done()
 	ctx := t.Context()
 	from := time.Date(2018, 1, 1, 0, 0, 0, 0, time.UTC)
-	write := func(vault string, year int, start *time.Time) string {
+	later := from.AddDate(1, 0, 0)
+	write := func(t *testing.T, vault, concept string, year int, start *time.Time) string {
 		t.Helper()
 		created := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
-		req := writeReq(vault, "ferry", "Pier one")
+		req := writeReq(vault, concept, "Pier one")
 		req.CreatedAt, req.ValidFrom = &created, start
 		row, err := e.Write(ctx, req)
 		require.NoError(t, err)
 		return row.ID
 	}
-	open := write("harbor", 2020, nil)
-	dated := write("harbor", 2020, &from)
-	copyID := write("river", 2021, nil)
-	write("river", 2021, &from)
+	open := write(t, "harbor", "ferry", 2020, nil)
+	dated := write(t, "harbor", "ferry", 2021, &from)
+	renamed := write(t, "harbor", "ferry", 2020, &later)
+	copyID := write(t, "river", "ferry", 2021, nil)
+	write(t, "river", "ferry", 2020, &from)
+	write(t, "river", "crossing", 2021, &later)
 	e.WaitWriteTimeIdle()
-	job, err := e.StartMerge(ctx, "river", "harbor", false)
+	wait := func(job *vaultjob.Job, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	}
+	wait(e.StartMerge(ctx, "river", "harbor", false))
+	wait(e.StartClone(ctx, "harbor", "copy"))
+	var archive bytes.Buffer
+	_, err := e.ExportVault(ctx, "harbor", "", 0, false, &archive)
 	require.NoError(t, err)
-	job = waitForJob(t, e, job.ID, 5*time.Second)
-	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
-	require.EqualValues(t, 4, store.GetVaultCount(ctx, store.VaultPrefix("harbor")))
-	require.Equal(t, open, write("harbor", 2022, nil))
-	req := writeReq("harbor", "crossing", "Pier one")
-	req.ValidFrom = &from
-	rows, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{req})
-	require.NoError(t, errs[0])
-	require.Equal(t, dated, rows[0].ID)
-	_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: "harbor", ID: open, Hard: true})
-	require.NoError(t, err)
-	require.Equal(t, copyID, write("harbor", 2022, nil))
+	wait(e.StartImport(ctx, "loaded", "", 0, false, &archive))
+	for _, name := range []string{"harbor", "copy", "loaded"} {
+		t.Run(name, func(t *testing.T) {
+			require.EqualValues(t, 6, store.GetVaultCount(ctx, store.VaultPrefix(name)))
+			require.Equal(t, open, write(t, name, "ferry", 2022, nil))
+			first, second := writeReq(name, "crossing", "Pier one"), writeReq(name, "ferry", "Pier one")
+			first.ValidFrom, second.ValidFrom = &from, &later
+			rows, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{first, second})
+			require.NoError(t, errs[0])
+			require.NoError(t, errs[1])
+			require.Equal(t, dated, rows[0].ID)
+			require.Equal(t, renamed, rows[1].ID)
+			_, err := e.Forget(ctx, &mbp.ForgetRequest{Vault: name, ID: open, Hard: true})
+			require.NoError(t, err)
+			require.Equal(t, copyID, write(t, name, "ferry", 2022, nil))
+		})
+	}
 }
 
 func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {

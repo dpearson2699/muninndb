@@ -2,7 +2,6 @@ package storage
 
 import (
 	"errors"
-	"strings"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -31,9 +30,8 @@ func scanSuperseders(reader pebble.Reader, lo []byte, staged *cmdScratch, except
 		return src, codec.RelType(rel) == codec.RelSupersedes && src != except, err
 	}
 	if staged != nil {
-		target := string(lo)
-		for key := range staged.sets {
-			if !strings.HasPrefix(key, target) {
+		for _, key := range staged.groupedKeys[string(lo)] {
+			if _, exists := staged.sets[key]; !exists {
 				continue
 			}
 			if src, found, err := match([]byte(key)); err != nil || found {

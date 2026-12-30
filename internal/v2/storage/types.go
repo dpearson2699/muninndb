@@ -238,7 +238,8 @@ type MemoryReader interface {
 	ScanCapacityHeaders(ctx context.Context, visit func(*codec.HeaderV2)) error
 	CreatedBefore(ctx context.Context, cutoffNs int64, limit int) ([][16]byte, error)
 	ContentValidFrom(h *codec.HeaderV2, content string) (int64, bool, error)
-	OwnsContentWindow(h *codec.HeaderV2, from int64, hasFrom bool) (bool, error)
+	PublicContentOwner(key [32]byte, nowNs int64) ([16]byte, error)
+	OwnsContentWindow(h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) (bool, error)
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)

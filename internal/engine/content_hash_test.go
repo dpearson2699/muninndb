@@ -538,6 +538,37 @@ func TestContentOwnerFollowsReplicatedChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, owner)
 }
+
+func TestRestoreKeepsDatedReplacement(t *testing.T) {
+	eng, done := testEnv(t)
+	defer done()
+	ctx := t.Context()
+	from := time.Date(2018, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, title := range []string{"ferry", "crossing"} {
+		t.Run(title, func(t *testing.T) {
+			write := func(concept string, year int, start *time.Time) string {
+				t.Helper()
+				req := writeReq(title, concept, "Pier one")
+				created := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+				req.CreatedAt, req.ValidFrom = &created, start
+				row, err := eng.Write(ctx, req)
+				require.NoError(t, err)
+				return row.ID
+			}
+			open := write("ferry", 2020, nil)
+			dated := write("ferry", 2022, &from)
+			for _, id := range []string{open, dated} {
+				_, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: title, ID: id})
+				require.NoError(t, err)
+			}
+			replacement := write(title, 2021, &from)
+			_, err := eng.Restore(ctx, title, dated)
+			require.NoError(t, err)
+			require.Equal(t, replacement, write("ferry", 2023, &from))
+		})
+	}
+}
+
 func TestRestoreRecoversContentWhenNewerOwnerRetires(t *testing.T) {
 	for _, hard := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hard=%t", hard), func(t *testing.T) {

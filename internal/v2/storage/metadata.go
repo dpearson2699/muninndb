@@ -129,7 +129,7 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 			result, err := softDeleteHeader(w, s, h, now)
 			return result.RecordRev, err
 		}
-		old := h.State
+		previous := *h
 		wasEligible := eligibleForFTS(h)
 		h.State = *u.State
 		if err := reconcileFTSScratch(w, s, h, wasEligible); err != nil {
@@ -139,14 +139,13 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 			if err := retireWorkJobsForEngramScratch(w, s, u.ID, now, true); err != nil {
 				return nil, err
 			}
-		} else if old == codec.StateArchived {
-			if err := claimContentOwnerScratch(w, s, h, now, claimOnRestore); err != nil {
+		}
+		w.Delete(prefix.StateIdxKey(s, byte(previous.State), u.ID))
+		w.Set(prefix.StateIdxKey(s, byte(h.State), u.ID), codec.EncodeMarker())
+		if previous.State.IsRetired() != h.State.IsRetired() {
+			if err := changeContentOwner(w, s, &previous, h, now, nil); err != nil {
 				return nil, err
 			}
-		}
-		w.Delete(prefix.StateIdxKey(s, byte(old), u.ID))
-		w.Set(prefix.StateIdxKey(s, byte(h.State), u.ID), codec.EncodeMarker())
-		if old.IsRetired() != h.State.IsRetired() {
 			stats, err := readVaultStatsScratch(w, s)
 			if err != nil {
 				return nil, err

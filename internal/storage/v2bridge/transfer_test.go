@@ -353,6 +353,60 @@ func TestArchiveUpsertMetadata(t *testing.T) {
 	}
 }
 
+func TestArchiveContentOwner(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, at := t.Context(), time.Unix(0, f.clock.NowUnixNano()).UTC()
+	first, second := storage.ULID{1}, storage.ULID{2}
+	key := keys.ContentHashKey(f.ws, storage.ContentHash("pear"))
+	for _, tc := range []struct {
+		name    string
+		mode    storage.DedupMode
+		values  [][]byte
+		invalid bool
+	}{
+		{"legacy", storage.DedupUnspecified, [][]byte{second[:]}, false},
+		{"marked", storage.DedupByContent, [][]byte{second[:]}, false},
+		{"truncated", storage.DedupByContent, [][]byte{second[:15]}, true},
+		{"conflict", storage.DedupByContent, [][]byte{first[:], second[:]}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			_, err := storage.WriteVaultArchive("sample", storage.ExportOpts{}, at, &buf, func(visit func([]byte, []byte) error) error {
+				for _, id := range []storage.ULID{first, second} {
+					e := &storage.Engram{ID: id, Concept: "fruit", Content: "pear", CreatedAt: at, State: storage.StateActive, DedupMode: tc.mode}
+					raw, err := storage.EncodeArchiveEngram(e, false)
+					if err != nil {
+						return err
+					}
+					if err := visit(keys.EngramKey(f.ws, id), raw); err != nil {
+						return err
+					}
+				}
+				for _, value := range tc.values {
+					if err := visit(key, value); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			dst := f.VaultPrefix(tc.name)
+			_, err = f.ImportVaultData(ctx, dst, tc.name, storage.ImportOpts{}, &buf)
+			if tc.invalid {
+				require.ErrorIs(t, err, v2.ErrInvalidRequest)
+				_, _, exists := f.db.LookupVault(tc.name)
+				require.False(t, exists)
+				return
+			}
+			require.NoError(t, err)
+			got, err := f.FindDuplicate(ctx, dst, storage.ContentMatch{Content: "pear"}, at)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, second, got.ID)
+		})
+	}
+}
+
 func TestTransferMinimalSpace(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws

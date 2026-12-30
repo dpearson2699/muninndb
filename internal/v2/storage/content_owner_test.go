@@ -205,3 +205,137 @@ func TestEditContentOwner(t *testing.T) {
 	require.Equal(t, second, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
 	require.NotEqual(t, second, submit(PrepareRemember(other, e.clock)).Result.(RememberResult).ID)
 }
+
+func TestRestoredWindowKeepsPrimaryReplacement(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true}
+	open := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	epoch := int64(0)
+	in.ValidFromNs = &epoch
+	old := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	submit(PrepareSoftDelete(open, nil))
+	submit(PrepareSoftDelete(old, nil))
+	live := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	submit(PrepareRestore(old))
+	m := domainPin(t, e.store, e.read).Memories()
+	h, ok, err := m.GetHeader(old)
+	require.NoError(t, err)
+	require.True(t, ok)
+	owns, err := m.OwnsContentWindow(h, epoch, true, e.clock.NowUnixNano())
+	require.NoError(t, err)
+	require.False(t, owns)
+	require.Equal(t, live, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+}
+
+func TestReactivationAndEditKeepPublicContentOwner(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true}
+	old := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	archive, active := codec.StateArchived, codec.StateActive
+	submit(PrepareUpdateMeta(MetaUpdate{ID: old, State: &archive}))
+	replacement := in
+	replacement.Concept = "crossing"
+	live := submit(PrepareRemember(replacement, e.clock)).Result.(RememberResult).ID
+	check := func() {
+		t.Helper()
+		owner, err := domainPin(t, e.store, e.read).Memories().PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
+		require.NoError(t, err)
+		require.Equal(t, live, owner)
+		require.Equal(t, old, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+	}
+	submit(PrepareUpdateMeta(MetaUpdate{ID: old, State: &active}))
+	check()
+	submit(PrepareEditInput(live, 1, "harbor", in.Content))
+	check()
+	submit(PrepareEditInput(old, 1, in.Concept, "North pier"))
+	submit(PrepareEditInput(old, 2, in.Concept, in.Content))
+	check()
+}
+
+func TestCopiedContentOwner(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	epoch := int64(0)
+	in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true, ValidFromNs: &epoch}
+	copyRecord := func(title string, preferred [16]byte) [16]byte {
+		t.Helper()
+		record := in
+		record.Concept = title
+		meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}, ContentOwner: preferred}
+		return submit(PrepareRecord(record, meta, e.clock)).Result.(RememberResult).ID
+	}
+	check := func(want [16]byte) {
+		t.Helper()
+		owner, err := domainPin(t, e.store, e.read).Memories().PublicContentOwner(PublicContentKey(in.Content, epoch, true, 0, false), e.clock.NowUnixNano())
+		require.NoError(t, err)
+		require.Equal(t, want, owner)
+	}
+	omitted := in
+	omitted.ValidFromNs = nil
+	other := submit(PrepareRemember(omitted, e.clock)).Result.(RememberResult).ID
+	first := copyRecord(in.Concept, [16]byte{1})
+	check([16]byte{})
+	second := copyRecord("crossing", other)
+	check([16]byte{})
+	copyRecord("route", first)
+	check(first)
+	copyRecord("harbor", second)
+	check(first)
+	submit(PrepareHardDelete(first))
+	copyRecord("landing", first)
+	check([16]byte{})
+	copyRecord("dock", second)
+	check(second)
+}
+
+func TestRestoreKeepsUnindexedContentOwner(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	in := RememberInput{ID: [16]byte{9}, Concept: "ferry", Content: "Pier", DedupByContent: true}
+	old := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	submit(PrepareSoftDelete(old, nil))
+	meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}, ContentOwner: [16]byte{255}}
+	in.Concept = "crossing"
+	in.ID = [16]byte{3}
+	submit(PrepareRecord(in, meta, e.clock))
+	in.ID = [16]byte{8}
+	submit(PrepareRecord(in, meta, e.clock))
+	in.Concept = "boat"
+	in.ID = [16]byte{4}
+	stage, err := PrepareRecord(in, meta, e.clock)
+	require.NoError(t, err)
+	restore, err := PrepareRestore(old)
+	require.NoError(t, err)
+	submit(PrepareBatch(stage, restore))
+	m := domainPin(t, e.store, e.read).Memories()
+	got, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
+	require.NoError(t, err)
+	require.Equal(t, in.ID, got)
+}
+
+func TestEvolveKeepsPublicContentOwnerOnSameBody(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true}
+	old := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	e.clock.Advance(time.Hour)
+	now := e.clock.NowUnixNano()
+	in.Concept = "crossing"
+	in.CreatedAtNs = &now
+	in.ValidFromNs = &now
+	successor, err := PrepareRecord(in, RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: "evolve"}}, e.clock)
+	require.NoError(t, err)
+	link, err := PrepareAssociation(successor.id, old, codec.AssocEdge{RelType: codec.RelSupersedes, Weight: 1}, e.clock)
+	require.NoError(t, err)
+	stamp, err := PrepareStampValidUntil(old, &now, true)
+	require.NoError(t, err)
+	retire, err := PrepareSoftDelete(old, nil)
+	require.NoError(t, err)
+	submit(PrepareBatch(successor, link, stamp, retire))
+	m := domainPin(t, e.store, e.read).Memories()
+	owner, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), now)
+	require.NoError(t, err)
+	require.Equal(t, successor.id, owner)
+}

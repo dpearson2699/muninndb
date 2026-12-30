@@ -1,8 +1,6 @@
 package storage
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"math"
 	"slices"
@@ -254,153 +252,6 @@ func currentLineageHead(id [16]byte,
 	return head.State == codec.LineageStateClean && head.CanonicalHead == id, nil
 }
 
-func contentWindowHash(hash [32]byte, from int64, hasFrom bool, until int64, hasUntil bool) [32]byte {
-	if !hasFrom && !hasUntil {
-		return hash
-	}
-	var start, end []byte
-	if hasFrom {
-		start = binary.BigEndian.AppendUint64(nil, uint64(from))
-	}
-	if hasUntil {
-		end = binary.BigEndian.AppendUint64(nil, uint64(until))
-	}
-	return hashLengthDelimited(string(hash[:]), string(start), string(end))
-}
-
-func (r *scratchLineageReader) ownerWindow(h *codec.HeaderV2) ([32]byte, error) {
-	hasFrom, err := r.scratch.validity(r.scope).explicitStart(h, "")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return contentWindowHash(h.OwnerHash, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()), nil
-}
-
-func (r *scratchLineageReader) liveContentOwner(hash [32]byte, key []byte, nowNs int64) (*codec.HeaderV2, error) {
-	ptr, found, err := scratchRow(r.scratch, key, codec.DecodeOwnerPointer)
-	if err != nil || !found {
-		return nil, err
-	}
-	h, found, err := r.GetHeader(ptr.OwnerID)
-	if err != nil || !found || h.OwnerHash != hash || !EligibleContentOwner(h, nowNs) {
-		return nil, err
-	}
-	current, err := r.isCurrentHead(h.ID)
-	if err != nil || !current {
-		return nil, err
-	}
-	return h, nil
-}
-
-type contentOwnerSlot struct {
-	key, movePrimaryTo []byte
-	primary, match     *codec.HeaderV2
-}
-
-func (r *scratchLineageReader) contentOwnerSlot(hash, window [32]byte, nowNs int64) (contentOwnerSlot, error) {
-	key := prefix.ContentOwnerKey(r.scope, hash)
-	primary, err := r.liveContentOwner(hash, key, nowNs)
-	slot := contentOwnerSlot{key: key, primary: primary}
-	if err != nil {
-		return slot, err
-	}
-	if primary != nil {
-		current, err := r.ownerWindow(primary)
-		if err != nil {
-			return slot, err
-		}
-		if current == window {
-			slot.match = primary
-			return slot, nil
-		}
-		if window == hash {
-			slot.movePrimaryTo = prefix.ContentOwnerKey(r.scope, current)
-			return slot, nil
-		}
-	}
-	if window != hash {
-		qualified := prefix.ContentOwnerKey(r.scope, window)
-		slot.match, err = r.liveContentOwner(hash, qualified, nowNs)
-		if primary != nil || slot.match != nil {
-			slot.key = qualified
-		}
-	}
-	return slot, err
-}
-
-func (slot contentOwnerSlot) claim(w *cmdScratch, id [16]byte) error {
-	if slot.movePrimaryTo != nil {
-		if err := writeContentOwnerScratch(w, slot.movePrimaryTo, slot.primary.ID); err != nil {
-			return err
-		}
-	}
-	return writeContentOwnerScratch(w, slot.key, id)
-}
-
-func writeContentOwnerScratch(w *cmdScratch, key []byte, id [16]byte) error {
-	raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: id})
-	if err != nil {
-		return err
-	}
-	w.Set(key, raw)
-	return nil
-}
-
-func releaseContentOwnerScratch(w *cmdScratch, scope prefix.Scope, h *codec.HeaderV2) error {
-	if h.Ownership != codec.OwnershipContent {
-		return nil
-	}
-	reader := scratchLineageReader{scratch: w, scope: scope}
-	window, err := reader.ownerWindow(h)
-	if err != nil {
-		return err
-	}
-	deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, h.OwnerHash), h.ID)
-	if window != h.OwnerHash {
-		deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, window), h.ID)
-	}
-	return nil
-}
-
-type contentClaim uint8
-
-const (
-	claimOnRestore contentClaim = iota
-	claimOnEdit
-)
-
-func claimContentOwnerScratch(scratch *cmdScratch, scope prefix.Scope, h *codec.HeaderV2, nowNs int64, claim contentClaim) error {
-	eligible := EligibleContentOwner(h, nowNs)
-	if !eligible {
-		if claim != claimOnEdit {
-			return nil
-		}
-		restored := *h
-		restored.ClearValidUntil()
-		h = &restored
-	}
-	reader := scratchLineageReader{scratch: scratch, scope: scope}
-	window, err := reader.ownerWindow(h)
-	if err != nil {
-		return err
-	}
-	slot, err := reader.contentOwnerSlot(h.OwnerHash, window, nowNs)
-	if err != nil {
-		return err
-	}
-	if claim == claimOnEdit && slot.match != nil {
-		return ErrConflict
-	}
-	if slot.match != nil || !eligible {
-		return nil
-	}
-	current, err := reader.isCurrentHead(h.ID)
-	if err != nil || !current {
-		return err
-	}
-	return slot.claim(scratch, h.ID)
-}
-
 func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope prefix.Scope, cmd *PreparedRemember, nowNs int64) (RememberResult, error) {
 	if cmd.editRev != 0 {
 		return s.editInput(scratch, scope, cmd, nowNs)
@@ -499,6 +350,8 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	}
 
 	var slot contentOwnerSlot
+	var window [32]byte
+	reader := scratchLineageReader{scratch: scratch, scope: scope}
 	var event string
 	if cmd.initial != nil {
 		event = cmd.initial.Provenance.Event
@@ -506,12 +359,11 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	copying := isCopy(event)
 	evolving := event == "evolve"
 	historical := cmd.initial != nil && (cmd.initial.Superseded || cmd.initial.State.IsRetired())
+	explicit := cmd.hasValidFrom && !implicitStart(event, cmd.hasCreatedAt && cmd.validFromNs == cmd.createdAtNs)
 	if cmd.dedupByContent && (!copying || !historical) {
-		explicit := cmd.hasValidFrom && !implicitStart(event, cmd.hasCreatedAt && cmd.validFromNs == cmd.createdAtNs)
-		window := contentWindowHash(cmd.contentHash, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
-		reader := scratchLineageReader{scratch: scratch, scope: scope}
+		window = contentWindowHash(cmd.contentHash, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
 		var err error
-		slot, err = reader.contentOwnerSlot(cmd.contentHash, window, nowNs)
+		slot, err = resolveContentOwner(&reader, cmd.contentHash, window, nowNs)
 		if err != nil {
 			return RememberResult{}, err
 		}
@@ -676,6 +528,16 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 				continue
 			}
 			if cmd.initial != nil {
+				pred, found, err := lr.GetHeader(a.TargetID)
+				if err != nil {
+					return RememberResult{}, err
+				}
+				if !found {
+					return RememberResult{}, ErrDanglingEndpoint
+				}
+				if err := changeContentOwner(scratch, scope, pred, nil, nowNs, nil); err != nil {
+					return RememberResult{}, err
+				}
 				normalAssocs = append(normalAssocs, a)
 				continue
 			}
@@ -708,8 +570,24 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		return RememberResult{}, err
 	}
 
-	if !historical && EligibleContentOwner(hdr, nowNs) && (slot.match == nil || evolving) {
-		if err := slot.claim(scratch, hdr.ID); err != nil {
+	if !historical && EligibleContentOwner(hdr, nowNs) {
+		if len(supersedeAssocs) > 0 && (slot.primary != nil || slot.match != nil) {
+			slot, err = resolveContentOwner(&reader, cmd.contentHash, window, nowNs)
+			if err != nil {
+				return RememberResult{}, err
+			}
+		}
+		if slot.match == nil || evolving {
+			if err := slot.claim(scratch, hdr.ID); err != nil {
+				return RememberResult{}, err
+			}
+		}
+		var hint [16]byte
+		if copying {
+			hint = cmd.initial.ContentOwner
+		}
+		key := PublicContentKey(cmd.content, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
+		if err := reader.claimPublic(key, hdr.ID, hint, nowNs); err != nil {
 			return RememberResult{}, err
 		}
 	}
@@ -1049,11 +927,9 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 	}
 	if cmd.hasNotTrueSince {
 		wasEligible := eligibleForFTS(hdr)
-		if err := releaseContentOwnerScratch(scratch, scope, hdr); err != nil {
-			return SoftDeleteResult{}, err
-		}
+		previous := *hdr
 		hdr.SetValidUntil(cmd.notTrueSince)
-		if err := claimContentOwnerScratch(scratch, scope, hdr, nowNs, claimOnRestore); err != nil {
+		if err := changeContentOwner(scratch, scope, &previous, hdr, nowNs, nil); err != nil {
 			return SoftDeleteResult{}, err
 		}
 		if err := reconcileFTSScratch(scratch, scope, hdr, wasEligible); err != nil {
@@ -1081,6 +957,9 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 }
 
 func softDeleteHeader(scratch *cmdScratch, scope prefix.Scope, hdr *codec.HeaderV2, nowNs int64) (SoftDeleteResult, error) {
+	if err := changeContentOwner(scratch, scope, hdr, nil, nowNs, nil); err != nil {
+		return SoftDeleteResult{}, err
+	}
 	wasRetired := hdr.State.IsRetired()
 	oldState := hdr.State
 	hdr.State = codec.StateSoftDeleted
@@ -1142,15 +1021,11 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 	}
 	wasEligible := eligibleForFTS(hdr)
 	oldState := hdr.State
+	previous := *hdr
 	restoreState := oldState == codec.StateSoftDeleted || oldState == codec.StateArchived && !hdr.HasValidUntil()
 	if restoreState {
 		hdr.State = codec.StateActive
 		hdr.ClearDeletedAt()
-	}
-	if hdr.HasValidUntil() {
-		if err := releaseContentOwnerScratch(scratch, scope, hdr); err != nil {
-			return RestoreResult{}, err
-		}
 	}
 	hdr.ClearValidUntil()
 	hdr.RecordRev++
@@ -1184,7 +1059,7 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 	if err := syncLineagePathHeaderScratch(scratch, scope, hdr); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := claimContentOwnerScratch(scratch, scope, hdr, nowNs, claimOnRestore); err != nil {
+	if err := changeContentOwner(scratch, scope, &previous, hdr, nowNs, nil); err != nil {
 		return RestoreResult{}, err
 	}
 
@@ -1229,6 +1104,14 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return HardDeleteResult{}, err
 	}
 
+	if err := changeContentOwner(scratch, scope, hdr, nil, nowNs, nil); err != nil {
+		return HardDeleteResult{}, err
+	}
+	if hdr.HasOwnerHash && hdr.Ownership == codec.OwnershipUpsert {
+		if err := deleteOwnerIfMatchesScratch(scratch, prefix.UpsertOwnerKey(scope, hdr.OwnerHash), hdr.ID); err != nil {
+			return HardDeleteResult{}, err
+		}
+	}
 	scratch.Delete(prefix.HeaderV2Key(scope, hdr.ID))
 	if err := updateSpaceObligation(scratch, scope, hdr.ID); err != nil {
 		return HardDeleteResult{}, err
@@ -1242,17 +1125,6 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return HardDeleteResult{}, err
 	}
 	scratch.Set(prefix.HardDeleteFenceKey(scope, hdr.ID), fenceEnc)
-
-	if hdr.HasOwnerHash {
-		switch hdr.Ownership {
-		case codec.OwnershipContent:
-			if err := releaseContentOwnerScratch(scratch, scope, hdr); err != nil {
-				return HardDeleteResult{}, err
-			}
-		case codec.OwnershipUpsert:
-			deleteOwnerIfMatchesScratch(scratch, prefix.UpsertOwnerKey(scope, hdr.OwnerHash), hdr.ID)
-		}
-	}
 
 	scratch.Delete(prefix.StateIdxKey(scope, byte(hdr.State), hdr.ID))
 	if hdr.HasCreatedAt() {
@@ -1534,9 +1406,11 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 }
 
 func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedLink, nowNs int64) (LinkResult, error) {
-	if _, found, err := readHeaderScratch(scratch, scope, cmd.sourceID); err != nil {
+	source, found, err := readHeaderScratch(scratch, scope, cmd.sourceID)
+	if err != nil {
 		return LinkResult{}, err
-	} else if !found {
+	}
+	if !found {
 		return LinkResult{}, ErrDanglingEndpoint
 	}
 	if _, found, err := readHeaderScratch(scratch, scope, cmd.targetID); err != nil {
@@ -1581,6 +1455,18 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		if !plan.NoOp {
 			if err := applyLineagePlanScratch(scratch, scope, &stats, plan, nowNs); err != nil {
 				return LinkResult{}, err
+			}
+			if cmd.effectiveAtNs != nil && EligibleContentOwner(source, nowNs) {
+				source.LineageID = plan.LineageID
+				key, ok, err := storedPublicKey(lr, source)
+				if err != nil {
+					return LinkResult{}, err
+				}
+				if ok {
+					if err := lr.claimPublic(key, source.ID, [16]byte{}, nowNs); err != nil {
+						return LinkResult{}, err
+					}
+				}
 			}
 			if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
 				return LinkResult{}, err
@@ -2272,6 +2158,10 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		scratch.Delete(prefix.LineageConflictKey(scope, *plan.DeleteConflict))
 	}
 
+	superseded := make(map[[16]byte]bool, len(plan.PutDecls))
+	for _, d := range plan.PutDecls {
+		superseded[d.PredID] = true
+	}
 	for _, patch := range plan.HeaderPatches {
 		hdr, found, err := readHeaderScratch(scratch, scope, patch.ID)
 		if err != nil {
@@ -2283,10 +2173,13 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		wasRetired := hdr.State.IsRetired()
 		oldState := hdr.State
 		wasEligible := eligibleForFTS(hdr)
-		if patch.StampValidUntil && (!hdr.HasValidUntil() || patch.ValidUntilNs < hdr.ValidUntilNs) {
-			if err := releaseContentOwnerScratch(scratch, scope, hdr); err != nil {
+		stamp := patch.StampValidUntil && (!hdr.HasValidUntil() || patch.ValidUntilNs < hdr.ValidUntilNs)
+		if stamp || patch.SoftDelete || superseded[patch.ID] {
+			if err := changeContentOwner(scratch, scope, hdr, nil, nowNs, nil); err != nil {
 				return err
 			}
+		}
+		if stamp {
 			hdr.SetValidUntil(patch.ValidUntilNs)
 		}
 		if patch.SetLineageID {
@@ -2591,7 +2484,12 @@ func writeAssocScratch(scratch *cmdScratch, scope prefix.Scope, src, dst [16]byt
 	}
 	scratch.Set(authKey, enc)
 	scratch.Set(prefix.AssocFwdSortedKey(scope, src, edge.Weight, uint16(edge.RelType), dst), enc)
-	scratch.Set(prefix.AssocRevSortedKey(scope, dst, edge.Weight, uint16(edge.RelType), src), enc)
+	rev := prefix.AssocRevSortedKey(scope, dst, edge.Weight, uint16(edge.RelType), src)
+	if edge.RelType == codec.RelSupersedes {
+		scratch.setGrouped(prefix.AssocRevSortedPrefix(scope, dst), rev, enc)
+	} else {
+		scratch.Set(rev, enc)
+	}
 	return nil
 }
 
@@ -3146,18 +3044,12 @@ func removeVectorsForHardDeleteScratch(scratch *cmdScratch, scope prefix.Scope, 
 	return nil
 }
 
-func deleteOwnerIfMatchesScratch(scratch *cmdScratch, key []byte, id [16]byte) {
-	raw, found, err := scratch.Get(key)
-	if err != nil || !found {
-		return
-	}
-	ptr, err := codec.DecodeOwnerPointer(raw)
-	if err != nil {
-		return
-	}
-	if bytes.Equal(ptr.OwnerID[:], id[:]) {
+func deleteOwnerIfMatchesScratch(scratch *cmdScratch, key []byte, id [16]byte) error {
+	ptr, found, err := scratchRow(scratch, key, codec.DecodeOwnerPointer)
+	if err == nil && found && ptr.OwnerID == id {
 		scratch.Delete(key)
 	}
+	return err
 }
 
 func defaultFloat32(v, fallback float32) float32 {

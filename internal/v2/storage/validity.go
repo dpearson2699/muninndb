@@ -2,7 +2,6 @@ package storage
 
 import (
 	"errors"
-	"strings"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -45,8 +44,8 @@ func (r validityReader) origin(id [16]byte) ([]byte, codec.ProvenanceRecord, err
 		return row, isCopy(row.Event) || row.Event == "create" || row.Event == "evolve", err
 	}
 	if r.staged != nil {
-		for key, raw := range r.staged.sets {
-			if strings.HasPrefix(key, string(lo)) {
+		for _, key := range r.staged.groupedKeys[string(lo)] {
+			if raw, exists := r.staged.sets[key]; exists {
 				if row, found, err := match([]byte(key), raw); err != nil || found {
 					return []byte(key), row, err
 				}
@@ -74,7 +73,7 @@ func (r validityReader) importedOmittedStart(h *codec.HeaderV2, content string) 
 	if r.imported == nil || h.Ownership != codec.OwnershipContent || !h.HasValidFrom() || !h.HasCreatedAt() || h.ValidFromNs != h.CreatedAtNs {
 		return false, nil
 	}
-	if r.staged != nil {
+	if r.staged != nil && content == "" {
 		body, found, err := scratchRow(r.staged, prefix.BodyV2Key(r.scope, h.ID), codec.DecodeBodyV2)
 		if err != nil || !found {
 			return false, err

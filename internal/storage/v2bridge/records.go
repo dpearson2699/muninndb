@@ -237,66 +237,136 @@ func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, match storage.Con
 	return rows[match], err
 }
 
-func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storage.ContentMatch, now time.Time) (map[storage.ContentMatch]*storage.Engram, error) {
-	pending := make(map[storage.ContentMatch]bool, len(matches))
-	bodies := make(map[string]bool, len(matches))
-	for _, match := range matches {
-		pending[match] = true
-		bodies[match.Content] = true
+func matchKey(content string, from, until time.Time) [32]byte {
+	var start, end int64
+	if !from.IsZero() {
+		start = from.UnixNano()
 	}
-	found := make(map[storage.ContentMatch]*storage.Engram)
+	if !until.IsZero() {
+		end = until.UnixNano()
+	}
+	return v2.PublicContentKey(content, start, !from.IsZero(), end, !until.IsZero())
+}
+
+func contentKey(e *storage.Engram, implicitStart bool) [32]byte {
+	from := e.ValidFrom
+	if implicitStart {
+		from = time.Time{}
+	}
+	return matchKey(e.Content, from, e.ValidUntil)
+}
+
+func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storage.ContentMatch, now time.Time) (map[storage.ContentMatch]*storage.Engram, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
-	err = v.Memories().ScanBodies(func(k [16]byte, body string) (bool, error) {
+	keys := make(map[storage.ContentMatch][32]byte, len(matches))
+	wanted := make(map[[32]byte]string, len(matches))
+	for _, match := range matches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := matchKey(match.Content, match.ValidFrom, match.ValidUntil)
+		keys[match] = key
+		wanted[key] = match.Content
+	}
+	owners, err := contentOwners(ctx, v, now.UnixNano(), wanted)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[storage.ContentMatch]*storage.Engram, len(owners))
+	for match, key := range keys {
+		if owner, ok := owners[key]; ok {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			found[match], err = readEngram(v, owner)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return found, nil
+}
+
+func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string) (map[[32]byte]id, error) {
+	memories := v.Memories()
+	owners := make(map[[32]byte]id, len(wanted))
+	bodies := make(map[string]bool)
+	for key, body := range wanted {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		owner, err := memories.PublicContentOwner(key, nowNs)
+		if err != nil {
+			return nil, err
+		}
+		if owner == (id{}) {
+			bodies[body] = true
+		} else {
+			owners[key] = owner
+		}
+	}
+	if wanted != nil && len(bodies) == 0 {
+		return owners, nil
+	}
+	fallback := make(map[[32]byte]id)
+	err := memories.ScanBodies(func(k [16]byte, body string) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if !bodies[body] {
+		if wanted != nil && !bodies[body] {
 			return false, nil
 		}
-		h, ok, err := v.Memories().GetHeader(k)
+		h, ok, err := memories.GetHeader(k)
+		if err != nil || !ok || !v2.EligibleContentOwner(h, nowNs) {
+			return false, err
+		}
+		from, hasFrom, err := memories.ContentValidFrom(h, body)
 		if err != nil {
 			return false, err
 		}
-		if !ok || !v2.EligibleContentOwner(h, now.UnixNano()) {
+		key := v2.PublicContentKey(body, from, hasFrom, h.ValidUntilNs, h.HasValidUntil())
+		if _, ok := owners[key]; ok {
 			return false, nil
 		}
-		from, hasFrom, err := v.Memories().ContentValidFrom(h, body)
-		if err != nil {
-			return false, err
-		}
-		match := storage.ContentMatch{
-			Content:    body,
-			ValidFrom:  timestamp(from, hasFrom),
-			ValidUntil: timestamp(h.ValidUntilNs, h.HasValidUntil()),
-		}
-		if !pending[match] {
+		if wanted == nil {
+			owner, err := memories.PublicContentOwner(key, nowNs)
+			if err != nil {
+				return false, err
+			}
+			if owner != (id{}) {
+				owners[key] = owner
+				return false, nil
+			}
+		} else if _, requested := wanted[key]; !requested {
 			return false, nil
 		}
 		current, err := v2.IsCurrentHead(v, k)
 		if err != nil || !current {
 			return false, err
 		}
-		owner, err := v.Memories().OwnsContentWindow(h, from, hasFrom)
+		owner, err := memories.OwnsContentWindow(h, from, hasFrom, nowNs)
 		if err != nil {
 			return false, err
 		}
 		if owner {
-			delete(pending, match)
-		} else if found[match] != nil {
-			return false, nil
+			owners[key] = k
+			return wanted != nil && len(owners) == len(wanted), nil
 		}
-		e, err := readEngram(v, k)
-		if err != nil {
-			return false, err
+		if _, found := fallback[key]; !found {
+			fallback[key] = k
 		}
-		found[match] = e
-		return len(pending) == 0, nil
+		return false, nil
 	})
-	return found, err
+	for key, k := range fallback {
+		if _, ok := owners[key]; !ok {
+			owners[key] = k
+		}
+	}
+	return owners, err
 }
 
 func (s *Store) CheckIdempotency(ctx context.Context, op string) (*storage.IdempotencyReceipt, error) {
