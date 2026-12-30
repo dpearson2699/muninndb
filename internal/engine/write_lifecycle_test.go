@@ -7,6 +7,7 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,6 +66,34 @@ func TestContentWriteRequiresLiveHead(t *testing.T) {
 			require.Equal(t, before, h.engram(old).AccessCount)
 		})
 	}
+}
+
+func TestUpsertSupersedesDisqualifiesConsolidationSurvivorAndContentMatch(t *testing.T) {
+	eng, store, done := testEnvWithBackend(t, v2test.Publisher{Store: v2test.New(t)})
+	defer done()
+	h := &versionHeadHarness{eng: eng, t: t, ctx: t.Context(), ws: store.ResolveVaultPrefix("default")}
+	old := h.write(wheelConcept, wheelOld)
+	other := h.write(glazeConcept, glazeOld)
+	inputs := []string{old, other}
+	var successor string
+	ctx := v2test.BeforeBatch(h.ctx, func() {
+		req := supersedingReq(viaRelationships, wheelConcept, wheelNew, old)
+		req.UpsertMode, req.IdempotentID = true, "studio-handbook/wheels"
+		row, err := eng.Write(h.ctx, req)
+		require.NoError(t, err)
+		successor = row.ID
+	})
+	result, err := eng.Consolidate(ctx, "default", inputs, wheelOld)
+	require.ErrorIs(t, err, storage.ErrConflict)
+	require.Nil(t, result)
+	require.Empty(t, h.successors(other))
+
+	result, err = eng.Consolidate(h.ctx, "default", inputs, "Studio maintenance schedule.")
+	require.NoError(t, err)
+	require.Equal(t, []string{other}, result.Archived)
+	require.Len(t, result.Warnings, 1)
+	require.Equal(t, []string{successor}, h.successors(old))
+	require.NotEqual(t, old, h.write(wheelConcept, wheelOld))
 }
 
 func TestContentWritePreservesValidityWindows(t *testing.T) {
