@@ -2,10 +2,44 @@ package storage
 
 import (
 	"testing"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/stretchr/testify/require"
 )
+
+func TestContentOwnerPerWindow(t *testing.T) {
+	for _, order := range []string{"open first", "bounded first"} {
+		t.Run(order, func(t *testing.T) {
+			e := newTestEnv(t)
+			submit := domainSubmit(t, e.store, e.full)
+			open := RememberInput{Concept: "ferry", Content: "Pier one", DedupByContent: true}
+			from := e.clock.NowUnixNano()
+			until := from + int64(time.Hour)
+			bounded := open
+			bounded.ValidUntilNs = &until
+			both := bounded
+			both.ValidFromNs = &from
+			windows := []RememberInput{open, bounded, both}
+			if order == "bounded first" {
+				windows = []RememberInput{bounded, both, open}
+			}
+			var ids [][16]byte
+			for _, in := range windows {
+				id := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+				require.NotContains(t, ids, id)
+				ids = append(ids, id)
+			}
+			for i, in := range windows {
+				require.Equal(t, ids[i], submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+				meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: "copy"}}
+				copied := submit(PrepareRecord(in, meta, e.clock)).Result.(RememberResult).ID
+				require.NotContains(t, ids, copied)
+				require.Equal(t, ids[i], submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+			}
+		})
+	}
+}
 
 func TestHistoricalContentOwner(t *testing.T) {
 	for _, tc := range []struct {
@@ -28,6 +62,8 @@ func TestHistoricalContentOwner(t *testing.T) {
 			old.ID = [16]byte{1}
 			if tc.expired {
 				expired := e.clock.NowUnixNano() - 1
+				created := expired - int64(time.Hour)
+				old.CreatedAtNs = &created
 				old.ValidUntilNs = &expired
 			}
 			meta := RecordMetadata{State: tc.state, Superseded: tc.superseded, Provenance: codec.ProvenanceRecord{Event: tc.event}}
@@ -46,6 +82,17 @@ func TestHistoricalContentOwner(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreSupersededContentOwner(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	in := RememberInput{Concept: "ferry", Content: "Pier one", DedupByContent: true}
+	id := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	e.clock.Advance(time.Hour)
+	submit(PrepareEvolve(EvolveInput{TargetID: id, NewContent: "Pier two"}, e.clock))
+	submit(PrepareRestore(id))
+	require.NotEqual(t, id, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
 }
 
 func TestRestoreContentOwner(t *testing.T) {
@@ -78,12 +125,15 @@ func TestRestoreContentOwner(t *testing.T) {
 func TestReopenContentOwner(t *testing.T) {
 	e := newTestEnv(t)
 	submit := domainSubmit(t, e.store, e.full)
-	expired := e.clock.NowUnixNano()
 	in := RememberInput{Concept: "ferry", Content: "Pier one", DedupByContent: true}
 	first := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+	e.clock.Advance(time.Hour)
+	expired := e.clock.NowUnixNano()
 	submit(PrepareStampValidUntil(first, &expired, false))
 	second := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
 	require.NotEqual(t, first, second)
+	e.clock.Advance(time.Hour)
+	expired = e.clock.NowUnixNano()
 	submit(PrepareStampValidUntil(second, &expired, false))
 	submit(PrepareStampValidUntil(first, nil, false))
 	require.Equal(t, first, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
@@ -112,12 +162,16 @@ func TestEditContentOwner(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.store.Submit(t.Context(), e.full, edit)
 	require.ErrorIs(t, err, ErrConflict)
+	e.clock.Advance(time.Hour)
 	expired := e.clock.NowUnixNano()
 	submit(PrepareStampValidUntil(second, &expired, false))
 	_, err = e.store.Submit(t.Context(), e.full, edit)
 	require.ErrorIs(t, err, ErrConflict)
 	submit(PrepareRestore(second))
+	e.clock.Advance(time.Hour)
+	expired = e.clock.NowUnixNano()
 	submit(PrepareStampValidUntil(first, &expired, false))
 	submit(edit, nil)
 	require.Equal(t, second, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+	require.NotEqual(t, second, submit(PrepareRemember(other, e.clock)).Result.(RememberResult).ID)
 }

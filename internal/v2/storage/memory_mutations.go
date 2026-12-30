@@ -44,7 +44,7 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 			return nil, ErrNotFound
 		}
 		eligible := eligibleForFTS(h)
-		wasExpired := h.IsExpired(now)
+		previous := *h
 		if u.until == nil {
 			if u.onlyIfOpen || !h.HasValidUntil() {
 				return false, nil
@@ -66,10 +66,11 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 		if err := writeHeaderScratch(w, s, h); err != nil {
 			return nil, err
 		}
-		if wasExpired {
-			if err := claimContentOwnerScratch(w, s, h, now, claimOnRestore); err != nil {
-				return nil, err
-			}
+		if err := releaseContentOwnerScratch(w, s, &previous); err != nil {
+			return nil, err
+		}
+		if err := claimContentOwnerScratch(w, s, h, now, claimOnRestore); err != nil {
+			return nil, err
 		}
 		return true, appendProvenance(w, s, u.id, codec.ProvenanceRecord{Event: "stamp-valid-until", RecordedAtNs: now, LineageID: h.LineageID})
 	}), nil
@@ -337,7 +338,9 @@ func (s *Store) editInput(w *cmdScratch, scope prefix.Scope, cmd *PreparedRememb
 		return result, ErrConflict
 	}
 	if h.Ownership == codec.OwnershipContent {
-		deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, h.OwnerHash), h.ID)
+		if err := releaseContentOwnerScratch(w, scope, h); err != nil {
+			return result, err
+		}
 		h.OwnerHash = cmd.contentHash
 		if err := claimContentOwnerScratch(w, scope, h, now, claimOnEdit); err != nil {
 			return result, err
