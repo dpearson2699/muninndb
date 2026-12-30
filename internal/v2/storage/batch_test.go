@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"crypto/sha256"
 	"errors"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/lineage"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/stretchr/testify/require"
 )
@@ -73,11 +75,49 @@ func TestBatchSupersededContentOwner(t *testing.T) {
 	require.NoError(t, err)
 	repeat, err := PrepareRemember(in, e.clock)
 	require.NoError(t, err)
+	rival, err := PrepareEvolve(EvolveInput{TargetID: original, NewContent: "Workshop outside"}, e.clock)
+	require.NoError(t, err)
+	batch, err := PrepareBatch(update, repeat, rival)
+	require.NoError(t, err)
+	_, err = e.store.Submit(t.Context(), e.full, batch)
+	require.ErrorIs(t, err, lineage.ErrEvolveTargetSuperseded)
+	view := domainPin(t, e.store, e.read)
+	stats, err := view.Stats()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, stats.Total)
+	edges, err := view.Relations().GetReverse(original, 0)
+	require.NoError(t, err)
+	require.Empty(t, edges)
+	require.Equal(t, original, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
 	result := submit(PrepareBatch(update, repeat)).Result.([]any)
 	require.NotEqual(t, original, result[1].(RememberResult).ID)
 	current, err := IsCurrentHead(domainPin(t, e.store, e.read), original)
 	require.NoError(t, err)
 	require.False(t, current)
+}
+
+func TestKeyedCreateCannotReplaceAConcurrentWinner(t *testing.T) {
+	e := newTestEnv(t)
+	submit := domainSubmit(t, e.store, e.full)
+	original := submit(PrepareRemember(RememberInput{Concept: "ferry", Content: "Pier one"}, e.clock)).Result.(RememberResult).ID
+	in := RememberInput{
+		Concept: "ferry", Content: "Pier two", UpsertKey: "handbook/ferry",
+		Associations: []InlineAssocInput{{TargetID: original, RelType: codec.RelSupersedes, Weight: 1}},
+	}
+	meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: "create"}}
+	pending, err := PrepareRecord(in, meta, e.clock)
+	require.NoError(t, err)
+	in.Content = "Pier three"
+	winner := submit(PrepareRecord(in, meta, e.clock)).Result.(RememberResult).ID
+	_, err = e.store.Submit(t.Context(), e.full, pending)
+	require.ErrorIs(t, err, ErrConflict)
+	view := domainPin(t, e.store, e.read)
+	owner, err := view.LookupUpsertKey(sha256.Sum256([]byte(in.UpsertKey)))
+	require.NoError(t, err)
+	require.Equal(t, winner, owner)
+	stats, err := view.Stats()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, stats.Total)
 }
 
 func TestSupersessionImportRequiresClock(t *testing.T) {

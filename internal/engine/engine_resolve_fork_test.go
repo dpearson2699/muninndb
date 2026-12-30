@@ -14,7 +14,9 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
@@ -132,12 +134,49 @@ func TestResolveForkRequiresFullModeAndExactConsent(t *testing.T) {
 	}
 }
 
+func legacySuccessor(t *testing.T, store storage.EngineStore, target storage.ULID, concept, content string) string {
+	t.Helper()
+	ws := store.ResolveVaultPrefix("default")
+	e := &storage.Engram{Concept: concept, Content: content, Associations: []storage.Association{{TargetID: target, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1}}}
+	batch := store.NewBatch()
+	defer batch.Discard()
+	if err := batch.WriteEngram(t.Context(), ws, e); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.SupersedeEngram(t.Context(), ws, target, e.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return e.ID.String()
+}
+
+func importRival(t *testing.T, store *v2bridge.Store, target storage.ULID, concept, content string) {
+	t.Helper()
+	ws := store.ResolveVaultPrefix("default")
+	rival, err := store.WriteEngram(t.Context(), ws, &storage.Engram{Concept: concept, Content: content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge, err := v2.PrepareImportAssociation(v2.AssocRecord{
+		SourceID: rival, TargetID: target, Edge: codec.AssocEdge{RelType: codec.RelSupersedes, Weight: 1, PeakWeight: 1, Confidence: 1},
+	}, policy.NewManualClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Submit(t.Context(), ws, edge); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
 	root, head := seedRetentionChain(h)
 	middle := head
-	for i := 1; i < 100; i++ {
+	head = legacySuccessor(t, h.eng.store, h.mustParse(middle), "retention policy", "Cold storage revision 1")
+	for i := 2; i < 100; i++ {
 		head = h.evolve(head, "retention policy", "Cold storage revision "+strconv.Itoa(i))
 	}
 
@@ -163,10 +202,7 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockHidden {
 		t.Fatalf("leased head: %+v", walk)
 	}
-	dst := h.mustParse(middle)
-	if _, err := h.eng.store.WriteEngram(h.ctx, h.ws, &storage.Engram{Concept: "orchard", Content: "Spare tools hang by the door.", Associations: []storage.Association{{TargetID: dst, RelType: storage.RelSupersedes, Weight: .9}}}); err != nil {
-		t.Fatal(err)
-	}
+	importRival(t, h.eng.store.(*v2bridge.Store), h.mustParse(middle), "orchard", "Spare tools hang by the door.")
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockAmbiguous {
 		t.Fatalf("late fork: %+v", walk)
 	}

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"crypto/sha256"
 	"testing"
 	"time"
 
@@ -94,6 +95,130 @@ func TestUpsertSupersedesDisqualifiesConsolidationSurvivorAndContentMatch(t *tes
 	require.Len(t, result.Warnings, 1)
 	require.Equal(t, []string{successor}, h.successors(old))
 	require.NotEqual(t, old, h.write(wheelConcept, wheelOld))
+}
+
+func TestUpsertCannotForkConsolidatedSource(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	old := h.write("retention policy", "Telemetry rows older than ninety days are purged nightly by the vacuum sweeper.")
+	other := h.write("schedule", "A weekend report covers load shedding.")
+	result, err := h.eng.Consolidate(h.ctx, "default", []string{old, other}, "Aged instrumentation records are compacted into cold shards each quarter. Reports run on Saturday.")
+	require.NoError(t, err)
+	summary := []string{result.MergedID.String()}
+	recall := func() []string {
+		return ids(h.recall(retentionQuery, func(req *mbp.ActivateRequest) { req.ReadOnly = true }))
+	}
+	require.Equal(t, summary, recall())
+	before := h.countEngrams()
+	for _, field := range bothSupersedesFields {
+		req := supersedingReq(field, "lunch", "Fresh fruit is served on the terrace.", old)
+		req.UpsertMode, req.IdempotentID = true, "daily-report"
+		row, err := h.eng.Write(h.ctx, req)
+		require.ErrorIs(t, err, ErrEvolveTargetSuperseded)
+		require.Nil(t, row)
+		rows, errs := h.eng.WriteBatch(h.ctx, []*mbp.WriteRequest{req})
+		require.ErrorIs(t, errs[0], ErrEvolveTargetSuperseded)
+		require.Nil(t, rows[0])
+		owner, err := h.eng.store.GetUpsertKey(h.ctx, h.ws, sha256.Sum256([]byte(req.IdempotentID)))
+		require.NoError(t, err)
+		require.Zero(t, owner)
+		require.Equal(t, before, h.countEngrams())
+		require.Equal(t, summary, h.successors(old))
+		require.Equal(t, summary, recall())
+	}
+}
+
+func TestUpsertRecreationSkipsOnlyItsOwnSupersession(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	old := h.write(wheelConcept, wheelOld)
+	other := h.write(glazeConcept, glazeOld)
+	rival := h.write(glazeConcept, glazeNew)
+	h.linkSupersedes(rival, other)
+	req := supersedingReq(viaAssociations, wheelConcept, wheelNew, old)
+	req.UpsertMode, req.IdempotentID = true, "studio-handbook/wheels"
+	first, err := h.eng.Write(h.ctx, req)
+	require.NoError(t, err)
+	h.linkSupersedes(first.ID, old)
+	h.linkSupersedes(first.ID, old)
+	req.Content = "Check wheel bearings every month."
+	moved, err := h.eng.Write(h.ctx, req)
+	require.NoError(t, err)
+	h.evolve(moved.ID, wheelConcept, "Check wheel bearings every week.")
+	owner := func() storage.ULID {
+		id, err := h.eng.store.GetUpsertKey(h.ctx, h.ws, sha256.Sum256([]byte(req.IdempotentID)))
+		require.NoError(t, err)
+		return id
+	}
+	req.Relationships = []mbp.InlineRelationship{{TargetID: other, Relation: "supersedes", Weight: 1}}
+	before := h.countEngrams()
+	_, err = h.eng.Write(h.ctx, req)
+	require.ErrorIs(t, err, ErrEvolveTargetSuperseded)
+	require.Equal(t, h.mustParse(moved.ID), owner())
+	require.Equal(t, before, h.countEngrams())
+	require.Equal(t, []string{rival}, h.successors(other))
+	req.Relationships[0].Relation = "supports"
+	created, err := h.eng.Write(h.ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "upsert-created", created.Hint)
+	pinned := owner()
+	require.Equal(t, h.mustParse(created.ID), pinned)
+	require.Equal(t, []string{first.ID}, h.successors(old))
+	edges, err := h.eng.store.GetAssociations(h.ctx, h.ws, []storage.ULID{pinned}, 0)
+	require.NoError(t, err)
+	require.Len(t, edges[pinned], 1)
+	require.Equal(t, storage.RelSupports, edges[pinned][0].RelType)
+	require.Equal(t, h.mustParse(other), edges[pinned][0].TargetID)
+}
+
+func TestUpsertRecreationCannotReplaceRestoredOwner(t *testing.T) {
+	eng, store, done := testEnvWithBackend(t, v2test.Publisher{Store: v2test.New(t)})
+	defer done()
+	h := &versionHeadHarness{eng: eng, t: t, ctx: t.Context(), ws: store.ResolveVaultPrefix("default")}
+	old := h.write(wheelConcept, wheelOld)
+	req := supersedingReq(viaRelationships, wheelConcept, wheelNew, old)
+	req.UpsertMode, req.IdempotentID = true, "studio-handbook/wheels"
+	original, err := eng.Write(h.ctx, req)
+	require.NoError(t, err)
+	h.softDelete(original.ID)
+	ctx := v2test.BeforeBatch(h.ctx, func() {
+		_, err := eng.Restore(h.ctx, "default", original.ID)
+		require.NoError(t, err)
+	})
+	_, err = eng.Write(ctx, req)
+	require.ErrorIs(t, err, storage.ErrConflict)
+	require.Equal(t, 2, h.countEngrams())
+	require.Equal(t, []string{original.ID}, h.successors(old))
+	retry, err := eng.Write(h.ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, original.ID, retry.ID)
+	require.Equal(t, "upsert-identical", retry.Hint)
+}
+
+func TestBareSupersessionWinsBeforeInlineCommit(t *testing.T) {
+	eng, store, done := testEnvWithBackend(t, v2test.Publisher{Store: v2test.New(t)})
+	defer done()
+	h := &versionHeadHarness{eng: eng, t: t, ctx: t.Context(), ws: store.ResolveVaultPrefix("default")}
+	old := h.write(wheelConcept, wheelOld)
+	other := h.write(glazeConcept, glazeOld)
+	var winner storage.ULID
+	ctx := v2test.BeforeBatch(h.ctx, func() {
+		var err error
+		winner, err = store.WriteEngram(h.ctx, h.ws, &storage.Engram{
+			Concept: wheelConcept, Content: wheelNew,
+			Associations: []storage.Association{{TargetID: h.mustParse(old), RelType: storage.RelSupersedes, Weight: 1}},
+		})
+		require.NoError(t, err)
+	})
+	_, err := eng.Write(ctx, supersedingReq(viaRelationships, "new rule", "Store the wheels separately.", other, old))
+	require.ErrorIs(t, err, ErrEvolveTargetSuperseded)
+	require.Equal(t, []string{winner.String()}, h.successors(old))
+	require.Equal(t, 3, h.countEngrams())
+	require.True(t, h.engram(old).ValidUntil.IsZero())
+	_, err = eng.Link(h.ctx, &mbp.LinkRequest{Vault: "default", SourceID: old, TargetID: other, RelType: uint16(storage.RelSupersedes), Weight: 1})
+	require.ErrorIs(t, err, ErrEvolveTargetSuperseded)
+	require.Empty(t, h.successors(other))
+	require.True(t, h.engram(other).ValidUntil.IsZero())
 }
 
 func TestContentWritePreservesValidityWindows(t *testing.T) {

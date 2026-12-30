@@ -116,9 +116,9 @@ func (e *Engine) prepareNewWrite(ctx context.Context, ws [8]byte, req *mbp.Write
 		p.entities = req.Entities
 		p.relationships = req.EntityRelationships
 		links = req.Relationships
-	} else if !req.UpsertMode {
+	} else {
 		for _, link := range req.Relationships {
-			if link.Relation == storage.RelSupersedes.Name() {
+			if inlineRelation(link.Relation) == storage.RelSupersedes {
 				return preparedWrite{}, fmt.Errorf("%w: write refused, nothing was stored: vault %q has inline_enrichment=background_only and would ignore the supersedes relationship to %s. Use a supersedes link or evolve the old memory", ErrInvalidRequest, vault, link.TargetID)
 			}
 		}
@@ -140,6 +140,11 @@ func (e *Engine) prepareNewWrite(ctx context.Context, ws [8]byte, req *mbp.Write
 	return p, nil
 }
 
+func inlineRelation(name string) storage.RelType {
+	relation, _ := storage.LookupRelType(strings.ToLower(strings.TrimSpace(name)))
+	return relation
+}
+
 func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRelationship, now time.Time) ([]storage.Association, error) {
 	edges := make([]storage.Association, 0, len(associations)+len(links))
 	for _, a := range associations {
@@ -158,9 +163,8 @@ func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRe
 		if err != nil {
 			return nil, fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, link.TargetID, err)
 		}
-		relType, _ := storage.LookupRelType(strings.ToLower(strings.TrimSpace(link.Relation)))
 		edges = append(edges, storage.Association{
-			TargetID: target, RelType: relType,
+			TargetID: target, RelType: inlineRelation(link.Relation),
 			Weight: link.Weight, Confidence: 1, CreatedAt: now,
 		})
 	}

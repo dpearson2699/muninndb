@@ -84,6 +84,14 @@ func (b *StoreBatch) WriteEngramOp(ctx context.Context, ws [8]byte, e *storage.E
 }
 
 func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *storage.Engram, op string, details *provenance.Details) error {
+	return b.writeRecord(ctx, ws, e, op, details, "", id{})
+}
+
+func (b *StoreBatch) WriteKeyedEngram(ctx context.Context, ws [8]byte, e *storage.Engram, key string, expectedOwner id) error {
+	return b.writeRecord(ctx, ws, e, "create", nil, key, expectedOwner)
+}
+
+func (b *StoreBatch) writeRecord(ctx context.Context, ws [8]byte, e *storage.Engram, op string, details *provenance.Details, key string, expectedOwner id) error {
 	var space [32]byte
 	var initial []v2.Prepared
 	var pendingSpace bool
@@ -121,6 +129,7 @@ func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *st
 	if err != nil {
 		return b.add(ctx, ws, nil, err)
 	}
+	in.UpsertKey = key
 	row := codec.ProvenanceRecord{Event: op, Actor: e.CreatedBy}
 	details = storage.StampWriterIdentity(ctx, details)
 	if details != nil {
@@ -131,6 +140,7 @@ func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *st
 		row.Detail = string(raw)
 	}
 	meta := recordMetadata(e, row)
+	meta.ExpectedUpsertOwner = expectedOwner
 	if len(in.Embedding) > 0 && !pendingSpace {
 		meta.Stages = []codec.DigestState{{
 			Stage: embedFlag, Status: codec.DigestStatusApplied, StageRev: 1, UpdatedAtNs: meta.UpdatedAtNs,

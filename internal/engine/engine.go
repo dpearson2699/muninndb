@@ -1359,11 +1359,8 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	if _, err := e.validateClientEmbeddingDim(ctx, wsPrefix, req.Embedding); err != nil {
 		return nil, err
 	}
-	// COG-38 / SEC-15: the append gate, here as well as in Write, because
-	// WriteBatch enters this function directly. It is the only thing this
-	// path does about an inline supersedes in this increment: a create still
-	// writes the edge inline with the engram and a hit still ignores it.
-	if declaresInlineSupersedes(req) {
+	declaresSupersedes := declaresInlineSupersedes(req)
+	if declaresSupersedes {
 		if err := e.refuseInlineSupersedesForAppend(ctx); err != nil {
 			return nil, err
 		}
@@ -1404,12 +1401,18 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 		if err != nil {
 			return nil, err
 		}
+		if declaresSupersedes {
+			ordinary, declared, err := splitInlineSupersedes(p.eng.Associations)
+			if err != nil {
+				return nil, err
+			}
+			p.eng.Associations = append(ordinary, declared...)
+		}
 		batch := e.store.NewBatch()
 		defer batch.Discard()
-		if err := batch.WriteEngram(ctx, wsPrefix, p.eng); err != nil {
+		if err := batch.WriteKeyedEngram(ctx, wsPrefix, p.eng, req.IdempotentID, existingID); err != nil {
 			return nil, engramWriteError(err)
 		}
-		batch.RepointUpsertKey(wsPrefix, keyHash, p.eng.ID)
 		if err := batch.Commit(); err != nil {
 			return nil, engramWriteError(err)
 		}
@@ -2485,6 +2488,7 @@ func (e *Engine) Unsubscribe(ctx context.Context, subID string) error {
 }
 
 func engramWriteError(err error) error {
+	err = supersessionError(err)
 	var refused *inlineSupersedesError
 	var mismatch *types.DimMismatchError
 	switch {
@@ -2574,7 +2578,7 @@ func (e *Engine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkRespo
 		if errors.As(err, &collision) {
 			return nil, linkCollisionError(collision)
 		}
-		return nil, fmt.Errorf("write association: %w", err)
+		return nil, fmt.Errorf("write association: %w", supersessionError(err))
 	}
 
 	// An explicit RelSupersedes link closes the target's validity window at
@@ -3542,7 +3546,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		batch.RepointUpsertKey(wsPrefix, *upsertKeyHash, newULID)
 	}
 	if err := batch.Commit(); err != nil {
-		return nil, fmt.Errorf("evolve: batch commit: %w", clientEmbeddingError(err))
+		return nil, fmt.Errorf("evolve: batch commit: %w", supersessionError(clientEmbeddingError(err)))
 	}
 
 	// Caller-supplied inline entities replace the carry: the update changed what

@@ -232,6 +232,7 @@ func PrepareFlagContradiction(a, b [16]byte) (*PreparedFlagContradiction, error)
 }
 
 type RecordMetadata struct {
+	ExpectedUpsertOwner       [16]byte
 	Stages                    []codec.DigestState
 	State                     codec.LifecycleState
 	UpdatedAtNs, LastAccessNs int64
@@ -241,7 +242,7 @@ type RecordMetadata struct {
 }
 
 func PrepareRecord(in RememberInput, meta RecordMetadata, clock policy.Clock) (*PreparedRemember, error) {
-	if meta.Provenance.Event == "" || in.UpsertKey != "" {
+	if meta.Provenance.Event == "" || (in.UpsertKey != "" && meta.Provenance.Event != "create") {
 		return nil, ErrInvalidRequest
 	}
 	p, err := PrepareRemember(in, clock)

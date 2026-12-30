@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"slices"
 	"sort"
@@ -363,20 +364,23 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	}
 
 	if cmd.hasUpsertKey {
-		ownerRaw, found, err := scratch.Get(prefix.UpsertOwnerKey(scope, cmd.upsertKeyHash))
+		ptr, found, err := scratchRow(scratch, prefix.UpsertOwnerKey(scope, cmd.upsertKeyHash), codec.DecodeOwnerPointer)
 		if err != nil {
 			return RememberResult{}, err
 		}
+		if cmd.initial != nil && ptr.OwnerID != cmd.initial.ExpectedUpsertOwner {
+			return RememberResult{}, ErrConflict
+		}
 		if found {
-			ptr, err := codec.DecodeOwnerPointer(ownerRaw)
-			if err != nil {
-				return RememberResult{}, err
-			}
 			existing, ok, err := readHeaderScratch(scratch, scope, ptr.OwnerID)
 			if err != nil {
 				return RememberResult{}, err
 			}
-			if ok && !existing.State.IsRetired() {
+			if cmd.initial != nil {
+				if ok && existing.State == codec.StateActive && !existing.IsExpired(nowNs) {
+					return RememberResult{}, ErrConflict
+				}
+			} else if ok && !existing.State.IsRetired() {
 				bodyRaw, bodyFound, err := scratch.Get(prefix.BodyV2Key(scope, ptr.OwnerID))
 				if err != nil {
 					return RememberResult{}, err
@@ -526,7 +530,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	var supersedeAssocs []InlineAssocInput
 	var normalAssocs []InlineAssocInput
 	for _, a := range cmd.associations {
-		if a.RelType == codec.RelSupersedes && cmd.initial == nil {
+		if a.RelType == codec.RelSupersedes {
 			supersedeAssocs = append(supersedeAssocs, a)
 		} else {
 			normalAssocs = append(normalAssocs, a)
@@ -542,10 +546,15 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	}
 
 	if len(supersedeAssocs) > 0 {
+		if cmd.initial != nil {
+			if err := lineage.CheckEndpoint(cmd.initial.State); err != nil {
+				return RememberResult{}, err
+			}
+		}
 		lr := &scratchLineageReader{scratch: scratch, scope: scope}
 		gate := buildGate(cmd.viewPolicy, lr, nowNs)
 		for _, a := range supersedeAssocs {
-			plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
+			plan, err := lr.declare(gate, lineage.DeclareRequest{
 				Kind:            codec.SupersedeKindInline,
 				SuccessorID:     hdr.ID,
 				SuccessorHeader: hdr,
@@ -555,7 +564,17 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 				NewLineageID:    cmd.newLineageID,
 			})
 			if err != nil {
+				if cmd.initial != nil && errors.Is(err, lineage.ErrTargetNotFound) {
+					return RememberResult{}, ErrDanglingEndpoint
+				}
 				return RememberResult{}, err
+			}
+			if plan.NoOp {
+				continue
+			}
+			if cmd.initial != nil {
+				normalAssocs = append(normalAssocs, a)
+				continue
 			}
 			hdr.LineageID = plan.LineageID
 			if err := applyLineagePlanScratch(scratch, scope, &stats, plan, nowNs); err != nil {
@@ -762,7 +781,7 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 
 	lr := &scratchLineageReader{scratch: scratch, scope: scope}
 	gate := buildGate(cmd.viewPolicy, lr, nowNs)
-	plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
+	plan, err := lr.declare(gate, lineage.DeclareRequest{
 		Kind:            codec.SupersedeKindEvolve,
 		SuccessorID:     succHdr.ID,
 		SuccessorHeader: succHdr,
@@ -1244,7 +1263,7 @@ func (s *Store) execEvolve(scratch *cmdScratch, scope prefix.Scope, cmd *Prepare
 		r := cmd.expectedRev
 		expRev = &r
 	}
-	plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
+	plan, err := lr.declare(gate, lineage.DeclareRequest{
 		Kind:            codec.SupersedeKindEvolve,
 		SuccessorID:     succHdr.ID,
 		SuccessorHeader: succHdr,
@@ -1350,17 +1369,8 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 		return ConsolidateResult{}, err
 	}
 	lr := &scratchLineageReader{scratch: scratch, scope: scope}
-	for _, id := range slices.Concat(cmd.sourceIDs, [][16]byte{cmd.mergedID}) {
-		superseded, err := lr.hasSuperseder(id)
-		if err != nil {
-			return ConsolidateResult{}, err
-		}
-		if superseded {
-			return ConsolidateResult{}, ErrConflict
-		}
-	}
 	gate := buildGate(cmd.viewPolicy, lr, nowNs)
-	plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
+	plan, err := lr.declare(gate, lineage.DeclareRequest{
 		Kind:           codec.SupersedeKindConsolidate,
 		SuccessorID:    cmd.mergedID,
 		PredecessorIDs: cmd.sourceIDs,
@@ -1369,6 +1379,9 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 		NewLineageID:   cmd.newLineageID,
 	})
 	if err != nil {
+		if errors.Is(err, lineage.ErrEvolveTargetSuperseded) {
+			return ConsolidateResult{}, ErrConflict
+		}
 		return ConsolidateResult{}, err
 	}
 	if err := applyLineagePlanScratch(scratch, scope, &stats, plan, nowNs); err != nil {
@@ -1435,7 +1448,7 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		if cmd.effectiveAtNs != nil {
 			declaredAt = *cmd.effectiveAtNs
 		}
-		plan, err := lineage.Declare(lr, gate, lineage.DeclareRequest{
+		plan, err := lr.declare(gate, lineage.DeclareRequest{
 			Kind:           codec.SupersedeKindLink,
 			SuccessorID:    cmd.sourceID,
 			PredecessorIDs: [][16]byte{cmd.targetID},

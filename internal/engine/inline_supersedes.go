@@ -5,61 +5,28 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/lineage"
 )
 
-// Inline supersedes (COG-38).
-//
-// A write may carry edges to existing memories: `associations` (REST, gRPC,
-// MBP, the embedded library) and `relationships` (what muninn_remember sends).
-// When such an edge says `supersedes`, the write is making the declaration
-// Link(relation=supersedes) makes — "this memory replaces that one" — and it
-// must mean the same thing. Before this file it did not: the write path stored
-// the edge and nothing else, so the old memory stayed live and ranked as
-// current, a second declaration forked it, and an append-mode credential could
-// do both.
-//
-// Everything here routes the declaration through the mechanism Link and evolve
-// already use, rather than a parallel one:
-//
-//   - the per-target evolveLock and the fork guard (refuseSupersededEvolveTarget),
-//     the same pair Link and evolve take, so a target gains at most one successor
-//     however the declarations race;
-//   - Link's endpoint rule (the target exists and is neither soft-deleted nor
-//     archived);
-//   - the guarded edge writer (StoreBatch.WriteAssociation — STO-12 liveness and
-//     the STO-15 relation-type collision check, repeated under the pair's lock at
-//     commit);
-//   - Link's retirement, a ValidUntil stamp that leaves the state active and
-//     never moves an earlier stamp (StoreBatch.StampValidUntil, the batch form of
-//     the primitive Link calls);
-//   - refuseAppend, because retiring a memory modifies existing state (SEC-15).
-//
-// What is NOT Link's: the new engram, its supersedes edge(s) and the stamp(s)
-// are ONE StoreBatch commit — the machinery evolve uses — so no crash or error
-// can leave the edge without the stamp, or the stamp without the edge. (Link
-// itself writes the edge and then stamps, best-effort.)
-//
-// SCOPE OF THIS INCREMENT: a write that CREATES a memory — Engine.Write on new
-// content, and each such item of WriteBatch. A write that RESOLVES TO A MEMORY
-// THAT ALREADY EXISTS is deliberately left exactly as it was, apart from the
-// append gate, which applies to every write that declares a supersession:
-//
-//   - content-hash dedup hit: the existing id is returned with
-//     `duplicate_content` and the declaration is not applied (as before);
-//   - upsert_mode: a create still writes the supersedes edge inline with the
-//     engram — no guard, no stamp — and a hit on an existing key still ignores
-//     every inline edge (as before).
-//
-// Those paths need an answer to "is this declaration already in effect through
-// this memory's own history?", which a create never has to ask; routing them
-// through the guard without it would refuse a re-synced document on its own
-// earlier success. They are the next increment.
+func supersessionError(err error) error {
+	var stale *lineage.SupersededError
+	switch {
+	case errors.As(err, &stale):
+		return fmt.Errorf("nothing was stored: memory %s already has a successor: %w", storage.ULID(stale.TargetID), ErrEvolveTargetSuperseded)
+	case errors.Is(err, lineage.ErrTargetNotFound):
+		return ErrInvalidID
+	case errors.Is(err, lineage.ErrTargetArchived):
+		return ErrEngramArchived
+	case errors.Is(err, lineage.ErrTargetRetired):
+		return ErrEngramSoftDeleted
+	}
+	return err
+}
 
 // declaresInlineSupersedes reports whether a write request carries a supersedes
 // declaration in either inline edge field. It is the cheap, request-only test
@@ -73,7 +40,7 @@ func declaresInlineSupersedes(req *mbp.WriteRequest) bool {
 		}
 	}
 	for i := range req.Relationships {
-		if strings.ToLower(strings.TrimSpace(req.Relationships[i].Relation)) == storage.RelSupersedes.Name() {
+		if inlineRelation(req.Relationships[i].Relation) == storage.RelSupersedes {
 			return true
 		}
 	}
@@ -88,7 +55,7 @@ func declaresInlineSupersedes(req *mbp.WriteRequest) bool {
 // then takes, so no path is a way around it.
 func (e *Engine) refuseInlineSupersedesForAppend(ctx context.Context) error {
 	if err := e.refuseAppend(ctx); err != nil {
-		return fmt.Errorf("write refused, nothing was stored: it declares an inline supersedes, which retires the memory it names: %w", err)
+		return fmt.Errorf("write refused, nothing was stored: append credentials cannot declare a supersedes relationship: %w", err)
 	}
 	return nil
 }

@@ -257,17 +257,13 @@ func TestVersionHead_OldVersionEvidenceSurvivesChainPastCap(t *testing.T) {
 // A fork PAST the former cap is still refused, by name. Before, the walk never
 // reached it (it stopped at 8 hops) and the refusal was the generic
 // superseded_only; now the walk reaches the fork and says ambiguous_version.
-// The fork is written straight through the store: the evolve/link fork guards
-// on this trunk refuse to create one, which is the point of them.
 func TestVersionHead_ForkPastFormerCapIsAmbiguous(t *testing.T) {
 	env := openRCEnv(t, vfs.NewMem())
 	defer env.stop()
-	ids := oldWordingChain(env, 12)
-
+	ids := oldWordingChain(env, 11)
 	forkAt := env.mustULID(ids[10])
-	if _, err := env.store.WriteEngram(env.ctx, env.ws, &storage.Engram{Concept: "hive routine rival", Content: "A rival branch: rotate frames fortnightly.", Associations: []storage.Association{{TargetID: forkAt, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now()}}}); err != nil {
-		t.Fatal(err)
-	}
+	legacySuccessor(t, env.store, forkAt, "hive routine", "Revision 11 of the routine: rotate frames weekly.")
+	importRival(t, env.store, forkAt, "hive routine rival", "A rival branch: rotate frames fortnightly.")
 	env.eng.waitWriteTimeIdle()
 
 	resp, err := env.eng.Activate(env.ctx, &mbp.ActivateRequest{Vault: "default", Context: []string{oldWordingQuery}, MaxResults: 10})

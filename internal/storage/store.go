@@ -42,6 +42,7 @@ type StoreBatch interface {
 	// records Operation "create" — use WriteEngramOp when the batch is not
 	// creating a brand-new engram (e.g. Evolve's successor).
 	WriteEngram(ctx context.Context, wsPrefix [8]byte, eng *Engram) error
+	WriteKeyedEngram(ctx context.Context, wsPrefix [8]byte, eng *Engram, key string, expectedOwner ULID) error
 	// WriteEngramOp queues an engram write into the batch exactly like
 	// WriteEngram, except the provenance entry records operation as the
 	// originating verb (e.g. "evolve") instead of the hardcoded "create".
