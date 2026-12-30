@@ -51,6 +51,9 @@ func TestULIDEncoding(t *testing.T) {
 	if got := id.String(); got != text {
 		t.Fatalf("stored ULID formatted as %q, want %q", got, text)
 	}
+	if lower, err := ParseULID("01hgyy2bae5p82007z5w90kxpm"); err != nil || lower != id {
+		t.Fatalf("lowercase ULID parsed as %s, %v, want %s", lower, err, id)
+	}
 	parsed, err := ParseULID(text)
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +76,8 @@ func TestParseULID_InvalidInputs(t *testing.T) {
 		{"not-a-ulid", ulid.ErrDataSize},
 		{"000000000000000000000000000", ulid.ErrDataSize},
 		{"80000000000000000000000000", ulid.ErrOverflow},
+		{"01J0000000000000000000007!", ulid.ErrInvalidCharacters},
+		{"01J000000000O000000000007Z", ulid.ErrInvalidCharacters},
 	} {
 		id, err := ParseULID(tc.input)
 		if id != (ULID{}) || !errors.Is(err, tc.want) {
