@@ -12,10 +12,44 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type wrappedPins struct{ v2bridge.Backend }
+
+func (b wrappedPins) Pin(ctx context.Context, grant policy.Grant) (v2.View, error) {
+	v, err := b.Backend.Pin(ctx, grant)
+	if err != nil {
+		return nil, err
+	}
+	return struct{ v2.View }{v}, nil
+}
+
+func TestLifecycleReadsThroughWrappedView(t *testing.T) {
+	ctx := t.Context()
+	at := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := v2bridge.New(wrappedPins{v2test.New(t)}, policy.NewManualClock(at.UnixNano()))
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	ws := s.ResolveVaultPrefix("default")
+	for _, text := range []string{"apricot", "plum"} {
+		_, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: text, DedupMode: storage.DedupByContent})
+		require.NoError(t, err)
+	}
+	row, err := s.FindDuplicate(ctx, ws, storage.ContentMatch{Content: "apricot"}, at)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.Equal(t, "apricot", row.Content)
+	aged, err := s.RetentionCandidates(ctx, ws, at.Add(time.Second), 10)
+	require.NoError(t, err)
+	require.Len(t, aged.Candidates, 2)
+	capacity, err := s.CapacityCandidates(ctx, ws, 1, time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, 1, capacity.Excess)
+}
 
 func TestBatchSupersessionEffectiveTime(t *testing.T) {
 	f := open(t, t.TempDir())
