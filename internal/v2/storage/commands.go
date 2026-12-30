@@ -370,10 +370,9 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		}
 		reuse := !copying && !evolving
 		checked := cmd.initial != nil && cmd.initial.ContentChecked
-		if reuse && slot.match == nil && !checked && !historical {
+		if !copying && !historical && !checked && (slot.match == nil || evolving) {
 			key := PublicContentKey(cmd.content, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
-			slot.match, err = reader.recoverContent(slot, key, cmd.content, cmd.contentHash, nowNs)
-			if err != nil {
+			if err := reader.preserveContent(&slot, key, cmd.content, cmd.contentHash, [16]byte{}, nowNs); err != nil {
 				return RememberResult{}, err
 			}
 		}
@@ -588,16 +587,11 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 			}
 		}
 		key := PublicContentKey(cmd.content, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
-		if evolving {
-			err = reader.claimPublicWithLegacy(key, cmd.content, hdr.ID, nowNs)
-		} else {
-			var hint [16]byte
-			if copying {
-				hint = cmd.initial.ContentOwner
-			}
-			err = reader.claimPublic(key, hdr.ID, hint, nowNs)
+		var hint [16]byte
+		if copying {
+			hint = cmd.initial.ContentOwner
 		}
-		if err != nil {
+		if err := reader.claimPublic(key, hdr.ID, hint, nowNs); err != nil {
 			return RememberResult{}, err
 		}
 		if !skipNative && slot.match == nil {
@@ -1389,7 +1383,7 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 		return ConsolidateResult{}, err
 	}
 	if cmd.create == nil {
-		if err := lr.preservePublicContent(cmd.mergedID, plan.LineageID, nowNs); err != nil {
+		if err := lr.preserveStoredContent(cmd.mergedID, plan.LineageID, nowNs); err != nil {
 			return ConsolidateResult{}, err
 		}
 	}
@@ -1479,7 +1473,7 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		noOp = plan.NoOp
 		if !plan.NoOp {
 			if cmd.effectiveAtNs != nil {
-				if err := lr.preservePublicContent(cmd.sourceID, plan.LineageID, nowNs); err != nil {
+				if err := lr.preserveStoredContent(cmd.sourceID, plan.LineageID, nowNs); err != nil {
 					return LinkResult{}, err
 				}
 			}

@@ -95,7 +95,7 @@ func storedPublicContent(r contentReader, h *codec.HeaderV2) ([32]byte, string, 
 	return PublicContentKey(body, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()), body, true, nil
 }
 
-func (r *scratchLineageReader) preservePublicContent(id, lineageID [16]byte, nowNs int64) error {
+func (r *scratchLineageReader) preserveStoredContent(id, lineageID [16]byte, nowNs int64) error {
 	h, found, err := r.GetHeader(id)
 	if err != nil || !found || !EligibleContentOwner(h, nowNs) {
 		return err
@@ -105,11 +105,15 @@ func (r *scratchLineageReader) preservePublicContent(id, lineageID [16]byte, now
 	if err != nil || !found {
 		return err
 	}
-	ptr, found, err := r.ownerPointer(prefix.ContentOwnerKey(r.scope, key))
-	if err != nil || found && ptr.OwnerID == h.ID {
+	window, err := ownerWindow(r, h)
+	if err != nil {
 		return err
 	}
-	return r.claimPublicWithLegacy(key, body, [16]byte{}, nowNs)
+	slot, err := resolveContentOwner(r, h.OwnerHash, window, nowNs)
+	if err != nil {
+		return err
+	}
+	return r.preserveContent(&slot, key, body, h.OwnerHash, [16]byte{}, nowNs)
 }
 
 func publicContentOwner(r contentReader, key [32]byte, nowNs int64) ([16]byte, error) {
@@ -311,8 +315,8 @@ func changeContentOwner(w *cmdScratch, scope prefix.Scope, previous, next *codec
 		nextBody = *editedBody
 	}
 	var nextKey [32]byte
-	if eligible {
-		nextKey = PublicContentKey(nextBody, next.ValidFromNs, hasFrom, next.ValidUntilNs, next.HasValidUntil())
+	if eligible || editedBody != nil {
+		nextKey = PublicContentKey(nextBody, next.ValidFromNs, hasFrom, next.ValidUntilNs, eligible && next.HasValidUntil())
 	}
 	window := contentWindowHash(previous.OwnerHash, previous.ValidFromNs, hasFrom, previous.ValidUntilNs, previous.HasValidUntil())
 	keys := make([][32]byte, 1, 3)
@@ -320,16 +324,30 @@ func changeContentOwner(w *cmdScratch, scope prefix.Scope, previous, next *codec
 	if window != previous.OwnerHash {
 		keys = append(keys, window)
 	}
+	keepPublic := false
 	if found {
 		previousKey := PublicContentKey(body, previous.ValidFromNs, hasFrom, previous.ValidUntilNs, previous.HasValidUntil())
-		if !eligible || !EligibleContentOwner(previous, nowNs) || nextKey != previousKey {
+		keepPublic = eligible && EligibleContentOwner(previous, nowNs) && nextKey == previousKey
+		if !keepPublic {
 			keys = append(keys, previousKey)
+		} else if previous.OwnerHash == next.OwnerHash {
+			return nil
 		}
 	}
-	for _, key := range keys {
-		if err := deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, key), previous.ID); err != nil {
+	release := func() error {
+		for _, key := range keys {
+			if err := deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, key), previous.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var except [16]byte
+	if !keepPublic {
+		if err := release(); err != nil {
 			return err
 		}
+		except = previous.ID
 	}
 	if next == nil || !eligible && editedBody == nil {
 		return nil
@@ -339,8 +357,18 @@ func changeContentOwner(w *cmdScratch, scope prefix.Scope, previous, next *codec
 	if err != nil {
 		return err
 	}
+	if found || editedBody != nil {
+		if err := reader.preserveContent(&slot, nextKey, nextBody, next.OwnerHash, except, nowNs); err != nil {
+			return err
+		}
+	}
 	if editedBody != nil && slot.match != nil {
 		return ErrConflict
+	}
+	if keepPublic {
+		if err := release(); err != nil {
+			return err
+		}
 	}
 	if !eligible || slot.match != nil {
 		return nil
@@ -355,25 +383,7 @@ func changeContentOwner(w *cmdScratch, scope prefix.Scope, previous, next *codec
 	if !found && editedBody == nil {
 		return nil
 	}
-	return reader.claimPublicWithLegacy(nextKey, nextBody, next.ID, nowNs)
-}
-
-func (r *scratchLineageReader) claimPublicWithLegacy(key [32]byte, content string, id [16]byte, nowNs int64) error {
-	owner, err := publicContentOwner(r, key, nowNs)
-	if err != nil || owner != [16]byte{} {
-		return err
-	}
-	matches, err := r.unindexedContent(key, content, id, nil, nowNs)
-	if err != nil {
-		return err
-	}
-	if matches.public != [16]byte{} {
-		id = matches.public
-	}
-	if id == [16]byte{} {
-		return nil
-	}
-	return writeContentOwnerScratch(r.scratch, prefix.ContentOwnerKey(r.scope, key), id)
+	return reader.claimPublic(nextKey, next.ID, [16]byte{}, nowNs)
 }
 
 type contentMatches struct {
@@ -381,20 +391,29 @@ type contentMatches struct {
 	native *codec.HeaderV2
 }
 
-func (r *scratchLineageReader) recoverContent(slot contentOwnerSlot, key [32]byte, content string, nativeHash [32]byte, nowNs int64) (*codec.HeaderV2, error) {
-	matches, err := r.unindexedContent(key, content, [16]byte{}, &nativeHash, nowNs)
-	if err != nil {
-		return nil, err
+func (r *scratchLineageReader) preserveContent(slot *contentOwnerSlot, key [32]byte, content string, hash [32]byte, except [16]byte, nowNs int64) error {
+	owner, err := publicContentOwner(r, key, nowNs)
+	if err != nil || owner != [16]byte{} && slot.match != nil {
+		return err
 	}
-	if matches.public != [16]byte{} {
-		if err := r.claimPublic(key, matches.public, [16]byte{}, nowNs); err != nil {
-			return nil, err
+	var nativeHash *[32]byte
+	if slot.match == nil {
+		nativeHash = &hash
+	}
+	matches, err := r.unindexedContent(key, content, except, nativeHash, nowNs)
+	if err != nil {
+		return err
+	}
+	if owner == [16]byte{} && matches.public != [16]byte{} {
+		if err := writeContentOwnerScratch(r.scratch, prefix.ContentOwnerKey(r.scope, key), matches.public); err != nil {
+			return err
 		}
 	}
-	if matches.native == nil {
-		return nil, nil
+	if matches.native != nil {
+		slot.match = matches.native
+		return slot.claim(r.scratch, matches.native.ID)
 	}
-	return matches.native, slot.claim(r.scratch, matches.native.ID)
+	return nil
 }
 
 func (r *scratchLineageReader) unindexedContent(key [32]byte, content string, except [16]byte, nativeHash *[32]byte, nowNs int64) (contentMatches, error) {

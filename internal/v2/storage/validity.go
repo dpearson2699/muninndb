@@ -88,10 +88,17 @@ func (r validityReader) explicitStart(h *codec.HeaderV2, content string) (bool, 
 	if !h.HasValidFrom() {
 		return false, nil
 	}
-	_, row, err := r.origin(h.ID)
-	atCreation := h.LineageID != [16]byte{} && h.HasCreatedAt() && h.ValidFromNs == h.CreatedAtNs
-	if err != nil || implicitStart(row.Event, atCreation) {
+	origin, row, err := r.origin(h.ID)
+	if err != nil {
 		return false, err
+	}
+	evolved := h.LineageID != [16]byte{}
+	if !evolved && row.Event == "evolve" && r.staged != nil {
+		_, evolved = r.staged.sets[string(origin)]
+	}
+	atCreation := evolved && h.HasCreatedAt() && h.ValidFromNs == h.CreatedAtNs
+	if implicitStart(row.Event, atCreation) {
+		return false, nil
 	}
 	omitted, err := r.importedOmittedStart(h, content)
 	return !omitted, err

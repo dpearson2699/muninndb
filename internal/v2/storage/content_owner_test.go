@@ -302,8 +302,9 @@ func TestRestoreKeepsUnindexedContentOwner(t *testing.T) {
 	submit(PrepareRecord(in, meta, e.clock))
 	in.ID = [16]byte{8}
 	submit(PrepareRecord(in, meta, e.clock))
-	in.Concept = "boat"
+	in.Concept = "ferry"
 	in.ID = [16]byte{4}
+	meta.SkipNativeOwner = true
 	stage, err := PrepareRecord(in, meta, e.clock)
 	require.NoError(t, err)
 	restore, err := PrepareRestore(old)
@@ -313,6 +314,47 @@ func TestRestoreKeepsUnindexedContentOwner(t *testing.T) {
 	got, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
 	require.NoError(t, err)
 	require.Equal(t, in.ID, got)
+	require.Equal(t, in.ID, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+}
+
+func TestEditKeepsUnindexedContentOwner(t *testing.T) {
+	for _, tc := range []struct {
+		firstTitle       string
+		preferred, other [16]byte
+	}{
+		{"ferry", [16]byte{3}, [16]byte{2}},
+		{"ship", [16]byte{2}, [16]byte{3}},
+	} {
+		t.Run(tc.firstTitle, func(t *testing.T) {
+			e := newTestEnv(t)
+			submit := domainSubmit(t, e.store, e.full)
+			in := RememberInput{Concept: tc.firstTitle, Content: "Pier", DedupByContent: true}
+			first := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+			in.Concept = "ferry"
+			meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}}
+			for _, id := range [][16]byte{{2}, {3}} {
+				record := in
+				record.ID = id
+				submit(PrepareRecord(record, meta, e.clock))
+			}
+			submit(PrepareSoftDelete(first, nil))
+			if tc.firstTitle == in.Concept {
+				unrelated := submit(PrepareRemember(RememberInput{Concept: "boat", Content: "Dock", DedupByContent: true}, e.clock)).Result.(RememberResult).ID
+				edit, err := PrepareEditInput(unrelated, 1, in.Concept, in.Content)
+				require.NoError(t, err)
+				_, err = e.store.Submit(t.Context(), e.full, edit)
+				require.ErrorIs(t, err, ErrConflict)
+			}
+			submit(PrepareEditInput(tc.other, 1, in.Concept, in.Content))
+			submit(PrepareEditInput(tc.preferred, 1, in.Concept, in.Content))
+			submit(PrepareEditInput(tc.preferred, 2, "crossing", in.Content))
+			m := domainPin(t, e.store, e.read).Memories()
+			owner, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
+			require.NoError(t, err)
+			require.Equal(t, tc.preferred, owner)
+			require.Equal(t, tc.other, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+		})
+	}
 }
 
 func evolveContent(t *testing.T, e *testEnv, old [16]byte, in RememberInput) [16]byte {
@@ -350,26 +392,30 @@ func TestEvolveKeepsPublicContentOwnerOnSameBody(t *testing.T) {
 }
 
 func TestEvolveKeepsUnindexedContentOwner(t *testing.T) {
-	e := newTestEnv(t)
-	submit := domainSubmit(t, e.store, e.full)
-	in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true}
-	primary := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
-	in.Concept = "crossing"
-	meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}}
-	incumbent := submit(PrepareRecord(in, meta, e.clock)).Result.(RememberResult).ID
-	submit(PrepareSoftDelete(primary, nil))
-	old := submit(PrepareRemember(RememberInput{Concept: "boat", Content: "Dock", DedupByContent: true}, e.clock)).Result.(RememberResult).ID
-	other := in
-	other.Concept = "boat"
-	next := evolveContent(t, e, old, other)
-	m := domainPin(t, e.store, e.read).Memories()
-	owner, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
-	require.NoError(t, err)
-	require.Equal(t, incumbent, owner)
-	evolveContent(t, e, next, in)
-	require.Equal(t, incumbent, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
-	successor := evolveContent(t, e, incumbent, in)
-	require.Equal(t, successor, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+	for _, title := range []string{"crossing", "ferry"} {
+		t.Run(title, func(t *testing.T) {
+			e := newTestEnv(t)
+			submit := domainSubmit(t, e.store, e.full)
+			in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true}
+			primary := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+			in.Concept = title
+			meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}}
+			incumbent := submit(PrepareRecord(in, meta, e.clock)).Result.(RememberResult).ID
+			submit(PrepareSoftDelete(primary, nil))
+			old := submit(PrepareRemember(RememberInput{Concept: "boat", Content: "Dock", DedupByContent: true}, e.clock)).Result.(RememberResult).ID
+			other := in
+			other.Concept = "boat"
+			next := evolveContent(t, e, old, other)
+			m := domainPin(t, e.store, e.read).Memories()
+			owner, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
+			require.NoError(t, err)
+			require.Equal(t, incumbent, owner)
+			evolveContent(t, e, next, in)
+			require.Equal(t, incumbent, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+			successor := evolveContent(t, e, incumbent, in)
+			require.Equal(t, successor, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+		})
+	}
 }
 
 func TestRememberKeepsUnindexedContentOwner(t *testing.T) {
@@ -453,12 +499,15 @@ func TestSupersedeKeepsUnindexedContentOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		successor, retire, want [16]byte
-		link                    bool
+		link, sameTitle         bool
 	}{
-		{"unrelated input", boat, dock, ferry, false},
-		{"retired incumbent", boat, ferry, boat, false},
-		{"preferred summary", ferry, boat, ferry, false},
-		{"unrelated link", boat, dock, ferry, true},
+		{"unrelated input", boat, dock, ferry, false, false},
+		{"retired incumbent", boat, ferry, boat, false, false},
+		{"preferred summary", ferry, boat, ferry, false, false},
+		{"unrelated link", boat, dock, ferry, true, false},
+		{"same title summary", boat, dock, ferry, false, true},
+		{"same title link", boat, dock, ferry, true, true},
+		{"same title replacement", boat, ferry, boat, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestEnv(t)
@@ -468,6 +517,9 @@ func TestSupersedeKeepsUnindexedContentOwner(t *testing.T) {
 			meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}}
 			copyRecord := func(id [16]byte, title string) {
 				t.Helper()
+				if tc.sameTitle {
+					title = "pier"
+				}
 				in.ID, in.Concept = id, title
 				submit(PrepareRecord(in, meta, e.clock))
 			}
@@ -490,6 +542,10 @@ func TestSupersedeKeepsUnindexedContentOwner(t *testing.T) {
 			owner, err := domainPin(t, e.store, e.read).Memories().PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), now)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, owner)
+			if tc.sameTitle {
+				in.ID = [16]byte{}
+				require.Equal(t, tc.want, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+			}
 		})
 	}
 }
