@@ -15,7 +15,6 @@ import (
 	"time"
 
 	muninn "github.com/scrypster/muninndb"
-	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/consolidation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
@@ -31,7 +30,7 @@ func runDream(args []string) {
 	fs.BoolVar(&opts.Force, "force", false, "bypass trigger gates")
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "preview changes without writing")
 	fs.Func("scope", "limit to a single vault", func(name string) error {
-		if !auth.IsValidVaultName(name) || strings.HasPrefix(name, "-") {
+		if strings.TrimSpace(name) == "" {
 			return errors.New("expected a vault name")
 		}
 		opts.Scope = name
@@ -39,12 +38,22 @@ func runDream(args []string) {
 	})
 	dataDir := defaultDataDir()
 	fs.Func("data-dir", "data directory", func(path string) error {
-		if strings.TrimSpace(path) == "" || strings.HasPrefix(path, "-") {
+		if strings.TrimSpace(path) == "" {
 			return errors.New("expected a data directory")
 		}
 		dataDir = path
 		return nil
 	})
+	for i, arg := range args {
+		switch arg {
+		case "-scope", "--scope", "-data-dir", "--data-dir":
+			if i+1 < len(args) && strings.HasPrefix(args[i+1], "-") {
+				fmt.Fprintf(os.Stderr, "dream: %s requires a value. Use %s=value for a value starting with '-'.\n", arg, arg)
+				osExit(2)
+				return
+			}
+		}
+	}
 	if err := fs.Parse(args); err != nil {
 		osExit(2)
 		return
