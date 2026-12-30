@@ -118,6 +118,16 @@ func EncodeVector(v Vector) ([]byte, error) {
 }
 
 func DecodeVector(raw []byte) (Vector, error) {
+	var d VectorDecoder
+	return d.DecodeBorrowed(raw)
+}
+
+type VectorDecoder struct {
+	floats    []float32
+	quantized []int8
+}
+
+func (d *VectorDecoder) DecodeBorrowed(raw []byte) (Vector, error) {
 	payload, err := DecodeEnvelope(raw, KindVector, CurrentVersion)
 	if err != nil {
 		return Vector{}, err
@@ -148,7 +158,10 @@ func DecodeVector(raw []byte) (Vector, error) {
 		if r.remaining() != int(v.Dim)*4 {
 			return Vector{}, ErrMalformedPayload
 		}
-		v.Float32 = make([]float32, v.Dim)
+		if cap(d.floats) < int(v.Dim) {
+			d.floats = make([]float32, v.Dim)
+		}
+		v.Float32 = d.floats[:v.Dim]
 		for i := range v.Float32 {
 			if v.Float32[i], err = r.f32(); err != nil {
 				return Vector{}, err
@@ -164,7 +177,10 @@ func DecodeVector(raw []byte) (Vector, error) {
 		if r.remaining() != int(v.Dim) {
 			return Vector{}, ErrMalformedPayload
 		}
-		v.Int8 = make([]int8, v.Dim)
+		if cap(d.quantized) < int(v.Dim) {
+			d.quantized = make([]int8, v.Dim)
+		}
+		v.Int8 = d.quantized[:v.Dim]
 		for i := range v.Int8 {
 			b, err := r.u8()
 			if err != nil {

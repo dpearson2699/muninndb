@@ -3,20 +3,23 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"sort"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 )
 
 type nativeSpaces interface {
+	VaultStats(context.Context, [8]byte) (codec.VaultStats, error)
 	LoadManifest([8]byte) (storage.SpaceManifest, error)
 	SaveManifest(context.Context, [8]byte, storage.SpaceManifest, ...spaces.SpaceID) error
 	StageVectors(context.Context, [8]byte, spaces.SpaceSpec, map[storage.ULID]spaces.Vector) error
-	ReadVectors([8]byte, spaces.SpaceSpec, func(string, spaces.Vector)) error
+	ReadVectors(context.Context, [8]byte, spaces.SpaceSpec, func(string, spaces.Vector, bool)) error
 	CallerEmbedding([8]byte, storage.ULID) (bool, error)
 	ReadCalibration([8]byte, spaces.SpaceID) (calibration.Snapshot, error)
 	WriteCalibration(context.Context, [8]byte, spaces.SpaceID, calibration.Snapshot) error
@@ -29,6 +32,10 @@ func (m spaceManifest) matches(spec spaces.SpaceSpec) bool {
 	return err == nil && m.Configured[m.State.Active.ID] == id
 }
 
+func (m spaceManifest) needsCompletion() bool {
+	return m.State.Enumerated && m.Total > 0
+}
+
 func (s *semanticEngine) manifest(ws [8]byte) (spaceManifest, error) {
 	m, err := s.native.LoadManifest(ws)
 	return spaceManifest(m), err
@@ -39,6 +46,7 @@ type spaceBatch struct {
 	name     string
 	ws       [8]byte
 	ids      []string
+	callers  []string
 	rows     map[string]*storage.Engram
 	vectors  map[spaces.SpaceID]map[string]spaces.Vector
 	jobs     map[string]spaces.SpaceObligation
@@ -150,8 +158,18 @@ func (s *semanticEngine) checkpoint(ctx context.Context, b *spaceBatch, ids []st
 	return s.save(ctx, b)
 }
 
-func (s *semanticEngine) readVectors(b *spaceBatch, id spaces.SpaceID) error {
-	return s.native.ReadVectors(b.ws, b.Specs[id], func(key string, v spaces.Vector) { b.PutVector(id, key, v) })
+func (s *semanticEngine) readVectors(ctx context.Context, b *spaceBatch, id spaces.SpaceID) error {
+	clear(b.vectors[id])
+	b.callers = nil
+	return s.native.ReadVectors(ctx, b.ws, b.Specs[id], func(key string, v spaces.Vector, inTarget bool) {
+		if b.rows[key] == nil {
+			return
+		}
+		b.PutVector(id, key, v)
+		if !inTarget {
+			b.callers = append(b.callers, key)
+		}
+	})
 }
 
 func spaceSearchable(eng *storage.Engram) bool {
@@ -162,7 +180,7 @@ func (s *semanticEngine) scan(ctx context.Context, b *spaceBatch) error {
 	b.revision = s.vault(b.ws).revision.Load()
 	b.ids = nil
 	clear(b.rows)
-	return s.engine.store.ScanEngrams(ctx, b.ws, func(eng *storage.Engram) error {
+	err := s.engine.store.ScanEngrams(ctx, b.ws, func(eng *storage.Engram) error {
 		if !spaceSearchable(eng) {
 			return nil
 		}
@@ -171,17 +189,14 @@ func (s *semanticEngine) scan(ctx context.Context, b *spaceBatch) error {
 		b.rows[id] = eng
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	sort.Strings(b.ids)
+	return nil
 }
 
-func (s *semanticEngine) currentVector(b *spaceBatch, id string) (spaces.Vector, error) {
-	row := b.rows[id]
-	rev, _ := b.SearchableRevision(id)
-	v := spaces.Vector{Origin: spaces.Generated, InputRev: rev, Values: row.Embedding}
-	if row.CallerVector {
-		v.Origin = spaces.Caller
-	}
-	return v, nil
-}
+var errStaleSpaceScan = errors.New("embedding space changed during scan")
 
 func (s *semanticEngine) stageNative(ctx context.Context, b *spaceBatch, space spaces.SpaceID, ids []string) error {
 	vectors := make(map[storage.ULID]spaces.Vector)
@@ -193,19 +208,13 @@ func (s *semanticEngine) stageNative(ctx context.Context, b *spaceBatch, space s
 	if len(vectors) == 0 {
 		return nil
 	}
-	return s.native.StageVectors(ctx, b.ws, b.Specs[space], vectors)
+	err := s.native.StageVectors(ctx, b.ws, b.Specs[space], vectors)
+	if errors.Is(err, spaces.ErrNotReady) {
+		return errStaleSpaceScan
+	}
+	return err
 }
 
 func (s *semanticEngine) callerEmbedding(ws [8]byte, id storage.ULID) (bool, error) {
 	return s.native.CallerEmbedding(ws, id)
-}
-
-func (s *semanticEngine) stageSwitch(ctx context.Context, b *spaceBatch, target spaces.Space) error {
-	var callers []string
-	for _, key := range b.ids {
-		if v, ok := b.Vector(target.ID, key); ok && v.Origin == spaces.Caller {
-			callers = append(callers, key)
-		}
-	}
-	return s.stageNative(ctx, b, target.ID, callers)
 }

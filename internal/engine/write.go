@@ -156,13 +156,6 @@ func (e *Engine) reinforceDuplicate(ctx context.Context, ws [8]byte, eng *storag
 func (e *Engine) persistInline(ctx context.Context, p *preparedWrite) {
 	id := p.eng.ID
 	var flags uint16
-	if len(p.eng.Embedding) > 0 {
-		if err := e.hnswRegistry.Insert(ctx, p.ws, id, p.eng.Embedding); err != nil {
-			slog.Warn("engine: client embedding not inserted into HNSW", "id", id.String(), "err", err)
-		} else {
-			flags |= plugin.DigestEmbed
-		}
-	}
 	if p.eng.Summary != "" {
 		flags |= plugin.DigestSummarized
 	}

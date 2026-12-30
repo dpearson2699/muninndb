@@ -74,16 +74,21 @@ func upgradeSpaceFixture(t *testing.T, setup func(*pebble.Batch)) v2storage.View
 }
 
 func TestSpaceUpgrade(t *testing.T) {
-	active, spec := fixtureSpace(t, "serving", 2)
+	configured, spec := fixtureSpace(t, "serving", 2)
+	spec.Revision += "-refresh-4"
+	refreshedID, err := spec.ID()
+	must(t, err)
+	active := spaces.Space{ID: refreshedID, Dim: spec.Dim}
 	previous, old := fixtureSpace(t, "rollback", 3)
 	desired, next := fixtureSpace(t, "shadow", 4)
 	caller := id
 	caller[1]++
-	m := storage.ActiveManifest(active, spec, active.ID)
+	m := storage.ActiveManifest(active, spec, configured.ID)
 	m.State.Previous, m.State.Desired = previous, desired
 	m.State.Epoch, m.State.Cursor = 7, types.ULID(id).String()
 	m.State.Enumerated = true
 	m.Completed, m.Total = 1, 2
+	m.SampleRev, m.RolledBackFrom, m.RepairMissing = 17, previous.ID, true
 	m.Specs[previous.ID], m.Specs[desired.ID] = old, next
 	m.Configured[previous.ID], m.Configured[desired.ID] = previous.ID, desired.ID
 	m.Frozen[previous.ID] = stamp.Add(time.Hour)
@@ -130,6 +135,16 @@ func TestSpaceUpgrade(t *testing.T) {
 	must(t, err)
 	if !ok || cursor.After != hex.EncodeToString(id[:]) || !cursor.Enumerated || len(cursor.Frozen) != len(m.Frozen) {
 		t.Fatalf("cursor %+v", cursor)
+	}
+	progress := cursor.Progress
+	if progress == nil || progress.Completed != m.Completed || progress.Total != m.Total || progress.SampleRev != m.SampleRev ||
+		progress.RolledBackFrom != m.RolledBackFrom || progress.RepairMissing != m.RepairMissing {
+		t.Fatalf("transition progress %+v", progress)
+	}
+	for key, want := range m.Configured {
+		if got := progress.Configured[key]; got != want {
+			t.Fatalf("configured space for %x = %x, want %x", key, got, want)
+		}
 	}
 	for key, until := range m.Frozen {
 		if !cursor.Frozen[hex.EncodeToString(key[:])].Equal(until) {

@@ -75,7 +75,7 @@ var appendInfra = map[string]bool{
 var appendReadOnly = map[string]bool{
 	"VaultSpaceStatus": true,
 	"Activate":         true, "ActivateWithStructuredFilter": true, "ActivityCounts": true,
-	"CountChildren": true, "CountEmbedded": true, "EmbedStats": true,
+	"CountChildren": true, "EmbeddingCoverage": true, "EmbedStats": true,
 	"Explain": true, "ExportGraph": true, "ExportVault": true, "FindByEntity": true,
 	"FindSimilarEntities": true, "GetAnnotations": true, "GetAssociations": true,
 	"GetAssociationsBatch": true, "GetContradictions": true, "GetContradictionReport": true,

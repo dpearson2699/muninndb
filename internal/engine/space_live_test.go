@@ -3,23 +3,29 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/provider"
 	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/erf"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -122,6 +128,10 @@ func spaceWait(t *testing.T, e *Engine, match func(SpaceStatus) bool) SpaceStatu
 	return status
 }
 
+func (c *spaceClient) spec(model string) spaces.SpaceSpec {
+	return spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: model, Dim: c.dim, Revision: "1", Truncation: "256", Pooling: "cls", Quantization: "float32", Normalization: "l2"}
+}
+
 func openV2SpaceEngine(t *testing.T, dir, model string, c *spaceClient, clock *spaceClock, off bool) (*Engine, func()) {
 	t.Helper()
 	wall := policy.NewManualClock(clock.Now().UnixNano())
@@ -131,13 +141,12 @@ func openV2SpaceEngine(t *testing.T, dir, model string, c *spaceClient, clock *s
 	store := v2bridge.New(runtime, wall)
 	index := fts.NewV2Index(store)
 	reg := hnsw.NewV2Registry(store, budget)
-	spec := spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: model, Dim: c.dim, Revision: "1", Truncation: "256", Pooling: "cls", Quantization: "float32", Normalization: "l2"}
 	cfg := EngineConfig{
 		Store: store, AuthStore: auth.NewV2Store(runtime, wall), FTSIndex: index, HNSWRegistry: reg, Embedder: c,
 		ActivationEngine: activation.New(store, activation.NewFTSAdapter(index), activation.NewHNSWAdapter(reg), c),
 	}
 	if model != "" {
-		cfg.Spaces = &SpaceConfig{Clock: clock, Bundled: c.bundled, Dimension: c.dimension, Spec: spec, Passage: passageClient{c}, CalibrationDisabled: off}
+		cfg.Spaces = &SpaceConfig{Clock: clock, Bundled: c.bundled, Dimension: c.dimension, Spec: c.spec(model), Passage: passageClient{c}, CalibrationDisabled: off}
 	}
 	e := NewEngine(cfg)
 	stop := sync.OnceFunc(func() { e.Stop(); require.NoError(t, store.Close()) })
@@ -312,6 +321,8 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "quince blossom"})
 	require.NoError(t, err)
+	removed, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "plum blossom"})
+	require.NoError(t, err)
 	e.WaitWriteTimeIdle()
 	ws := e.store.ResolveVaultPrefix("library")
 	require.Eventually(t, func() bool { return !e.semantic.vault(ws).running.Load() }, 5*time.Second, 5*time.Millisecond)
@@ -334,6 +345,8 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 	require.False(t, res.SemanticDegraded)
 	require.NotEmpty(t, res.Activations)
 	require.Equal(t, caller.ID, res.Activations[0].ID)
+	_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: "library", ID: removed.ID, Hard: true})
+	require.NoError(t, err)
 	close(client.block)
 	snapshot := waitForJob(t, e, job.ID, 5*time.Second).Snapshot()
 	require.Empty(t, snapshot.Error)
@@ -346,6 +359,20 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 	vec, err := e.store.GetEmbedding(ctx, ws, id)
 	require.NoError(t, err)
 	require.InDeltaSlice(t, []float32{1, 0}, vec, 0.01)
+
+	added, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "peach blossom", Embedding: []float32{1, 0}})
+	require.NoError(t, err)
+	key, err := storage.ParseULID(added.ID)
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	spaceWait(t, e, func(SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	_, err = e.RollbackVaultSpace(ctx, "library")
+	require.NoError(t, err)
+	spaceWait(t, e, func(SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
+	row, err := e.store.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	require.True(t, row.CallerVector)
+	require.Equal(t, []float32{1, 0}, row.Embedding)
 }
 
 func TestLiveSpaceInvalidCaller(t *testing.T) {
@@ -481,6 +508,11 @@ func TestLiveSpaceHistory(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.Evolve(ctx, "library", added.ID, "maple", "planting", []float32{1, 0, 0}, "")
 	require.NoError(t, err)
+	from, until := clock.Now().Add(-time.Hour), clock.Now()
+	expired, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "garden", Content: "pine", ValidFrom: &from, ValidUntil: &until})
+	require.NoError(t, err)
+	pine, err := storage.ParseULID(expired.ID)
+	require.NoError(t, err)
 	e.WaitWriteTimeIdle()
 	spaceWait(t, e, func(s SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
 	_, err = e.RollbackVaultSpace(ctx, "library")
@@ -492,6 +524,9 @@ func TestLiveSpaceHistory(t *testing.T) {
 		v, err := e.store.GetEmbedding(ctx, ws, later)
 		return err == nil && len(v) == 2 && !e.semantic.vault(ws).running.Load()
 	}, 5*time.Second, 5*time.Millisecond)
+	v, err := e.store.GetEmbedding(ctx, ws, pine)
+	require.NoError(t, err)
+	require.Len(t, v, 2)
 }
 
 func TestLiveSpaceLifecycle(t *testing.T) {
@@ -648,6 +683,39 @@ func TestLiveSpaceBootRecovery(t *testing.T) {
 	}, time.Second, time.Millisecond)
 }
 
+func TestCallerWriteBeforeModelReconciliation(t *testing.T) {
+	ctx := t.Context()
+	manager := provider.NewManager(provider.ManagerConfig{Name: "test", InitialState: provider.StateDegradedTransient})
+	t.Cleanup(manager.Stop)
+	client := &spaceClient{manager: manager, dim: 2}
+	e, _ := openV2SpaceEngine(t, t.TempDir(), "current", client, new(spaceClock), true)
+	bridge := e.store.(*v2bridge.Store)
+	ws := bridge.ResolveVaultPrefix("library")
+	_, err := bridge.WriteEngram(ctx, ws, &storage.Engram{Concept: "orchard", Content: "apple"})
+	require.NoError(t, err)
+	previous := client.spec("abandoned")
+	id, err := previous.ID()
+	require.NoError(t, err)
+	pending := storage.ActiveManifest(spaces.Space{ID: id, Dim: previous.Dim}, previous, id)
+	pending.State.Active = spaces.Space{}
+	require.NoError(t, bridge.SaveManifest(ctx, ws, pending))
+
+	req := &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}}
+	_, err = e.Write(ctx, req)
+	require.ErrorIs(t, err, spaces.ErrTransition)
+	require.EqualValues(t, 1, bridge.GetVaultCount(ctx, ws))
+	require.Equal(t, provider.StateHealthy, manager.RecordProbeOutcome(manager.Generation(), nil))
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.Active != nil && s.Active.Model == "current" })
+	written, err := e.Write(ctx, req)
+	require.NoError(t, err)
+	key, err := storage.ParseULID(written.ID)
+	require.NoError(t, err)
+	row, err := bridge.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	require.True(t, row.CallerVector)
+	require.Equal(t, req.Embedding, row.Embedding)
+}
+
 func TestLiveCalibrationBundledOptOut(t *testing.T) {
 	c := &spaceClient{dim: 384, bundled: true}
 	e, _ := openV2SpaceEngine(t, t.TempDir(), "bge-small-en-v1.5", c, new(spaceClock), true)
@@ -706,6 +774,153 @@ func TestV2RejectedEmbeddedWrite(t *testing.T) {
 	_, err := e.Write(t.Context(), &mbp.WriteRequest{Vault: "dangling", Concept: "tree", Content: "pear", Embedding: []float32{1, 0}, Associations: []mbp.Association{{TargetID: storage.NewULID().String(), RelType: uint16(storage.RelSupports), Weight: .5}}})
 	require.Error(t, err)
 	require.False(t, e.VaultNameExists("dangling"))
+}
+
+func importSpaceFixture(t *testing.T, clock *spaceClock, count int, includeTextOnly bool) (string, []storage.ULID) {
+	t.Helper()
+	dir := t.TempDir()
+	ws := keys.VaultPrefix("library")
+	db, err := pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{})
+	require.NoError(t, err)
+	batch := db.NewBatch()
+	require.NoError(t, batch.Set([]byte("\xffmig_ver"), binary.BigEndian.AppendUint64(nil, 6), nil))
+	require.NoError(t, batch.Set([]byte("\x2f\x02schema_version"), binary.BigEndian.AppendUint64(nil, 1), nil))
+	require.NoError(t, batch.Set(keys.VaultMetaKey(ws), []byte("library"), nil))
+	ids := make([]storage.ULID, count)
+	for i := range ids {
+		binary.BigEndian.PutUint64(ids[i][8:], uint64(i+1))
+		key := ids[i]
+		stamp := clock.Now().Add(time.Duration(i-count) * time.Second)
+		raw, err := erf.EncodeV2(&erf.Engram{ID: key, Concept: "orchard", Content: fmt.Sprintf("pear %d", i),
+			State: uint8(storage.StateActive), CreatedAt: stamp, UpdatedAt: stamp, LastAccess: stamp})
+		require.NoError(t, err)
+		require.NoError(t, batch.Set(keys.EngramKey(ws, key), raw, nil))
+		switch i {
+		case 0:
+			if includeTextOnly {
+				plain := keys.VaultPrefix("text-only")
+				require.NoError(t, batch.Set(keys.VaultMetaKey(plain), []byte("text-only"), nil))
+				require.NoError(t, batch.Set(keys.EngramKey(plain, key), raw, nil))
+			}
+			require.NoError(t, batch.Set(keys.EmbeddingKey(ws, key), erf.EncodeQuantizedEmbedding([]float32{1, 0, 0}), nil))
+		case 1, count - 1:
+			require.NoError(t, batch.Set(keys.EmbeddingKey(ws, key), erf.EncodeQuantizedEmbedding([]float32{0, 1, 0}), nil))
+			require.NoError(t, batch.Set(keys.CallerEmbeddingKey(ws, key), []byte{1}, nil))
+		}
+	}
+	require.NoError(t, batch.Commit(pebble.Sync))
+	require.NoError(t, batch.Close())
+	require.NoError(t, db.Close())
+	session, err := upgrade.EnsureV2(dir, upgrade.Options{Target: upgrade.NewTarget(), AppliedAt: clock.Now()})
+	require.NoError(t, err)
+	require.NoError(t, session.Close())
+	return filepath.Join(dir, "pebble-v2"), ids
+}
+
+func TestImportedSpaceBackfill(t *testing.T) {
+	const count = 600
+	clock := new(spaceClock)
+	dir, ids := importSpaceFixture(t, clock, count, true)
+	client := &spaceClient{dim: 3, block: make(chan struct{}), started: make(chan struct{})}
+	e, _ := openV2SpaceEngine(t, dir, "configured", client, clock, true)
+	spaceWait(t, e, func(s SpaceStatus) bool { return s.Active == nil && s.Shadow != nil })
+	added, err := e.Write(t.Context(), &mbp.WriteRequest{Vault: "library", Concept: "citrus", Content: "lemon", Embedding: []float32{0, 1, 0}})
+	close(client.block)
+	require.NoError(t, err)
+	newCaller, err := storage.ParseULID(added.ID)
+	require.NoError(t, err)
+	for _, name := range []string{"library", "text-only"} {
+		vault := e.semantic.vault(keys.VaultPrefix(name))
+		require.Eventually(t, func() bool {
+			if vault.running.Load() {
+				return false
+			}
+			status, err := e.VaultSpaceStatus(t.Context(), name)
+			return err == nil && status.Active != nil && status.Active.Model == "configured"
+		}, 30*time.Second, 10*time.Millisecond, name)
+	}
+	require.Equal(t, 1, e.hnswRegistry.VaultVectors(keys.VaultPrefix("text-only")))
+	seen := 0
+	err = e.store.ScanEngrams(t.Context(), keys.VaultPrefix("library"), func(eng *storage.Engram) error {
+		want := []float32{0, 0, 1}
+		supplied := eng.ID == ids[1] || eng.ID == ids[count-1] || eng.ID == newCaller
+		if supplied {
+			want = []float32{0, 1, 0}
+		}
+		if eng.CallerVector != supplied || !slices.Equal(eng.Embedding, want) {
+			return fmt.Errorf("memory %s has vector %v, caller %t", eng.ID, eng.Embedding, eng.CallerVector)
+		}
+		seen++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, count+1, seen)
+}
+
+func TestSpaceRecoversIncompleteCutover(t *testing.T) {
+	const count = 513
+	ctx := t.Context()
+	clock := new(spaceClock)
+	dir, ids := importSpaceFixture(t, clock, count, false)
+	client := &spaceClient{dim: 3, block: make(chan struct{}), started: make(chan struct{})}
+	e, stop := openV2SpaceEngine(t, dir, "", client, clock, true)
+	ws := e.store.ResolveVaultPrefix("library")
+	bridge := e.store.(*v2bridge.Store)
+	spec := client.spec("configured")
+	target, err := spec.ID()
+	require.NoError(t, err)
+	manifest := storage.ActiveManifest(spaces.Space{ID: target, Dim: spec.Dim}, spec, target)
+	pending := manifest
+	pending.State.Active = spaces.Space{}
+	require.NoError(t, bridge.SaveManifest(ctx, ws, pending))
+	ptr, _, err := bridge.ActiveSpacePtr(ctx, ws)
+	require.NoError(t, err)
+	for _, id := range ids[count-256:] {
+		_, err = bridge.PutVector(ctx, ws, id, ptr.DesiredSpaceID, codec.Vector{
+			Origin: codec.VectorOriginGenerated, InputRev: 1, Dim: 3, Codec: codec.VectorCodecRawFloat32, Float32: []float32{1, 0, 0},
+		})
+		require.NoError(t, err)
+	}
+	manifest.State.Enumerated = true
+	manifest.SampleRev = 1
+	manifest.Total, manifest.Completed = count, count
+	require.NoError(t, bridge.SaveManifest(ctx, ws, manifest))
+	stop()
+
+	e, _ = openV2SpaceEngine(t, dir, "configured", client, clock, true)
+	select {
+	case <-client.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("repair did not start")
+	}
+	worker := SpaceEmbeddingStore(e, plugin.NewStoreAdapter(e.store, e.hnswRegistry))
+	work, err := worker.PendingEngrams(ctx, plugin.DigestEmbed, count)
+	require.NoError(t, err)
+	for _, span := range work.Ranges {
+		it := worker.ScanPending(ctx, span)
+		assert.False(t, it.Next())
+		require.NoError(t, it.Close())
+	}
+	close(client.block)
+	require.Eventually(t, func() bool {
+		return !e.semantic.vault(ws).running.Load() && e.hnswRegistry.VaultVectors(ws) == count
+	}, 30*time.Second, 10*time.Millisecond)
+	work, err = e.store.PendingEngrams(ctx, plugin.DigestEmbed, count)
+	require.NoError(t, err)
+	assert.Zero(t, work.Total)
+	for i, id := range ids {
+		eng, err := e.store.GetEngram(ctx, ws, id)
+		require.NoError(t, err)
+		supplied := i == 1 || i == count-1
+		require.Equal(t, supplied, eng.CallerVector)
+		want := []float32{0, 0, 1}
+		if supplied {
+			want = []float32{0, 1, 0}
+		} else if i >= count-256 {
+			want = []float32{1, 0, 0}
+		}
+		require.Equal(t, want, eng.Embedding)
+	}
 }
 
 func TestEmbeddedSpaceTransition(t *testing.T) {

@@ -680,15 +680,110 @@ func TestEngineEnrichmentAndPending(t *testing.T) {
 	require.Equal(t, "fruit trees", e.Summary)
 	require.Equal(t, []float32{0, 1}, e.Embedding)
 	require.False(t, e.CallerVector)
-	next := f.write(t, "blossom")
-	work, err := f.PendingEngrams(ctx, 2, 10)
+	inline := f.write(t, "pear", 1, 0)
+	generated, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "plum", Content: "purple", Embedding: []float32{0, 1}})
 	require.NoError(t, err)
+	for _, id := range []storage.ULID{inline, generated} {
+		flags, err := f.GetDigestFlags(ctx, ws, id)
+		require.NoError(t, err)
+		assert.EqualValues(t, v2.DigestEmbed, flags)
+	}
+	caller := f.write(t, "apricot")
+	ptr, _, err := f.ActiveSpacePtr(ctx, ws)
+	require.NoError(t, err)
+	_, err = f.PutVector(ctx, ws, caller, ptr.ServingSpaceID, codec.Vector{Origin: codec.VectorOriginCaller, Codec: codec.VectorCodecRawFloat32, Dim: 2, Float32: []float32{1, 0}})
+	require.NoError(t, err)
+	flags, err := f.GetDigestFlags(ctx, ws, caller)
+	require.NoError(t, err)
+	require.Zero(t, flags)
+	row, err := f.GetEngram(ctx, ws, caller)
+	require.NoError(t, err)
+	concurrent := v2bridge.New(beforeSubmitBackend{f.db, func() {
+		require.NoError(t, f.TouchAccess(ctx, ws, caller))
+	}}, f.clock)
+	concurrent.VaultPrefix("sample")
+	require.NoError(t, concurrent.SetDigestFlagIfLive(ctx, ws, caller, v2.DigestEmbed, storage.EnrichmentInputHash(row)))
+	flags, err = f.GetDigestFlags(ctx, ws, caller)
+	require.NoError(t, err)
+	require.EqualValues(t, v2.DigestEmbed, flags)
+	next := f.write(t, "blossom")
+	expired := f.write(t, "harvest")
+	_, err = f.StampValidUntil(ctx, ws, expired, time.Unix(0, f.clock.NowUnixNano()), false)
+	require.NoError(t, err)
+	work, err := f.PendingEngrams(ctx, v2.DigestEmbed, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, work.Total)
 	require.Len(t, work.Ranges, 1)
 	it := f.OpenPending(ctx, work.Ranges[0])
 	require.True(t, it.Next())
 	require.Equal(t, next, it.Engram().ID)
 	require.False(t, it.Next())
 	require.NoError(t, it.Close())
+	f.check(t)
+}
+
+func TestPendingAfterVectorRestore(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	generated := f.write(t, "plum")
+	legacy := f.write(t, "apple")
+	spec := spaces.EmbeddedSpec(2)
+	sid, err := spec.ID()
+	require.NoError(t, err)
+	manifest := storage.ActiveManifest(spaces.Space{ID: sid, Dim: 2}, spec, sid)
+	manifest.State.Active = spaces.Space{}
+	require.NoError(t, f.SaveManifest(ctx, ws, manifest))
+	_, err = f.WriteEngram(ctx, ws, &storage.Engram{
+		Concept: "pear", Content: "green", Embedding: []float32{1, 0}, CallerVector: true,
+		InitialSpace: &storage.InitialSpace{Native: &manifest},
+	})
+	require.NoError(t, err)
+	const exclude = v2.DigestEmbed | v2.DigestEmbedFailed
+	before, err := f.PendingEngrams(ctx, exclude, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, before.Total)
+	require.Len(t, before.Ranges, 1)
+	ptr, _, err := f.ActiveSpacePtr(ctx, ws)
+	require.NoError(t, err)
+	for id, origin := range map[storage.ULID]codec.VectorOrigin{
+		generated: codec.VectorOriginGenerated,
+		legacy:    codec.VectorOriginLegacyUnattributed,
+	} {
+		_, err = f.PutVector(ctx, ws, id, ptr.DesiredSpaceID, codec.Vector{
+			InputRev: 1, Origin: origin, Codec: codec.VectorCodecRawFloat32, Dim: 2, Float32: []float32{1, 0},
+		})
+		require.NoError(t, err)
+	}
+	checkCoverage := func(want int64) {
+		t.Helper()
+		embedded, total, err := f.EmbeddingCoverage(ctx, ws, func(*storage.Engram) bool { return true })
+		require.NoError(t, err)
+		assert.Equal(t, want, embedded)
+		assert.EqualValues(t, 3, total)
+	}
+	checkCoverage(0)
+	manifest.State.Active = manifest.State.Desired
+	require.NoError(t, f.SaveManifest(ctx, ws, manifest))
+	require.NoError(t, f.Close())
+	f = open(t, f.dir)
+	checkCoverage(2)
+	work, err := f.PendingEngrams(ctx, exclude, 10)
+	require.NoError(t, err)
+	require.Len(t, work.Ranges, 1)
+	assert.Equal(t, []storage.ULID{legacy}, work.Ranges[0].IDs)
+	it := f.OpenPending(ctx, before.Ranges[0])
+	var pending []storage.ULID
+	for it.Next() {
+		pending = append(pending, it.Engram().ID)
+	}
+	require.NoError(t, it.Close())
+	assert.Equal(t, []storage.ULID{legacy}, pending)
+	enrichment, err := f.PendingEngrams(ctx, storage.DigestEnrichFlag, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, enrichment.Total)
+	count, err := f.CountEmbeddedInVault(ctx, ws, v2.DigestEmbed)
+	require.NoError(t, err)
+	require.Zero(t, count)
 	f.check(t)
 }
 
@@ -771,9 +866,9 @@ func TestResetEmbeddingStages(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws
 	failed := f.write(t, "failed")
-	both := f.write(t, "both")
+	both := f.write(t, "both", 1, 0)
 	require.NoError(t, f.SetDigestFlag(ctx, ws, failed, 0x80))
-	require.NoError(t, f.SetDigestFlag(ctx, ws, both, 0x82))
+	require.NoError(t, f.SetDigestFlag(ctx, ws, both, v2.DigestEmbedFailed))
 	n, err := f.ResetEmbeddings(ctx, ws)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, n)

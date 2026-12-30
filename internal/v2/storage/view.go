@@ -855,6 +855,36 @@ func (k *viewKeywords) DocLedger(id [16]byte) (codec.FTSDocLedger, bool, error) 
 
 type viewVectors pinnedView
 
+func (v *viewVectors) ServingCoverage(ctx context.Context, searchable func(*codec.HeaderV2) bool) (embedded, total int64, err error) {
+	view := (*pinnedView)(v)
+	ptr, _, err := view.ActiveSpacePtr()
+	if err != nil {
+		return 0, 0, err
+	}
+	var decoder codec.VectorDecoder
+	decode := func(_, raw []byte) (codec.Vector, error) { return decoder.DecodeBorrowed(raw) }
+	headers := prefix.VaultKindRange(prefix.VaultAuthoritative, v.scope, prefix.KindAuthHeaderV2)
+	err = scanView(view, headers.Lower, headers.Upper, false, func(_, raw []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		h, err := codec.DecodeHeaderV2(raw)
+		if err != nil || !searchable(h) {
+			return false, err
+		}
+		total++
+		if !ptr.HasServing {
+			return false, nil
+		}
+		vec, found, err := readSpaceRow(view, prefix.VectorKey(v.scope, ptr.ServingSpaceID, h.ID), decode)
+		if found && vec.InputRev == h.InputRev && vec.Origin != codec.VectorOriginLegacyUnattributed {
+			embedded++
+		}
+		return false, err
+	})
+	return embedded, total, err
+}
+
 func (v *viewVectors) GetSpaceSpec(spaceID [32]byte) (codec.SpaceSpec, bool, error) {
 	raw, closer, err := v.root.snap.Get(prefix.SpaceSpecKey(v.scope, spaceID))
 	if errors.Is(err, pebble.ErrNotFound) {

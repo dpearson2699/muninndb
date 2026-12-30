@@ -277,6 +277,7 @@ type VectorDeltaRecord struct {
 }
 
 type VectorReader interface {
+	ServingCoverage(ctx context.Context, searchable func(*codec.HeaderV2) bool) (embedded, total int64, err error)
 	GetSpaceSpec(spaceID [32]byte) (codec.SpaceSpec, bool, error)
 	GetVector(spaceID [32]byte, id [16]byte) (codec.Vector, bool, error)
 	ExactSearch(spaceID [32]byte, query []float32, topK int, shadowBudget int, filterRetired bool) (live, shadows []ScoredID, err error)

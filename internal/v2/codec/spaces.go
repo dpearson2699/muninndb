@@ -2,7 +2,9 @@ package codec
 
 import (
 	"bytes"
+	"maps"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/v2/calibration"
@@ -21,8 +23,26 @@ type SpaceProgress struct {
 	SampleRev        uint64
 	RolledBackFrom   [32]byte
 	RepairMissing    bool
-	Configured       map[[32]byte][32]byte
+	Configured       ConfiguredSpaces
 }
+
+type ConfiguredSpaces map[[32]byte][32]byte
+
+func (m ConfiguredSpaces) EncodeMsgpack(enc *msgpack.Encoder) error {
+	if err := enc.EncodeMapLen(len(m)); err != nil {
+		return err
+	}
+	ids := slices.SortedFunc(maps.Keys(m), func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	for _, id := range ids {
+		if err := enc.EncodeMulti(id, m[id]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type SpaceTransitionCursor struct {
 	Progress   *SpaceProgress `msgpack:",omitempty"`
 	After      string

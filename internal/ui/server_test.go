@@ -185,8 +185,8 @@ func (m *mockEngine) StartReembedVault(ctx context.Context, vaultName, modelName
 	return &vaultjob.Job{ID: "mock-reembed-job", Operation: "reembed", Source: vaultName, Target: vaultName}, nil
 }
 
-func (m *mockEngine) CountEmbedded(ctx context.Context, vault string) int64 {
-	return 0
+func (m *mockEngine) EmbeddingCoverage(ctx context.Context, vault string) (embedded, total int64, err error) {
+	return 0, 0, nil
 }
 
 func (m *mockEngine) Observability(ctx context.Context, version string, uptimeSeconds int64) (*engine.ObservabilitySnapshot, error) {

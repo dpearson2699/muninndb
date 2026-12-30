@@ -33,6 +33,7 @@ type EngineOperations interface {
 	CountWithFlag(ctx context.Context, flag uint16) (int64, error)
 	DeclaredContradictions(ctx context.Context, wsPrefix [8]byte, maxScan int) (DeclaredContradictionScan, error)
 	DeleteVaultNameOnly(ctx context.Context, name string, ws [8]byte) error
+	EmbeddingCoverage(ctx context.Context, ws [8]byte, searchable func(*Engram) bool) (embedded, total int64, err error)
 	EngramIDsByCreatedRange(ctx context.Context, wsPrefix [8]byte, since, until time.Time, limit int) ([]ULID, error)
 	EngramIDsByCreatedRangeNewestFirst(ctx context.Context, wsPrefix [8]byte, since, until time.Time, limit int) ([]ULID, error)
 	EngramLastAccessNs(wsPrefix [8]byte, id ULID) int64

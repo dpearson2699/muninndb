@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"time"
 
 	rt "github.com/scrypster/muninndb/internal/runtime"
@@ -107,11 +108,7 @@ func (s *Store) SaveManifest(ctx context.Context, ws [8]byte, m storage.SpaceMan
 		}
 		commands = append(commands, change)
 	}
-	info := &codec.SpaceProgress{Total: m.Total, Completed: m.Completed, SampleRev: m.SampleRev, RepairMissing: m.RepairMissing, RolledBackFrom: m.RolledBackFrom, Configured: map[[32]byte][32]byte{}}
-	for sid, configured := range m.Configured {
-		info.Configured[sid] = configured
-	}
-	cursor := v2.SpaceTransitionCursor{After: state.Cursor, Enumerated: state.Enumerated, Frozen: map[string]time.Time{}, Progress: info}
+	cursor := v2.SpaceTransitionCursor{After: state.Cursor, Enumerated: state.Enumerated, Frozen: map[string]time.Time{}, Progress: m.Progress()}
 	for sid, until := range m.Frozen {
 		if sid == (spaces.SpaceID{}) && m.Legacy && state.Previous.ID == sid && ptr.HasServing && active != ptr.ServingSpaceID {
 			sid = ptr.ServingSpaceID
@@ -150,6 +147,17 @@ func servingVector(v v2.View, key id) (codec.Vector, bool, error) {
 	return vectorFor(v, key, ptr.ServingSpaceID)
 }
 
+func (s *Store) EmbeddingCoverage(ctx context.Context, ws [8]byte, searchable func(*storage.Engram) bool) (embedded, total int64, err error) {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return 0, 0, emptyVaultError(err)
+	}
+	defer v.Close()
+	return v.Vectors().ServingCoverage(ctx, func(h *codec.HeaderV2) bool {
+		return searchable(record(h, ""))
+	})
+}
+
 func (s *Store) CallerEmbedding(ws [8]byte, k id) (bool, error) {
 	v, err := s.Pin(context.Background(), ws)
 	if err != nil {
@@ -160,12 +168,50 @@ func (s *Store) CallerEmbedding(ws [8]byte, k id) (bool, error) {
 	return ok && vec.Origin == codec.VectorOriginCaller, err
 }
 
-func (s *Store) ReadVectors(ws [8]byte, spec spaces.SpaceSpec, visit func(string, spaces.Vector)) error {
+func legacyCallerSpaces(v v2.View, target codec.SpaceSpec) ([][32]byte, error) {
+	ptr, _, err := v.ActiveSpacePtr()
+	if err != nil || ptr.HasPrevious || ptr.DesiredSpaceID != target.SpaceID() {
+		return nil, err
+	}
+	if ptr.HasServing {
+		const (
+			firstServingEpoch       = 1
+			firstReplacementBuild   = firstServingEpoch + 1
+			firstReplacementCutover = firstReplacementBuild + 1
+			firstReclaimEpoch       = firstReplacementCutover + 1
+		)
+		if ptr.ServingSpaceID != ptr.DesiredSpaceID || ptr.Epoch >= firstReclaimEpoch {
+			return nil, nil
+		}
+		cursor, _, err := v.SpaceTransitionCursor(ptr.DesiredSpaceID)
+		if err != nil {
+			return nil, err
+		}
+		if !cursor.Enumerated || cursor.Progress == nil || cursor.Progress.RolledBackFrom != [32]byte{} {
+			return nil, nil
+		}
+	}
+	var legacy [][32]byte
+	for _, model := range []string{"FloatVector", "AffineVector", "InlineVector", "SpaceVector"} {
+		source := codec.SpaceSpec{Provider: "legacy", Model: model, Dim: target.Dim}
+		key := source.SpaceID()
+		_, found, err := v.Vectors().GetSpaceSpec(key)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			legacy = append(legacy, key)
+		}
+	}
+	return legacy, nil
+}
+
+func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSpec, visit func(string, spaces.Vector, bool)) error {
 	row, err := rt.StorageSpec(spec)
 	if err != nil {
 		return err
 	}
-	v, err := s.Pin(context.Background(), ws)
+	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return err
 	}
@@ -175,10 +221,30 @@ func (s *Store) ReadVectors(ws [8]byte, spec spaces.SpaceSpec, visit func(string
 		return err
 	}
 	sid := row.SpaceID()
+	legacy, err := legacyCallerSpaces(v, row)
+	if err != nil {
+		return err
+	}
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		vec, ok, err := vectorFor(v, k, sid)
 		if err != nil {
 			return err
+		}
+		inTarget := ok
+		if !ok || vec.Origin != codec.VectorOriginCaller {
+			for _, key := range legacy {
+				caller, found, err := vectorFor(v, k, key)
+				if err != nil {
+					return err
+				}
+				if found && caller.Origin == codec.VectorOriginCaller {
+					vec, ok, inTarget = caller, true, false
+					break
+				}
+			}
 		}
 		if !ok {
 			continue
@@ -194,7 +260,7 @@ func (s *Store) ReadVectors(ws [8]byte, spec spaces.SpaceSpec, visit func(string
 		} else if vec.Origin == codec.VectorOriginLegacyUnattributed {
 			origin = spaces.LegacyUnattributed
 		}
-		visit(k.String(), spaces.Vector{Values: vec.ToFloat32(), Origin: origin, InputRev: binary.BigEndian.Uint64(hash[:])})
+		visit(k.String(), spaces.Vector{Values: vec.ToFloat32(), Origin: origin, InputRev: binary.BigEndian.Uint64(hash[:])}, inTarget)
 	}
 	return nil
 }
@@ -215,18 +281,18 @@ func (s *Store) StageVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceS
 			return err
 		}
 		if e == nil {
-			continue
+			return spaces.ErrNotReady
 		}
 		hash := storage.EnrichmentInputHash(e)
 		if binary.BigEndian.Uint64(hash[:]) != vec.InputRev {
-			continue
+			return spaces.ErrNotReady
 		}
 		h, ok, err := v.Memories().GetHeader(k)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			continue
+			return spaces.ErrNotReady
 		}
 		origin := codec.VectorOriginGenerated
 		if vec.Origin == spaces.Caller {
@@ -237,6 +303,9 @@ func (s *Store) StageVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceS
 			return err
 		}
 		if _, err = s.SubmitPinned(ctx, v.Stamp(), cmd); err != nil {
+			if errors.Is(err, v2.ErrNotFound) || errors.Is(err, v2.ErrConflict) || errors.Is(err, v2.ErrCallerVectorProtected) {
+				return spaces.ErrNotReady
+			}
 			return err
 		}
 	}
@@ -291,6 +360,9 @@ func (s *Store) WriteCalibration(ctx context.Context, ws [8]byte, sid spaces.Spa
 func prepareServing(ptr codec.ActiveSpacePtr, width int) ([32]byte, []v2.Prepared, error) {
 	if ptr.HasServing {
 		return ptr.ServingSpaceID, nil, nil
+	}
+	if ptr.HasDesired {
+		return [32]byte{}, nil, v2.ErrConflict
 	}
 	if width <= 0 || width > 65535 {
 		return [32]byte{}, nil, codec.ErrInvalidVector
