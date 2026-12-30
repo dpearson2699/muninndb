@@ -595,6 +595,83 @@ func (b beforeSubmitBackend) Submit(ctx context.Context, g policy.Grant, p v2.Pr
 	return b.Backend.Submit(ctx, g, p)
 }
 
+func TestReceiptSweepSkipsRetiredAndReplacedVaults(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	require.NoError(t, f.CreateVault(ctx, "alpha"))
+	require.NoError(t, f.CreateVault(ctx, "gone"))
+	require.NoError(t, f.CreateVault(ctx, "sample"))
+	_, err := f.Remember(ctx, f.VaultPrefix("tail"), v2.RememberInput{Concept: "fruit", Content: "pear", OpID: "live"})
+	require.NoError(t, err)
+
+	sweep := v2bridge.New(beforeSubmitBackend{f.db, sync.OnceFunc(func() {
+		_, err := f.RetireVault(ctx, "gone", "")
+		require.NoError(t, err)
+		_, err = f.ClearVault(ctx, f.ws)
+		require.NoError(t, err)
+		_, err = f.Remember(ctx, f.ws, v2.RememberInput{Concept: "fruit", Content: "plum", OpID: "replacement"})
+		require.NoError(t, err)
+		f.clock.Advance(2 * time.Hour)
+	})}, f.clock)
+	n, err := sweep.PurgeExpiredIdempotency(ctx, time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.NoError(t, f.CreateVault(ctx, "gone"))
+	rec, err := f.CheckIdempotency(ctx, "replacement")
+	require.NoError(t, err)
+	assert.NotNil(t, rec)
+	rec, err = f.CheckIdempotency(ctx, "live")
+	require.NoError(t, err)
+	assert.Nil(t, rec)
+}
+
+func TestAssociationCleanupLeavesRetiredVaultAbsent(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	require.NoError(t, f.CreateVault(ctx, "sample"))
+	_, err := f.RetireVault(ctx, "sample", "")
+	require.NoError(t, err)
+	ws := f.ResolveVaultPrefix("sample")
+	_, err = f.GCArchivedEdges(ctx, ws)
+	require.NoError(t, err)
+	assert.False(t, f.VaultNameExists("sample"))
+	_, err = f.DecayAssocWeights(ctx, ws, time.Hour, .05, .1)
+	require.NoError(t, err)
+	require.NoError(t, f.CreateVault(ctx, "sample"))
+}
+
+func TestDecayStopsAtVaultReplacement(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	var ids [66]storage.ULID
+	for i := range ids {
+		ids[i] = f.write(t, "original")
+	}
+	var edges []storage.AssocWeightUpdate
+	for _, src := range ids {
+		for _, dst := range ids {
+			if src != dst {
+				edges = append(edges, storage.AssocWeightUpdate{WS: f.ws, Src: src, Dst: dst, Weight: .8})
+			}
+		}
+	}
+	require.NoError(t, f.UpdateAssocWeightBatch(ctx, edges))
+	f.clock.Advance(time.Hour)
+	var a, b storage.ULID
+	sweep := v2bridge.New(v2test.Publisher{Store: f.db, AfterCommit: sync.OnceFunc(func() {
+		_, err := f.ClearVault(ctx, f.ws)
+		require.NoError(t, err)
+		a, b = f.write(t, "new"), f.write(t, "edge")
+		require.NoError(t, f.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{WS: f.ws, Src: a, Dst: b, Weight: .8}}))
+		f.clock.Advance(time.Hour)
+	})}, f.clock)
+	_, err := sweep.DecayAssocWeights(ctx, f.ws, time.Hour, .05, .1)
+	require.NoError(t, err)
+	weight, err := f.GetAssocWeight(ctx, f.ws, a, b)
+	require.NoError(t, err)
+	require.Equal(t, float32(.8), weight)
+}
+
 func TestRetireForkWithDescendants(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws

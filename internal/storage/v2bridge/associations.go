@@ -369,10 +369,20 @@ func (s *Store) updateWeights(ctx context.Context, updates []storage.AssocWeight
 
 func (s *Store) DecayAssocWeights(ctx context.Context, ws [8]byte, halfLife time.Duration, minWeight float32, threshold float64) (int, error) {
 	params := v2.AssocDecay{HalfLife: halfLife, MinWeight: minWeight, ArchiveThreshold: threshold}
+	var stamp v2.Stamp
 	removed := 0
 	for {
 		p, err := v2.PrepareDecayAssocWeights(params)
-		r, err := submit[v2.AssocDecayResult](s, ctx, ws, p, err)
+		if err != nil {
+			return removed, err
+		}
+		if params.After == (v2.AssociationKey{}) {
+			stamp, err = s.cleanupStamp(ctx, ws)
+			if err != nil {
+				return 0, emptyVaultError(err)
+			}
+		}
+		r, err := submitCleanup[v2.AssocDecayResult](s, ctx, stamp, p)
 		if err != nil {
 			return removed, err
 		}

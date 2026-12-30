@@ -285,13 +285,23 @@ func (s *Store) ResetEmbeddings(ctx context.Context, ws [8]byte) (int64, error) 
 }
 
 func (s *Store) PurgeExpiredIdempotency(ctx context.Context, age time.Duration) (int, error) {
-	names, err := s.list(ctx)
+	view, err := s.catalog(ctx)
+	if err != nil {
+		return 0, err
+	}
+	dataset := view.Stamp().DatasetID
+	rows, err := view.ListVaults()
+	view.Close()
 	if err != nil {
 		return 0, err
 	}
 	total := 0
-	for _, name := range names {
-		n, err := submit[int](s, ctx, s.VaultPrefix(name), v2.PrepareCleanup(true, age), nil)
+	for _, reg := range rows {
+		if reg.AuthOnly {
+			continue
+		}
+		stamp := v2.Stamp{DatasetID: dataset, VaultID: reg.VaultID, IncarnationID: reg.IncarnationID}
+		n, err := submitCleanup[int](s, ctx, stamp, v2.PrepareCleanup(true, age))
 		if err != nil {
 			return total, err
 		}
@@ -301,7 +311,11 @@ func (s *Store) PurgeExpiredIdempotency(ctx context.Context, age time.Duration) 
 }
 
 func (s *Store) GCArchivedEdges(ctx context.Context, ws [8]byte) (int, error) {
-	return submit[int](s, ctx, ws, v2.PrepareCleanup(false, 0), nil)
+	stamp, err := s.cleanupStamp(ctx, ws)
+	if err != nil {
+		return 0, emptyVaultError(err)
+	}
+	return submitCleanup[int](s, ctx, stamp, v2.PrepareCleanup(false, 0))
 }
 
 func (s *Store) IncrementEntityMentionCount(ctx context.Context, ws [8]byte, name string) error {
