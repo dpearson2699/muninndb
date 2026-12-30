@@ -13,6 +13,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/storage"
 	streampkg "github.com/scrypster/muninndb/internal/stream"
@@ -395,6 +396,18 @@ func (s *Server) Hello(ctx context.Context, req *pb.HelloRequest) (*pb.HelloResp
 	return resp, nil
 }
 
+func writeRPCError(operation string, err error) error {
+	switch {
+	case errors.Is(err, storage.ErrConflict):
+		return status.Error(codes.Aborted, storage.ErrConflict.Error())
+	case engine.IsSupersessionConflict(err), errors.Is(err, storage.ErrAssocRelTypeCollision):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	default:
+		slog.Error(operation+" failed", "error", err)
+		return err
+	}
+}
+
 // Write implements the Write RPC.
 func (s *Server) Write(ctx context.Context, req *pb.WriteRequest) (*pb.WriteResponse, error) {
 	if err := denyReadOnlyMutation(ctx); err != nil {
@@ -407,8 +420,7 @@ func (s *Server) Write(ctx context.Context, req *pb.WriteRequest) (*pb.WriteResp
 	req.Vault = vault
 	resp, err := s.engine.Write(ctx, req)
 	if err != nil {
-		slog.Error("write failed", "error", err)
-		return nil, err
+		return nil, writeRPCError("write", err)
 	}
 	return resp, nil
 }
@@ -537,15 +549,7 @@ func (s *Server) Link(ctx context.Context, req *pb.LinkRequest) (*pb.LinkRespons
 	req.Vault = vault
 	resp, err := s.engine.Link(ctx, req)
 	if err != nil {
-		// A link that would replace an edge of another relation at the same
-		// weight in the same direction (STO-15) is refused, and the caller
-		// changes the weight. Bare, it reached the client as codes.Unknown and
-		// was logged here as a server fault.
-		if errors.Is(err, storage.ErrAssocRelTypeCollision) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		slog.Error("link failed", "error", err)
-		return nil, err
+		return nil, writeRPCError("link", err)
 	}
 	return resp, nil
 }
