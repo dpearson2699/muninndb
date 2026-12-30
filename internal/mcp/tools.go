@@ -62,17 +62,9 @@ const entityTypeDescription = "Entity type — OPTIONAL. Omit it and the server 
 const contentMarkupTip = " TIP: wrap entity names in [[double brackets]] — \"Migrated [[Auth Service]] to [[PostgreSQL]] 16\" — " +
 	"and they are registered as entities at ~2 tokens each. The brackets are removed from the stored text."
 
-// inlineRelationshipsDescription documents the `relationships` parameter of
-// muninn_remember. The supersedes sentences are load-bearing (COG-38): on a
-// write that creates a memory, an inline supersedes is the same declaration as
-// muninn_link(relation="supersedes") and has the same effect, including a write
-// that is REFUSED where it cannot be honoured — a caller must be able to learn
-// that from the schema, not from its first refusal. Kept short: every session
-// pays for it.
-const inlineRelationshipsDescription = "Relationships to existing memories. Creates associations at write time. " +
-	"A `supersedes` relationship on a new memory does exactly what muninn_link(relation=\"supersedes\") does: it retires the target from present-tense recall, atomically with this write. " +
-	"If the target is missing, forgotten, or already has a successor, the write is REFUSED and nothing is stored (the error names the target's current version only if visible). Append-mode keys are refused. " +
-	"It is not applied when the write returns `duplicate_content` or uses upsert_mode — link those explicitly."
+const inlineRelationshipsDescription = "Relationships to existing memories. On an ordinary create, `supersedes` retires the target atomically with the write. " +
+	"A new upsert_mode key records the edge without closing the target's validity window. Use muninn_link to close it. Existing keys and duplicate_content ignore new relationships. " +
+	"A missing, forgotten or archived target, a competing successor, background_only enrichment or an append credential prevents creation with `supersedes`."
 
 // inlineSupersedesBatchNote is the same rule for one item of
 // muninn_remember_batch, where a refusal is per item.

@@ -3,11 +3,14 @@ package engine
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -435,6 +438,82 @@ func TestDuplicateWriteReinforcesAccessCount(t *testing.T) {
 	}
 }
 
+func TestDuplicateReinforcementExpiry(t *testing.T) {
+	var e Engine
+	now := time.Unix(1700000000, 0)
+	first := dedupReinforceKey{incarnation: "one", id: storage.ULID{1}}
+	second := dedupReinforceKey{incarnation: "one", id: storage.ULID{2}}
+	require.True(t, e.shouldDedupReinforce(first, now))
+	require.True(t, e.shouldDedupReinforce(second, now.Add(23*time.Hour)))
+	for day := 1; day <= 32; day++ {
+		boundary := now.Add(time.Duration(day) * 24 * time.Hour)
+		var allowed atomic.Int32
+		var group sync.WaitGroup
+		start := make(chan struct{})
+		for range 16 {
+			group.Go(func() {
+				<-start
+				if e.shouldDedupReinforce(first, boundary) {
+					allowed.Add(1)
+				}
+			})
+		}
+		close(start)
+		group.Wait()
+		require.EqualValues(t, 1, allowed.Load())
+		require.False(t, e.shouldDedupReinforce(second, boundary.Add(23*time.Hour-time.Nanosecond)))
+		require.True(t, e.shouldDedupReinforce(second, boundary.Add(23*time.Hour)))
+	}
+}
+
+func TestDuplicateWriteReinforcesOncePerVaultIncarnation(t *testing.T) {
+	e, done := testEnv(t)
+	defer done()
+	ctx := t.Context()
+	request := func(vault string) *mbp.WriteRequest {
+		return writeReq(vault, "ferry", "Dock one")
+	}
+	original, err := e.Write(ctx, request("default"))
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	wait := func(job *vaultjob.Job, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	}
+	checkCount := func(vault string, want uint32) {
+		t.Helper()
+		row, err := e.Read(ctx, &mbp.ReadRequest{Vault: vault, ID: original.ID, ReadOnly: true})
+		require.NoError(t, err)
+		require.Equal(t, want, row.AccessCount, vault)
+	}
+
+	wait(e.StartClone(ctx, "default", "copy"))
+	first, err := e.Write(ctx, request("copy"))
+	require.NoError(t, err)
+	require.Equal(t, original.ID, first.ID)
+	checkCount("copy", 1)
+	require.NoError(t, e.RenameVault(ctx, "copy", "moved"))
+	_, err = e.Write(ctx, request("moved"))
+	require.NoError(t, err)
+	checkCount("moved", 1)
+
+	require.NoError(t, e.ClearVault(ctx, "moved"))
+	wait(e.StartMerge(ctx, "default", "moved", false))
+	checkCount("moved", 0)
+	rows, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{request("moved"), request("")})
+	for i, row := range rows {
+		require.NoError(t, errs[i])
+		require.Equal(t, original.ID, row.ID)
+	}
+	checkCount("moved", 1)
+	checkCount("default", 1)
+	_, err = e.Write(ctx, request("default"))
+	require.NoError(t, err)
+	checkCount("default", 1)
+}
+
 // TestWriteBatchDedup verifies that WriteBatch detects duplicate content
 // against existing engrams and returns the existing ID with a hint.
 func TestWriteBatchDedup(t *testing.T) {
@@ -508,7 +587,7 @@ func TestContentOwnerFollowsReplicatedChanges(t *testing.T) {
 	check := func(text, id string) {
 		t.Helper()
 		pair.Sync(t, nil)
-		owner, err := target.FindDuplicate(ctx, target.VaultPrefix(vault), storage.ContentHash(text), text, time.Time{})
+		owner, err := target.FindDuplicate(ctx, target.VaultPrefix(vault), storage.ContentMatch{Content: text}, time.Time{})
 		require.NoError(t, err)
 		require.NotNil(t, owner)
 		require.Equal(t, id, owner.ID.String())
@@ -534,10 +613,41 @@ func TestContentOwnerFollowsReplicatedChanges(t *testing.T) {
 	_, err = source.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: replacement, Hard: true})
 	require.NoError(t, err)
 	pair.Sync(t, nil)
-	owner, err := target.FindDuplicate(ctx, ws, storage.ContentHash("first"), "first", time.Time{})
+	owner, err := target.FindDuplicate(ctx, ws, storage.ContentMatch{Content: "first"}, time.Time{})
 	require.NoError(t, err)
 	require.Nil(t, owner)
 }
+
+func TestRestoreKeepsDatedReplacement(t *testing.T) {
+	eng, done := testEnv(t)
+	defer done()
+	ctx := t.Context()
+	from := time.Date(2018, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, title := range []string{"ferry", "crossing"} {
+		t.Run(title, func(t *testing.T) {
+			write := func(concept string, year int, start *time.Time) string {
+				t.Helper()
+				req := writeReq(title, concept, "Pier one")
+				created := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+				req.CreatedAt, req.ValidFrom = &created, start
+				row, err := eng.Write(ctx, req)
+				require.NoError(t, err)
+				return row.ID
+			}
+			open := write("ferry", 2020, nil)
+			dated := write("ferry", 2022, &from)
+			for _, id := range []string{open, dated} {
+				_, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: title, ID: id})
+				require.NoError(t, err)
+			}
+			replacement := write(title, 2021, &from)
+			_, err := eng.Restore(ctx, title, dated)
+			require.NoError(t, err)
+			require.Equal(t, replacement, write("ferry", 2023, &from))
+		})
+	}
+}
+
 func TestRestoreRecoversContentWhenNewerOwnerRetires(t *testing.T) {
 	for _, hard := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hard=%t", hard), func(t *testing.T) {
@@ -642,9 +752,9 @@ type unreadableStore struct{ *v2bridge.Store }
 func (s unreadableStore) GetUpsertKey(context.Context, [8]byte, [32]byte) (storage.ULID, error) {
 	return storage.ULID{}, codec.ErrMalformedPayload
 }
-func (s unreadableStore) FindDuplicate(context.Context, [8]byte, [32]byte, string, time.Time) (*storage.Engram, error) {
+func (s unreadableStore) FindDuplicate(context.Context, [8]byte, storage.ContentMatch, time.Time) (*storage.Engram, error) {
 	return nil, codec.ErrMalformedPayload
 }
-func (s unreadableStore) FindDuplicates(context.Context, [8]byte, []string, time.Time) (map[string]*storage.Engram, error) {
+func (s unreadableStore) FindDuplicates(context.Context, [8]byte, []storage.ContentMatch, time.Time) (map[storage.ContentMatch]*storage.Engram, error) {
 	return nil, codec.ErrMalformedPayload
 }

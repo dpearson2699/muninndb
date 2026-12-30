@@ -45,6 +45,10 @@ func TestHandleLink_ACollisionIs409NamingBothRelations(t *testing.T) {
 	if code, body := post(succ, target, 4); code != http.StatusOK {
 		t.Fatalf("supersedes link: %d %s", code, body)
 	}
+	rival := write("Pilots board at the breakwater.")
+	if code, body := post(rival, target, 4); code != http.StatusConflict || !strings.Contains(body, succ) {
+		t.Errorf("second successor: %d %s, want 409 naming %s", code, body, succ)
+	}
 	code, body := post(succ, target, 5)
 	if code != http.StatusConflict {
 		t.Fatalf("relates_to at the same weight in the same direction: %d %s, want 409", code, body)

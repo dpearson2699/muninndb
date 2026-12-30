@@ -45,6 +45,7 @@ type Engram struct {
 	AccessCount    uint32
 	State          LifecycleState
 	DedupMode      DedupMode     `json:"-" msgpack:"-"`
+	ContentChecked bool          `json:"-" msgpack:"-"`
 	InitialSpace   *InitialSpace `json:"-" msgpack:"-"`
 	CallerVector   bool          `json:"-" msgpack:"-"`
 	EmbedDim       EmbedDimension

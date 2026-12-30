@@ -549,14 +549,13 @@ func restoreArchivedEdges(w *cmdScratch, s prefix.Scope, now int64, req restoreE
 	return restored, nil
 }
 
-func HasArchivedEdges(v View, src [16]byte) (bool, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return false, ErrInvalidRequest
-	}
-	lo := prefix.ArchiveAssocKey(p.scope, src, 0, [16]byte{})
+func (r *viewRelations) HasArchivedEdges(src [16]byte) (bool, error) {
+	lo := prefix.ArchiveAssocKey(r.scope, src, 0, [16]byte{})
 	lo = lo[:len(lo)-2-prefix.ID16Len]
 	found := false
-	err := scanView(p, lo, prefix.PrefixUpperBound(lo), false, func(_, _ []byte) (bool, error) { found = true; return true, nil })
+	err := scanView((*pinnedView)(r), lo, prefix.PrefixUpperBound(lo), false, func(_, _ []byte) (bool, error) {
+		found = true
+		return true, nil
+	})
 	return found, err
 }

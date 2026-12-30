@@ -212,3 +212,53 @@ func TestPatchAllMeta_PreservesValidity(t *testing.T) {
 		t.Errorf("Importance clobbered by PatchAllMeta: got %v", decoded.Importance)
 	}
 }
+
+func TestArchiveValidity(t *testing.T) {
+	created := time.Unix(1700000000, 0).UTC()
+	epoch := time.Unix(0, 0)
+	for _, e := range []erf.Engram{
+		{CreatedAt: created},
+		{CreatedAt: created, ValidFrom: created},
+		{CreatedAt: created, ValidFrom: created.Add(-time.Hour)},
+		{CreatedAt: created, ValidFrom: created.Add(-time.Hour), ImplicitStart: true},
+		{CreatedAt: created, ValidFrom: epoch},
+		{CreatedAt: created, ValidFrom: epoch, ImplicitStart: true},
+		{CreatedAt: created, ValidFrom: epoch.Add(-time.Hour), ValidUntil: epoch},
+	} {
+		raw, err := erf.EncodeV2(&e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := erf.DecodeForImportAt(e.ID, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.ValidFrom.Equal(e.ValidFrom) || got.ImplicitStart != e.ImplicitStart {
+			t.Errorf("start %v, implicit %t: got %v, implicit %t", e.ValidFrom, e.ImplicitStart, got.ValidFrom, got.ImplicitStart)
+		}
+		if !got.ValidUntil.Equal(e.ValidUntil) || !erf.GetValidUntil(raw).Equal(e.ValidUntil) {
+			t.Errorf("end %v: decoded %v, raw lookup %v", e.ValidUntil, got.ValidUntil, erf.GetValidUntil(raw))
+		}
+	}
+}
+
+func TestPatchEpochEnd(t *testing.T) {
+	epoch := time.Unix(0, 0)
+	start := epoch.Add(-time.Hour)
+	raw, err := erf.EncodeV2(&erf.Engram{CreatedAt: start, ValidFrom: start, ImplicitStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, end := range []time.Time{epoch, epoch.Add(time.Hour), epoch, {}} {
+		if err := erf.PatchValidUntil(raw, end); err != nil {
+			t.Fatal(err)
+		}
+		got, err := erf.Decode(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.ImplicitStart || !got.ValidUntil.Equal(end) || !erf.GetValidUntil(raw).Equal(end) {
+			t.Errorf("end %v: decoded %v, raw lookup %v, implicit %t", end, got.ValidUntil, erf.GetValidUntil(raw), got.ImplicitStart)
+		}
+	}
+}

@@ -51,7 +51,7 @@ type laggingKeywordStore struct {
 
 func (s *laggingKeywordStore) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 	if s.stale != nil {
-		return v2.Retain(s.stale, false)
+		return s.stale.Retain(false)
 	}
 	return s.Store.Pin(ctx, ws)
 }

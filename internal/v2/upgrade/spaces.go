@@ -148,7 +148,7 @@ func (t *productionTarget) spaceVector(v *importVault, r Record, out rowSink) er
 	default:
 		return codec.ErrInvalidVector
 	}
-	e, err := erf.DecodeAt(id, raw)
+	e, err := erf.DecodeForImportAt(id, raw)
 	if err != nil {
 		return err
 	}

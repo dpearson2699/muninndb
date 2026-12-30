@@ -89,8 +89,13 @@ func (e *Engine) startVaultCopy(ctx context.Context, operation, source, target s
 		return nil, fmt.Errorf("engine is shutting down")
 	}
 	defer e.endVaultOp()
-	if operation == "merge" && source == target {
-		return nil, fmt.Errorf("source and target vault must be different")
+	if operation == "merge" {
+		if source == "" || target == "" {
+			return nil, fmt.Errorf("%w: source and target vault names are required", ErrInvalidRequest)
+		}
+		if source == target {
+			return nil, fmt.Errorf("source and target vault must be different")
+		}
 	}
 	job, err := e.createVaultJob(ctx, operation, source, target)
 	if err != nil {
@@ -170,7 +175,7 @@ func (e *Engine) copyVault(ctx context.Context, job *vaultjob.Job, source, targe
 		if err := e.refuseNonLeaderWrite(); err != nil {
 			return err
 		}
-		if err := e.clearVault(ctx, job.Source, true); err != nil {
+		if err := e.clearVault(ctx, job.Source, &storage.VaultRetirement{MergeTarget: job.Target}); err != nil {
 			return fmt.Errorf("post-merge source cleanup: %w", err)
 		}
 	}

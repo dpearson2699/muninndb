@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"context"
+	"strings"
+
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/lineage"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -26,20 +29,153 @@ func PrepareImportAssociation(a AssocRecord, clock policy.Clock) (Prepared, erro
 	return newMutation(cmdDomain, in, 0, importAssociation), nil
 }
 
-func importAssociation(w *cmdScratch, s prefix.Scope, now int64, a importedAssociation) (any, error) {
-	for _, key := range [][16]byte{a.SourceID, a.TargetID} {
+func checkImportEndpoints(w *cmdScratch, s prefix.Scope, from, to [16]byte) error {
+	for _, key := range [][16]byte{from, to} {
 		if _, found, err := readHeaderScratch(w, s, key); err != nil {
-			return nil, err
+			return err
 		} else if !found {
-			return nil, ErrDanglingEndpoint
+			return ErrDanglingEndpoint
 		}
+	}
+	return nil
+}
+
+func importAssociation(w *cmdScratch, s prefix.Scope, now int64, a importedAssociation) (any, error) {
+	if err := checkImportEndpoints(w, s, a.SourceID, a.TargetID); err != nil {
+		return nil, err
 	}
 	if a.Edge.RelType == codec.RelSupersedes {
 		if err := importSupersession(w, s, now, a); err != nil {
 			return nil, err
 		}
+	} else {
+		k := AssociationKey{Src: a.SourceID, Dst: a.TargetID, RelType: a.Edge.RelType}
+		if _, found, err := w.Get(prefix.AssocEdgeKey(s, k.Src, uint16(k.RelType), k.Dst)); err != nil || found {
+			return nil, err
+		}
+		for _, key := range k.archiveKeys(s) {
+			if _, found, err := w.Get(key); err != nil || found {
+				return nil, err
+			}
+		}
 	}
 	return nil, writeAssocScratch(w, s, a.SourceID, a.TargetID, a.Edge)
+}
+
+func PrepareImportOrdinal(o codec.Ordinal) (Prepared, error) {
+	p, err := PreparePutOrdinal(o)
+	if err != nil {
+		return nil, err
+	}
+	return newMutation(cmdDomain, p.input, p.input.size(), func(w *cmdScratch, s prefix.Scope, _ int64, row encodedRow[codec.Ordinal]) (any, error) {
+		key := row.scopedKey(s)
+		_, parent, child, err := prefix.ParsePairKey(key)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkImportEndpoints(w, s, parent, child); err != nil {
+			return nil, err
+		}
+		if _, found, err := w.Get(key); err != nil || found {
+			return nil, err
+		}
+		w.Set(key, row.value)
+		return nil, nil
+	}), nil
+}
+
+const transferPrefix = "pending transfer "
+
+type ImportProgress struct {
+	Source   string
+	Transfer string
+	Links    string
+}
+
+func (p ImportProgress) detail() string {
+	if p.Links == "" {
+		return ""
+	}
+	return transferPrefix + p.Source + "/" + p.Transfer + "/" + p.Links
+}
+
+func (m *viewMemories) ScanPendingImports(ctx context.Context, visit func([16]byte, ImportProgress) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthProvenance)
+	var lastOrigin prefix.ID16
+	var haveOrigin bool
+	return scanView((*pinnedView)(m), r.Lower, r.Upper, false, func(key, raw []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		id, err := prefix.ParseProvenanceEngramID(key)
+		if err != nil || haveOrigin && id == lastOrigin {
+			return false, err
+		}
+		row, found, err := decodeOrigin(key, raw)
+		if err != nil || !found {
+			return false, err
+		}
+		lastOrigin, haveOrigin = id, true
+		if !isCopy(row.Event) {
+			return false, nil
+		}
+		detail, pending := strings.CutPrefix(row.Detail, transferPrefix)
+		if !pending {
+			return false, nil
+		}
+		source, rest, _ := strings.Cut(detail, "/")
+		transfer, links, _ := strings.Cut(rest, "/")
+		if source == "" || transfer == "" || links == "" {
+			return false, ErrConflict
+		}
+		return false, visit(id, ImportProgress{Source: source, Transfer: transfer, Links: links})
+	})
+}
+
+type importProgressChange struct {
+	id             [16]byte
+	expected, next string
+	ordinal        uint64
+	deleted        uint64
+	hasLinks       bool
+}
+
+func PrepareAdvanceImport(id [16]byte, expected, next ImportProgress, stats codec.VaultStats, hasLinks bool) Prepared {
+	p := importProgressChange{
+		id: id, expected: expected.detail(), next: next.detail(),
+		ordinal: stats.NextOrdinal, deleted: stats.NextOrdinal - stats.Total, hasLinks: hasLinks,
+	}
+	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImport)
+}
+
+func advanceImport(w *cmdScratch, s prefix.Scope, _ int64, p importProgressChange) (any, error) {
+	stats, err := readVaultStatsScratch(w, s)
+	if err != nil {
+		return nil, err
+	}
+	if (p.hasLinks && stats.NextOrdinal != p.ordinal) || stats.NextOrdinal-stats.Total != p.deleted {
+		return nil, ErrConflict
+	}
+	key, record, err := w.validity(s).origin(p.id)
+	if err != nil {
+		return nil, err
+	}
+	if !isCopy(record.Event) || record.Detail != p.expected {
+		return nil, ErrConflict
+	}
+	if p.expected == p.next {
+		return nil, nil
+	}
+	record.Detail = p.next
+	raw, err := codec.EncodeProvenance(record)
+	if err != nil {
+		return nil, err
+	}
+	w.setGrouped(prefix.ProvenanceEngramPrefix(s, p.id), key, raw)
+	return nil, nil
 }
 
 type historicalLineage struct{ *scratchLineageReader }
@@ -54,7 +190,7 @@ func (r historicalLineage) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 
 func importSupersession(w *cmdScratch, s prefix.Scope, now int64, a importedAssociation) error {
 	reader := historicalLineage{&scratchLineageReader{scratch: w, scope: s}}
-	plan, err := lineage.Declare(reader, nil, lineage.DeclareRequest{
+	plan, err := reader.declareWith(reader, nil, lineage.DeclareRequest{
 		Kind: codec.SupersedeKindLink, SuccessorID: a.SourceID, PredecessorIDs: [][16]byte{a.TargetID}, NewLineageID: a.lineageID, DeclaredAtNs: a.Edge.CreatedAtNs,
 	})
 	if err != nil || plan.NoOp {

@@ -361,7 +361,7 @@ func (d decoder) decode(r *Record) error {
 		if len(k) != 25 {
 			return errors.New("invalid engram key")
 		}
-		e, err := erf.DecodeAt([16]byte(k[9:]), v)
+		e, err := erf.DecodeForImportAt([16]byte(k[9:]), v)
 		if err != nil {
 			return err
 		}

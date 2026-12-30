@@ -1,47 +1,25 @@
 package consolidation
 
 import (
+	"context"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// Pattern separation for dedup. The dentate gyrus exists to ORTHOGONALIZE
-// near-identical inputs — precisely the memories that differ in one load-bearing
-// token (a number, a negation, a date) yet embed nearly identically. Cosine
-// similarity alone is pattern COMPLETION with no separation stage, so at a 0.95
-// threshold a small embedder will happily merge "pricing is $99" with "pricing is
-// $149", or "runway was 8 months" with "runway is 11 months" — destroying a
-// distinct fact and, worse, folding the loser's access-count into the survivor
-// (assimilation + a frequency illusion). This guard is the separation stage:
-// before dedup archives a near-duplicate, it must agree with the survivor on every
-// load-bearing token. A difference means they are NOT duplicates — they are an
-// update or a contradiction — and both are kept (recall's supersedes-aware ranking
-// and contradiction surfacing handle them). Bias: refuse-to-merge over destroy.
-//
-// SCOPE — this guard catches divergence on NUMBERS, DATES, and NEGATION only.
-// Known blind spots (a merge here can still destroy a distinct fact), all documented
-// follow-ups, none of which this increment claims to solve:
-//   - Entity/noun swaps: "office in Boston" vs "…NYC", "we use Postgres" vs "…Mongo".
-//   - Same-magnitude currency/unit swaps: "$99" vs "99 euros" (symbols are dropped;
-//     only the number 99 is compared). Adjacent to the headline example, so called out.
-//   - Spelled-out numbers: "eight months" vs "nine months" (words, not digits).
-// Broadening to content-word/entity divergence needs NER or a token-set diff and is a
-// separate increment.
-
 var (
-	// numbers: digit runs with optional thousands separators / decimals, so
-	// "$1,299.00" and "80" are captured. NOTE: currency/unit SYMBOLS are dropped by
-	// tokenization, so "$99" and "99 euros" both reduce to "99" and are NOT
-	// distinguished — a same-magnitude currency swap is a documented blind spot
-	// (see the follow-ups note below), same class as the entity-swap gap.
-	reNumber = regexp.MustCompile(`\d[\d,]*(?:\.\d+)?`)
+	negatedContraction = regexp.MustCompile(`n['’]t\b`)
+	reWord             = regexp.MustCompile(`[\p{L}\p{M}]+`)
+	reQuantity         = regexp.MustCompile(`[\p{Sc}%‰°]|[+−-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)`)
 	// 4-digit years (1900–2099) — the common date token in memories.
 	reYear = regexp.MustCompile(`\b(?:19|20)\d{2}\b`)
 	// US thousands grouping only: 1-3 digits then one-or-more ",ddd" groups, whole
 	// token. Used to safely strip commas ONLY when unambiguous.
-	reUSThousands = regexp.MustCompile(`^\d{1,3}(?:,\d{3})+$`)
+	reUSThousands = regexp.MustCompile(`^[+−-]?\d{1,3}(?:,\d{3})+$`)
 )
 
 // negationMarkers are words whose presence flips or corrects a claim. If one
@@ -62,24 +40,183 @@ var monthMarkers = map[string]bool{
 	"oct": true, "nov": true, "dec": true,
 }
 
-// divergesOnLoadBearingToken reports whether two engrams differ in a way that
-// makes them distinct facts despite high embedding similarity: a differing set of
-// numbers, of dates (years/months), or an asymmetric negation. When true, dedup
-// must NOT merge/archive them.
-func divergesOnLoadBearingToken(a, b *storage.Engram) bool {
-	ta := loadBearingText(a)
-	tb := loadBearingText(b)
+func foldedText(s string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, strings.TrimSpace(s))
+}
 
-	if !equalStringSet(numberSet(ta), numberSet(tb)) {
-		return true
+func sharedContent(ctx context.Context, candidates []*storage.Engram) (map[string]bool, error) {
+	firstConcept := make(map[string]string)
+	shared := make(map[string]bool)
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content := foldedText(candidate.Content)
+		concept := strings.TrimSpace(candidate.Concept)
+		if first, ok := firstConcept[content]; !ok {
+			firstConcept[content] = concept
+		} else if !strings.EqualFold(first, concept) {
+			shared[content] = true
+		}
 	}
-	if !equalStringSet(dateSet(ta), dateSet(tb)) {
-		return true
+	return shared, nil
+}
+
+type claimMarkers struct{ quantities, dates, negations string }
+
+type dedupClaim struct {
+	concept, content           string
+	shared                     bool
+	conceptWords, contentWords claimWords
+	markers                    claimMarkers
+}
+
+func clusterClaims(ctx context.Context, members []*storage.Engram, shared map[string]bool) (map[*storage.Engram]*dedupClaim, error) {
+	type text struct{ concept, content string }
+	unique := make(map[text]*dedupClaim)
+	claims := make(map[*storage.Engram]*dedupClaim, len(members))
+	groups := make(map[claimMarkers][]*dedupClaim)
+	for _, member := range members {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := text{member.Concept, member.Content}
+		if claim := unique[key]; claim != nil {
+			claims[member] = claim
+			continue
+		}
+		s := loadBearingText(member)
+		claim := &dedupClaim{
+			concept: foldedText(member.Concept),
+			content: foldedText(member.Content),
+			markers: claimMarkers{
+				quantities: strings.Join(quantityTokens(s), "\x00"),
+				dates:      strings.Join(dateTokens(s), "\x00"),
+				negations:  strings.Join(slices.Sorted(maps.Keys(negationSet(s))), "\x00"),
+			},
+		}
+		claim.shared = shared[claim.content]
+		groups[claim.markers] = append(groups[claim.markers], claim)
+		unique[key] = claim
+		claims[member] = claim
 	}
-	if !equalStringSet(negationSet(ta), negationSet(tb)) {
-		return true
+	for _, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		concepts, contents := wordIndex{}, wordIndex{}
+		for _, claim := range group {
+			claim.contentWords.tokens = reWord.FindAllString(claim.content, -1)
+			claim.conceptWords.tokens = reWord.FindAllString(claim.concept, -1)
+			contents.add(claim.concept, &claim.contentWords)
+			if len(claim.conceptWords.tokens) > maxWordSubstitutions {
+				concepts.add("", &claim.conceptWords)
+			}
+		}
+		if err := concepts.markSubstitutions(ctx); err != nil {
+			return nil, err
+		}
+		if err := contents.markSubstitutions(ctx); err != nil {
+			return nil, err
+		}
 	}
-	return false
+	return claims, nil
+}
+
+const maxWordSubstitutions = 2
+
+type claimWords struct {
+	tokens   []string
+	distinct bool
+}
+
+type wordKey struct {
+	length    int
+	position  int
+	signature string
+}
+
+type wordIndex map[wordKey][]*claimWords
+
+func (index wordIndex) add(concept string, words *claimWords) {
+	n := len(words.tokens)
+	if n <= maxWordSubstitutions {
+		key := wordKey{n, 0, concept}
+		index[key] = append(index[key], words)
+		return
+	}
+	const parts = maxWordSubstitutions + 1
+	for pos := range parts {
+		var part strings.Builder
+		for i := pos; i < n; i += parts {
+			part.WriteString(words.tokens[i])
+			part.WriteByte(0)
+		}
+		key := wordKey{n, pos, part.String()}
+		index[key] = append(index[key], words)
+	}
+}
+
+func (index wordIndex) markSubstitutions(ctx context.Context) error {
+	for _, group := range index {
+		hasVariants := slices.ContainsFunc(group[1:], func(words *claimWords) bool {
+			return !slices.Equal(words.tokens, group[0].tokens)
+		})
+		if !hasVariants {
+			continue
+		}
+		for _, a := range group {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if a.distinct {
+				continue
+			}
+			for _, b := range group {
+				if a != b && substitutedWords(a.tokens, b.tokens) {
+					a.distinct, b.distinct = true, true
+					break
+				}
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (winner *dedupClaim) canAbsorb(member *dedupClaim) bool {
+	if member.shared && winner.content != member.content {
+		return false
+	}
+	requireConcept := winner.shared || member.shared || winner.conceptWords.distinct || member.conceptWords.distinct
+	if requireConcept && winner.concept != member.concept {
+		return false
+	}
+	requireWording := winner.contentWords.distinct || member.contentWords.distinct
+	if requireWording && !slices.Equal(winner.contentWords.tokens, member.contentWords.tokens) {
+		return false
+	}
+	return winner.markers == member.markers
+}
+
+func substitutedWords(left, right []string) bool {
+	changes := 0
+	for i, word := range left {
+		if word != right[i] {
+			changes++
+			if changes > maxWordSubstitutions {
+				return false
+			}
+		}
+	}
+	return changes == 1 || changes == maxWordSubstitutions && len(left) > maxWordSubstitutions
 }
 
 func loadBearingText(e *storage.Engram) string {
@@ -87,12 +224,12 @@ func loadBearingText(e *storage.Engram) string {
 	return strings.ToLower(e.Concept + " " + e.Content)
 }
 
-func numberSet(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range reNumber.FindAllString(s, -1) {
-		out[normalizeNumber(m)] = true
+func quantityTokens(s string) []string {
+	matches := reQuantity.FindAllString(s, -1)
+	for i, n := range matches {
+		matches[i] = normalizeNumber(n)
 	}
-	return out
+	return matches
 }
 
 // normalizeNumber collapses ONLY unambiguous formatting equivalences, and leaves
@@ -111,14 +248,11 @@ func normalizeNumber(n string) string {
 	return n
 }
 
-func dateSet(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, y := range reYear.FindAllString(s, -1) {
-		out[y] = true
-	}
+func dateTokens(s string) []string {
+	out := reYear.FindAllString(s, -1)
 	for _, w := range strings.FieldsFunc(s, splitNonWord) {
 		if monthMarkers[w] {
-			out[canonicalMonth(w)] = true
+			out = append(out, canonicalMonth(w))
 		}
 	}
 	return out
@@ -133,6 +267,9 @@ func canonicalMonth(m string) string {
 
 func negationSet(s string) map[string]bool {
 	out := map[string]bool{}
+	if negatedContraction.MatchString(s) {
+		out["not"] = true
+	}
 	for _, w := range strings.FieldsFunc(s, splitNonWord) {
 		if negationMarkers[w] {
 			out[w] = true
@@ -141,21 +278,6 @@ func negationSet(s string) map[string]bool {
 	return out
 }
 
-// splitNonWord splits on anything that isn't a letter or digit, so "don't" and
-// "$149" tokenize as "dont"/"don"? — apostrophes are dropped, matching the
-// apostrophe-free negation keys.
 func splitNonWord(r rune) bool {
 	return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
-}
-
-func equalStringSet(a, b map[string]bool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if !b[k] {
-			return false
-		}
-	}
-	return true
 }

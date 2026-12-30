@@ -185,12 +185,12 @@ components:
             $ref: "#/components/schemas/InlineEntity"
         relationships:
           type: array
-          description: "Inline edges from this engram to existing engrams, by relation name. On a write that creates an engram, a `supersedes` relationship is a declaration with the same meaning and effect as POST /api/link with the supersedes relation: the target is retired (its valid_until is stamped if it was open; it stays readable as history) in the same atomic commit as the write. The write is refused and nothing is stored when the target cannot be superseded — 400 if it does not exist in this vault, 409 if it is forgotten or already has a successor (the message names the current version only if visible), 403 for an append-mode credential, 422 if the vault's inline_enrichment is background_only (which ignores caller relationships) or the request also declares another relation to the same target at the same weight. Not applied when the write resolves to an engram that already exists: identical content (the response carries hint duplicate_content) or upsert_mode. Other relations are stored as plain edges."
+          description: "Named edges to existing engrams. On an ordinary create, `supersedes` closes the target's open validity window atomically with the write. A keyed create records the edge and leaves the window unchanged. POST /api/link can close it explicitly. An existing key or a duplicate_content result ignores incoming relationships. Recreating a stale key skips declarations already made by that key's history. A target can have only one successor. Creation with `supersedes` fails for a missing target (400), an append credential (403), a forgotten, archived or already replaced target (409), or conflicting weights, a relation collision or background_only enrichment (422)."
           items:
             $ref: "#/components/schemas/InlineRelationship"
         associations:
           type: array
-          description: "Inline edges from this engram to existing engrams, by numeric rel_type (the form gRPC and MBP also carry). An edge whose rel_type is supersedes (4) follows the same rule as a `supersedes` entry in `relationships`: on a write that creates an engram it retires its target atomically with the write, or the write is refused."
+          description: "Numeric edges to existing engrams. A rel_type of 4 (supersedes) follows the same validity and conflict rules as a named supersedes relationship. Numeric associations also apply in background_only vaults."
           items:
             $ref: "#/components/schemas/InlineAssociation"
 
@@ -1474,6 +1474,7 @@ components:
 
     ConsolidateRequest:
       type: object
+      additionalProperties: false
       required: [ids, merged_content]
       properties:
         vault:
@@ -1481,12 +1482,15 @@ components:
           default: "default"
         ids:
           type: array
+          description: "Supply distinct nonzero ULIDs. Uppercase and lowercase spellings identify the same memory."
           items:
             type: string
           minItems: 2
           maxItems: 50
+          uniqueItems: true
         merged_content:
           type: string
+          description: "The merged content must contain at least one non-whitespace character."
 
     ConsolidateResponse:
       type: object
@@ -2783,7 +2787,7 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          description: "Idempotency key collision; or the write declares an inline supersedes whose target is forgotten or already has a successor (the message says what was and was not stored and names the current version only if visible)."
+          description: "The idempotency key conflicts with an existing write, the record or key changed during the write, or a supersedes target is forgotten, archived or already has a successor. The response can name a current version only if visible."
           content:
             application/json:
               schema:
@@ -3284,7 +3288,7 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          description: "Refused, nothing was written. Either endpoint is soft-deleted, or a link of another relation in the same direction already has this weight (a link's key holds its direction and weight but not its relation). The message names both relations. Write the link at a different weight."
+          description: "A supersedes link requires two live endpoints, a current source and a target without a competing successor. For any relation, if another relation already uses the same weight in this direction, the response names both relations. Choose a different weight for that collision."
           content:
             application/json:
               schema:
@@ -3575,6 +3579,7 @@ paths:
     post:
       tags: [cognitive]
       summary: "Merge multiple engrams into a single canonical engram, superseding the sources."
+      description: "Send one JSON object. A malformed request leaves all sources unchanged. A successful merge can include warnings for stale sources that were skipped."
       security:
         - BearerAuth: []
       requestBody:
@@ -3596,8 +3601,16 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "421":
           $ref: "#/components/responses/NotCortex"
+        "422":
+          description: "An ID is invalid or repeated, or the merged content is blank. Nothing was written."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/InternalServerError"
 

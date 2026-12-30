@@ -10,9 +10,19 @@ import (
 	"github.com/scrypster/muninndb/internal/scoring"
 )
 
+type ContentMatch struct {
+	Content               string
+	ValidFrom, ValidUntil time.Time
+}
+
+type VaultRetirement struct {
+	RenameTo    string
+	MergeTarget string
+}
+
 type EngineOperations interface {
 	RebuildFTS(context.Context, [8]byte) (int64, error)
-	RetireVault(context.Context, string, string) ([][]byte, error)
+	RetireVault(context.Context, string, VaultRetirement) ([][]byte, error)
 	VaultOwner([8]byte) (string, error)
 	ResetEmbeddings(context.Context, [8]byte) (int64, error)
 	ApplyEmbeddingAtomic(ctx context.Context, ws [8]byte, id ULID, vec []float32, flag uint16, expectedInputHash [32]byte, autoLinks []EmbeddingAutoLink) (bool, error)
@@ -27,6 +37,8 @@ type EngineOperations interface {
 	ClearVault(ctx context.Context, ws [8]byte) (int64, error)
 	CloneVaultData(ctx context.Context, source, target [8]byte, onCopy func(int64)) (int64, error)
 	CompareAndSet(ctx context.Context, wsPrefix [8]byte, id ULID, cond CASCondition, mut CASMutation) (CASOutcome, error)
+	IsCurrentHead(context.Context, [8]byte, ULID) (bool, error)
+	CommitConsolidation(context.Context, [8]byte, []ULID, *Engram, time.Time) error
 	ContradictsWriteGen(ws [8]byte) uint64
 	CountEmbeddedInVault(ctx context.Context, wsPrefix [8]byte, flag uint16) (int64, error)
 	CountRecallEventsSince(ctx context.Context, wsPrefix [8]byte, since time.Time) (int, error)
@@ -45,8 +57,8 @@ type EngineOperations interface {
 		w io.Writer,
 	) (*ExportResult, error)
 	FailedStagesForEngram(ctx context.Context, ws [8]byte, eng *Engram) (uint16, error)
-	FindDuplicates(context.Context, [8]byte, []string, time.Time) (map[string]*Engram, error)
-	FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, content string, now time.Time) (*Engram, error)
+	FindDuplicates(context.Context, [8]byte, []ContentMatch, time.Time) (map[ContentMatch]*Engram, error)
+	FindDuplicate(ctx context.Context, ws [8]byte, match ContentMatch, now time.Time) (*Engram, error)
 	ForkKeepDescendants(ctx context.Context, ws [8]byte, root, keep ULID) ([]ULID, error)
 	GCArchivedEdges(ctx context.Context, wsPrefix [8]byte) (int, error)
 	GetAssociationsFiltered(ctx context.Context, ws [8]byte, ids []ULID, limit int, allowed map[RelType]struct{}) (map[ULID][]Association, error)
@@ -85,7 +97,8 @@ type EngineOperations interface {
 	LiveEngramsCreatedSinceNewestFirst(ctx context.Context, wsPrefix [8]byte, since time.Time, before *ULID, offset, limit int) (page []*Engram, total int, err error)
 	LockDuplicateCluster(cluster DuplicateCluster) func()
 	LockEngram(id ULID) func()
-	LowestRelevanceIDs(ctx context.Context, wsPrefix [8]byte, topK int) ([]ULID, error)
+	CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams int, cutoff time.Time) (PruneBatch, error)
+	RetentionCandidates(ctx context.Context, ws [8]byte, cutoff time.Time, limit int) (PruneBatch, error)
 	MarkDigestStageFailed(ctx context.Context, ws [8]byte, id ULID, stageMask uint16, expectedInputHash [32]byte, expectedUpdatedAt time.Time) error
 	MarkIntentionFired(ctx context.Context, ws [8]byte, intentionID ULID, cues []string, oneShot bool) error
 	MergeDuplicatesLocked(ctx context.Context, ws [8]byte, cluster DuplicateCluster) (DuplicateMerge, error)
@@ -107,6 +120,7 @@ type EngineOperations interface {
 	ScanArmedForEntity(ctx context.Context, ws [8]byte, entityName string) ([]ArmedIntention, error)
 	ScanEngramRecords(ctx context.Context, ws [8]byte, fn func(*Engram) error) error
 	ScanEngramRelationshipsStrict(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error
+	ScanDedupEngrams(ctx context.Context, ws [8]byte, fn func(*Engram) error) error
 	ScanEngrams(ctx context.Context, ws [8]byte, fn func(*Engram) error) error
 	ScanEngramsByState(ctx context.Context, ws [8]byte, state LifecycleState, fn func(id ULID) error) error
 	ScanRawTagRange(ctx context.Context, wsPrefix [8]byte, tagKey string, lower, upper []byte, limit int) ([]ULID, error)
@@ -142,6 +156,21 @@ type EngineOperations interface {
 	HistoryStore() HistoryStore
 	Metrics() *Metrics
 	CreateEmptyVault(string) (bool, error)
+}
+
+type PruneCandidate struct {
+	ID          ULID
+	RecordRev   uint64
+	LastAccess  time.Time
+	AccessCount uint32
+	Relevance   float32
+}
+
+type PruneBatch struct {
+	Candidates []PruneCandidate
+	Excess     int
+	Exempted   int
+	Delete     func(context.Context, PruneCandidate) (bool, error)
 }
 
 type Metrics = pebble.Metrics

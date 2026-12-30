@@ -25,69 +25,48 @@ func TestShutdownWith200OpenSSEStreamsUnderOneSecond(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	addr := ln.Addr().String()
-	serveDone := make(chan error, 1)
+	serveDone := make(chan struct{})
 	go func() {
-		serveDone <- srv.ServeListener(ln)
+		defer close(serveDone)
+		if err := srv.ServeListener(ln); err != nil && err != http.ErrServerClosed {
+			t.Errorf("serve: %v", err)
+		}
+	}()
+	defer func() {
+		srv.Close()
+		<-serveDone
 	}()
 
 	const streamCount = 200
-	client := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConns:        streamCount + 16,
-			MaxIdleConnsPerHost: streamCount + 16,
-			MaxConnsPerHost:     streamCount + 16,
-		},
-	}
-	t.Cleanup(client.CloseIdleConnections)
-
-	opened := make([]*http.Response, 0, streamCount)
-	var mu sync.Mutex
-	var openWG sync.WaitGroup
-	var openErr atomic.Value
-
-	for range streamCount {
-		openWG.Add(1)
-		go func() {
-			defer openWG.Done()
-			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+addr+"/mcp", nil)
-			if err != nil {
-				openErr.CompareAndSwap(nil, err)
-				return
-			}
-			req.Header.Set("Authorization", "Bearer shared")
-			resp, err := client.Do(req)
-			if err != nil {
-				openErr.CompareAndSwap(nil, err)
-				return
-			}
-			if resp.StatusCode != http.StatusOK {
-				resp.Body.Close()
-				openErr.CompareAndSwap(nil, fmt.Errorf("status %d", resp.StatusCode))
-				return
-			}
-			buf := make([]byte, 64)
-			if _, err := resp.Body.Read(buf); err != nil {
-				resp.Body.Close()
-				openErr.CompareAndSwap(nil, err)
-				return
-			}
-			mu.Lock()
-			opened = append(opened, resp)
-			mu.Unlock()
-		}()
-	}
-	openWG.Wait()
-	defer func() {
-		for _, r := range opened {
-			r.Body.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := &http.Client{Transport: &http.Transport{}}
+	defer client.CloseIdleConnections()
+	for i := range streamCount {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/mcp", nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	if v := openErr.Load(); v != nil {
-		t.Fatalf("failed opening 200 streams: %v", v)
+		req.Header.Set("Authorization", "Bearer shared")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("open stream %d: %v", i+1, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("open stream %d: %s", i+1, resp.Status)
+		}
+		var buf [64]byte
+		if _, err := resp.Body.Read(buf[:]); err != nil {
+			t.Fatalf("read stream %d: %v", i+1, err)
+		}
+	}
+	if got := srv.streams.ActiveCount(); got != streamCount {
+		t.Fatalf("active streams before shutdown: got %d, want %d", got, streamCount)
 	}
 
 	start := time.Now()
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), time.Second)
+	shutCtx, shutCancel := context.WithTimeout(ctx, time.Second)
 	defer shutCancel()
 	if err := srv.Shutdown(shutCtx); err != nil {
 		t.Fatalf("Shutdown failed with 200 open SSE streams after %v: %v", time.Since(start), err)
@@ -95,7 +74,12 @@ func TestShutdownWith200OpenSSEStreamsUnderOneSecond(t *testing.T) {
 	if elapsed := time.Since(start); elapsed >= time.Second {
 		t.Fatalf("Shutdown took %v, want < 1s", elapsed)
 	}
-	<-serveDone
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("client streams expired before shutdown completed: %v", err)
+	}
+	if got := srv.streams.ActiveCount(); got != 0 {
+		t.Fatalf("active streams after shutdown: got %d, want 0", got)
+	}
 
 	rebind, err := net.Listen("tcp", addr)
 	if err != nil {

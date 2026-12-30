@@ -220,7 +220,14 @@ func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, i
 	}
 	resp, err := s.engine.Write(ctx, req)
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		switch {
+		case errors.Is(err, storage.ErrConflict):
+			sendError(w, id, app.MCPCodeConflict, storage.ErrConflict.Error())
+		case engine.IsSupersessionConflict(err):
+			sendError(w, id, app.MCPCodeConflict, err.Error())
+		default:
+			sendError(w, id, -32000, "tool error: "+err.Error())
+		}
 		return
 	}
 	if !upsertMode && resp.Hint == "idempotent" {
@@ -869,7 +876,11 @@ func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id js
 		Vault:    vault,
 	})
 	if err != nil {
-		sendMappedError(w, id, err)
+		if relType == storage.RelSupersedes && engine.IsSupersessionConflict(err) {
+			sendError(w, id, app.MCPCodeConflict, err.Error())
+		} else {
+			sendMappedError(w, id, err)
+		}
 		return
 	}
 	if !known || len(relRes.Notes) > 0 {
@@ -1148,19 +1159,22 @@ func (s *MCPServer) handleConsolidate(ctx context.Context, w http.ResponseWriter
 		sendError(w, id, -32602, "invalid params: 'ids' is required")
 		return
 	}
-	var ids []string
-	for _, v := range idsAny {
-		if str, ok := v.(string); ok {
-			ids = append(ids, str)
-		}
-	}
-	if len(ids) < 2 {
+	if len(idsAny) < 2 {
 		sendError(w, id, -32602, "invalid params: 'ids' must contain at least 2 valid engram IDs")
 		return
 	}
-	if len(ids) > 50 {
+	if len(idsAny) > 50 {
 		sendError(w, id, -32602, "invalid params: 'ids' exceeds maximum of 50")
 		return
+	}
+	ids := make([]string, len(idsAny))
+	for i, v := range idsAny {
+		value, ok := v.(string)
+		if !ok {
+			sendError(w, id, -32602, fmt.Sprintf("invalid params: ids[%d] must be a string", i))
+			return
+		}
+		ids[i] = value
 	}
 	merged, ok := args["merged_content"].(string)
 	if !ok || merged == "" {
@@ -1169,7 +1183,7 @@ func (s *MCPServer) handleConsolidate(ctx context.Context, w http.ResponseWriter
 	}
 	result, err := s.engine.Consolidate(ctx, vault, ids, merged)
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	sendResult(w, id, textContent(mustJSON(result)))

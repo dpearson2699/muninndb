@@ -40,6 +40,7 @@ const (
 	OffsetValidUntil     = 80 // uint64 UnixNano big-endian; 0 = open / "current" (legacy default)
 	OffsetImportance     = 88 // float32 big-endian; 0 = unset (legacy default).
 	OffsetDedupMode      = 92
+	OffsetValidityFlags  = 93
 
 	// Offset table field offsets (relative to record start)
 	OffsetConceptOff   = 108
@@ -103,6 +104,12 @@ const (
 	TagTypeLabel uint8 = 0x19 // free-form TypeLabel string
 	TagSummary   uint8 = 0x1A // abstractive summary (UTF-8 string)
 	TagKeyPoints uint8 = 0x1B // semantic key points (msgpack []string)
+)
+
+const (
+	implicitStartFlag byte = 1 << iota
+	epochStartFlag
+	epochEndFlag
 )
 
 func taggedSize(size int) uint64 {

@@ -17,8 +17,13 @@ type retiredPageKey struct {
 }
 
 type cmdScratch struct {
+	writer            *Store
+	vaultRevisions    vaultRevisions
+	importedValidity  ImportedValidity
+	logicalDataset    [16]byte
 	base              *pebble.Batch
 	sets              map[string][]byte
+	groupedKeys       map[string][]string
 	deletes           map[string]struct{}
 	deleteRanges      []prefix.KeyRange
 	ops               []codec.ReplicationOp
@@ -49,6 +54,17 @@ func cloneBytesExact(b []byte) []byte {
 	cp := make([]byte, len(b))
 	copy(cp, b)
 	return cp
+}
+
+func (s *cmdScratch) setGrouped(group, key, value []byte) {
+	if s.groupedKeys == nil {
+		s.groupedKeys = make(map[string][]string)
+	}
+	if _, exists := s.sets[string(key)]; !exists {
+		name := string(group)
+		s.groupedKeys[name] = append(s.groupedKeys[name], string(key))
+	}
+	s.Set(key, value)
 }
 
 func (s *cmdScratch) Set(key, val []byte) {

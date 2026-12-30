@@ -97,7 +97,7 @@ func TestJaccardPartial(t *testing.T) {
 // TestDetectorNearDuplicate writes two near-identical texts, Check returns a match on the second
 func TestDetectorNearDuplicate(t *testing.T) {
 	d := New()
-	vaultID := uint32(1)
+	vaultID := [8]byte{7: 1}
 
 	concept := "incident report"
 	content1 := "unauthorized access detected from IP 192.168.1.100 at 14:30 UTC multiple failed login attempts were recorded"
@@ -130,7 +130,7 @@ func TestDetectorNearDuplicate(t *testing.T) {
 // TestDetectorDistinct writes two completely different texts, Check returns nil
 func TestDetectorDistinct(t *testing.T) {
 	d := New()
-	vaultID := uint32(1)
+	vaultID := [8]byte{7: 1}
 
 	ulid1 := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 	ulid2 := "01ARZ3NDEKTSV4RRFFQ69G5G00"
@@ -151,7 +151,7 @@ func TestDetectorDistinct(t *testing.T) {
 // TestDetectorLRUEviction adds CacheSize+10 entries, verify cache doesn't exceed CacheSize
 func TestDetectorLRUEviction(t *testing.T) {
 	d := New()
-	vaultID := uint32(1)
+	vaultID := [8]byte{7: 1}
 
 	// Add CacheSize + 10 entries
 	numEntries := CacheSize + 10
@@ -228,7 +228,7 @@ func TestDetectorConcurrent(t *testing.T) {
 			defer wg.Done()
 
 			for i := 0; i < checksPerGoroutine; i++ {
-				vaultID := uint32(goroutineID % 4) // Use 4 different vaults to increase contention
+				vaultID := [8]byte{byte(goroutineID % 4)} // Use 4 different vaults to increase contention
 				ulid := fmt.Sprintf("G%d_E%d", goroutineID, i)
 				concept := fmt.Sprintf("concept_%d_%d", goroutineID, i)
 				content := fmt.Sprintf("content for goroutine %d entry %d with some unique text", goroutineID, i)
@@ -287,7 +287,7 @@ func TestMultipleVaults(t *testing.T) {
 	d := New()
 
 	// Write to vault 1
-	vault1ID := uint32(1)
+	vault1ID := [8]byte{7: 1}
 	ulid1_1 := "VAULT1_ENTRY1"
 	match1_1 := d.Check(vault1ID, ulid1_1, "vault1 concept", "vault1 content with unique terms")
 	if match1_1 != nil {
@@ -295,7 +295,7 @@ func TestMultipleVaults(t *testing.T) {
 	}
 
 	// Write to vault 2
-	vault2ID := uint32(2)
+	vault2ID := [8]byte{7: 2}
 	ulid2_1 := "VAULT2_ENTRY1"
 	match2_1 := d.Check(vault2ID, ulid2_1, "vault2 concept", "vault2 content with different terms")
 	if match2_1 != nil {

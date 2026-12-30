@@ -59,7 +59,11 @@ func (s *Session) StorageOptions(clock policy.Clock) (storage.Options, error) {
 	if err := db.Close(); err != nil {
 		return storage.Options{}, err
 	}
-	return storage.Options{DatasetID: root.ActiveDataset, HistoryID: root.HistoryID, FS: vfs.Default, Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock}, nil
+	return storage.Options{
+		DatasetID: root.ActiveDataset, HistoryID: root.HistoryID, FS: vfs.Default,
+		Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock,
+		OpenImportedValidity: s.guard.openImportedValidity,
+	}, nil
 }
 
 type cutover struct {
@@ -131,6 +135,36 @@ func (g *guard) validate(t Target) (state, error) {
 	return s, err
 }
 
+type ReadOnlyStore struct {
+	*storage.Store
+	guard *guard
+}
+
+func (s *ReadOnlyStore) Close() error {
+	return errors.Join(s.Store.Close(), s.guard.close())
+}
+
+func OpenReadOnly(dir string, clock policy.Clock) (*ReadOnlyStore, error) {
+	g, err := lockDataDir(dir, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read-only open requires an existing v2 database in %q: %w", dir, err)
+		}
+		return nil, err
+	}
+	if _, err := g.ensure(Options{Target: NewTarget()}); err != nil {
+		return nil, errors.Join(err, g.close())
+	}
+	store, err := storage.Open(storage.Options{
+		Path: g.target.path, Lock: g.target.lock, Clock: clock, ReadOnly: true,
+		OpenImportedValidity: g.openImportedValidity,
+	})
+	if err != nil {
+		return nil, errors.Join(err, g.close())
+	}
+	return &ReadOnlyStore{Store: store, guard: g}, nil
+}
+
 func EnsureV2(dir string, opt Options) (*Session, error) {
 	if opt.Target == nil {
 		return nil, errors.New("missing v2 target")
@@ -173,8 +207,10 @@ func (g *guard) ensure(opt Options) (state, error) {
 	if err := g.resume(); err != nil {
 		return zero, err
 	}
-	if err := sweep(g.dir, imports); err != nil {
-		return zero, err
+	if !g.locks.readOnly {
+		if err := sweep(g.dir, imports); err != nil {
+			return zero, err
+		}
 	}
 	exists, err := directory(filepath.Join(g.dir, live))
 	if err != nil {
@@ -193,6 +229,13 @@ func (g *guard) ensure(opt Options) (state, error) {
 	old, err := directory(filepath.Join(g.dir, legacy))
 	if err != nil {
 		return zero, err
+	}
+	if g.locks.readOnly {
+		completed := recorded && g.outer != nil
+		checkpoint := exists && !old && !recorded && g.outer == nil
+		if !completed && !checkpoint {
+			return zero, errors.New("read-only open requires a completed v2 cutover or a v2 checkpoint")
+		}
 	}
 	if old {
 		if err = g.hold(legacy); err != nil {
@@ -218,6 +261,13 @@ func (g *guard) ensure(opt Options) (state, error) {
 	if err = g.hold(live); err != nil {
 		return zero, err
 	}
+	if g.outer == nil {
+		if _, err := os.Lstat(filepath.Join(g.dir, outer)); err == nil {
+			return zero, errors.New("data directory lock appeared while opening checkpoint")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return zero, err
+		}
+	}
 	s, err := g.validate(opt.Target)
 	if err != nil {
 		return zero, err
@@ -227,6 +277,12 @@ func (g *guard) ensure(opt Options) (state, error) {
 	}
 	if _, err = g.drift(s, false); err != nil {
 		return zero, err
+	}
+	if g.locks.readOnly {
+		if uint64(len(s.Ledger)) < BuildMigrationHead() {
+			return zero, errors.New("pending migrations require writable startup")
+		}
+		return s, nil
 	}
 	if !recorded {
 		if err = syncPath(g.dir); err != nil {

@@ -58,12 +58,13 @@ func readRecord(v v2.View, key id) (*storage.Engram, error) {
 }
 
 func readRecordAt(v v2.View, key id, stamp int64) (*storage.Engram, error) {
-	h, body, ok, err := v.Memories().Get(key)
+	memories := v.Memories()
+	h, body, ok, err := memories.Get(key)
 	if err != nil || !ok {
 		return nil, err
 	}
 	if stamp != 0 {
-		v2.CacheAccessTime(v, h, stamp)
+		memories.CacheAccessTime(h, stamp)
 	}
 	return record(h, body), nil
 }
@@ -98,7 +99,18 @@ func (s *Store) GetEngramUncached(ctx context.Context, ws [8]byte, key id) (*sto
 }
 
 func (s *Store) RequireEngram(ws [8]byte, key id) error {
-	_, err := s.GetEngram(context.Background(), ws, key)
+	v, err := s.Pin(context.Background(), ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return storage.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	_, found, err := v.Memories().GetHeader(key)
+	if err == nil && !found {
+		return storage.ErrNotFound
+	}
 	return err
 }
 
@@ -224,11 +236,12 @@ func (s *Store) EngramLastAccessNs(ws [8]byte, key id) int64 {
 		return 0
 	}
 	defer v.Close()
-	h, ok, err := v.Memories().GetHeader(key)
+	memories := v.Memories()
+	h, ok, err := memories.GetHeader(key)
 	if err != nil || !ok || !h.HasLastAccess() {
 		return 0
 	}
-	return v2.CacheAccessTime(v, h, 0)
+	return memories.CacheAccessTime(h, 0)
 }
 
 func (s *Store) DeleteEngram(ctx context.Context, ws [8]byte, key id) (*storage.Engram, error) {

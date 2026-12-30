@@ -150,7 +150,8 @@ type Engine struct {
 	neighborWorker *autoassoc.NeighborWorker // semantic neighbor auto-linking
 	goalLinkWorker *autoassoc.GoalLinkWorker // goal-aware semantic auto-linking
 	noveltyDet     *novelty.Detector         // write-time near-duplicate detection
-	noveltyJobs    chan noveltyJob           // async novelty work queue
+	noveltyLocks   keylock.Set[[8]byte]
+	noveltyJobs    chan noveltyJob // async novelty work queue
 	// noveltyPending counts novelty jobs that are queued or running, so a test
 	// can drain the worker (WaitWriteTimeIdle) the way it drains the others.
 	// The worker writes `refines` edges; a test that asserts on a vault's edges
@@ -344,42 +345,43 @@ type Engine struct {
 	evolveLocks  [upsertKeyStripes]sync.Mutex
 	lineageHeads lineageHeadCache
 
-	// dedupReinforceTimes tracks, per engram ID, the last time the content-hash
-	// dedup channel (#682) reinforced it via TouchAccess — keyed separately
-	// from Engram.LastAccess because LastAccess is set to "now" by the ORIGINAL
-	// write too, so gating on LastAccess directly would make the very first
-	// duplicate-content submission (the common case: a retry moments after the
-	// original write) look like it's already "within the cap window" and
-	// wrongly skip reinforcement. This map remembers only dedup-channel
-	// touches, so the 1/day cap (dedupReinforceCap) applies to repeated
-	// dedup hits, not to the first one. In-memory/process-local — a soft
-	// anti-runaway cap, not a security invariant.
-	dedupReinforceTimes sync.Map
+	reinforcements reinforcementWindow
 }
 
 const upsertKeyStripes = 256
 
-// shouldDedupReinforce reports whether id is due for a content-hash dedup
-// reinforcement (#682). This is a SOFT rate cap, not a strict mutex: the
-// first-ever hit for an id is claimed atomically (LoadOrStore), but the
-// cap-window-elapsed path below is check-then-Store, so two callers that race
-// past the window for the same id can both reinforce once. That is acceptable —
-// the cap only bounds runaway reinforcement from repeated duplicate writes to
-// roughly one per window; an occasional extra bump under a rare exact race does
-// not distort decay. If it ever needs to be strict, switch the elapsed path to
-// CompareAndSwap on a comparable stored value.
-func (e *Engine) shouldDedupReinforce(id storage.ULID) bool {
-	now := time.Now()
-	v, loaded := e.dedupReinforceTimes.LoadOrStore(id, now)
-	if !loaded {
-		return true // first time this id has hit the dedup channel
+type dedupReinforceKey struct {
+	incarnation string
+	id          storage.ULID
+}
+
+type reinforcementWindow struct {
+	mu       sync.Mutex
+	start    time.Time
+	current  map[dedupReinforceKey]time.Time
+	previous map[dedupReinforceKey]time.Time
+}
+
+func (e *Engine) shouldDedupReinforce(key dedupReinforceKey, now time.Time) bool {
+	w := &e.reinforcements
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if age := now.Sub(w.start); w.current == nil || age >= dedupReinforceCap {
+		w.previous = w.current
+		if age >= 2*dedupReinforceCap {
+			w.previous = nil
+		}
+		w.current = make(map[dedupReinforceKey]time.Time)
+		w.start = now
 	}
-	last := v.(time.Time)
-	if now.Sub(last) < dedupReinforceCap {
+	last, ok := w.current[key]
+	if !ok {
+		last, ok = w.previous[key]
+	}
+	if ok && now.Sub(last) < dedupReinforceCap {
 		return false
 	}
-	// Cap window elapsed — claim it for this call (soft: see doc comment).
-	e.dedupReinforceTimes.Store(id, now)
+	w.current[key] = now
 	return true
 }
 
@@ -491,10 +493,10 @@ func (e *Engine) getChildMutex(parentID string) *sync.Mutex {
 type noveltyJob struct {
 	wsPrefix  [8]byte
 	id        storage.ULID
-	vaultID   uint32
+	counters  *coherence.VaultCounters
 	concept   string
 	content   string
-	vaultName string // for coherence label
+	vaultName string
 }
 
 // NewEngine creates a new Engine.
@@ -514,9 +516,6 @@ func NewEngine(cfg EngineConfig) *Engine {
 		activity:         cognitive.NewActivityTracker(),
 		embedder:         cfg.Embedder,
 		embedModelName:   cfg.EmbedModelName,
-		autoAssoc:        autoassoc.New(stopCtx, store, cfg.FTSIndex),
-		neighborWorker:   autoassoc.NewNeighborWorker(stopCtx, store, cfg.HNSWRegistry),
-		goalLinkWorker:   autoassoc.NewGoalLinkWorker(stopCtx, store, cfg.HNSWRegistry),
 		noveltyDet:       novelty.New(),
 		noveltyJobs:      make(chan noveltyJob, 256),
 		noveltyDone:      make(chan struct{}),
@@ -530,6 +529,13 @@ func NewEngine(cfg EngineConfig) *Engine {
 		jobManager:       vaultjob.NewManager(),
 		replayFailCounts: make(map[replayFailKey]int),
 		qidKey:           auth.NewQueryIDKey(cfg.QueryIDSecret),
+	}
+	if cfg.FTSIndex != nil {
+		e.autoAssoc = autoassoc.New(stopCtx, store, cfg.FTSIndex)
+	}
+	if cfg.HNSWRegistry != nil {
+		e.neighborWorker = autoassoc.NewNeighborWorker(stopCtx, store, cfg.HNSWRegistry)
+		e.goalLinkWorker = autoassoc.NewGoalLinkWorker(stopCtx, store, cfg.HNSWRegistry)
 	}
 	if cfg.ReplicaProbe != nil {
 		e.SetReplicaProbe(cfg.ReplicaProbe)
@@ -644,12 +650,24 @@ func (e *Engine) flushCoherence() {
 	if e.coherence == nil || e.refuseNonLeaderWrite() != nil {
 		return
 	}
-	for name, data := range e.coherence.SerializeAll() {
-		prefix := e.store.ResolveVaultPrefix(name)
-		if err := e.store.WriteCoherence(prefix, data); err != nil {
+	for _, name := range e.coherence.Names() {
+		if err := e.flushVaultCoherence(name); err != nil && !errors.Is(err, auth.ErrVaultBusy) {
 			slog.Warn("engine: failed to flush coherence", "vault", name, "error", err)
 		}
 	}
+}
+
+func (e *Engine) flushVaultCoherence(name string) error {
+	ws, release, err := e.vaults.BeginWrite(name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	counters := e.coherence.Get(name)
+	if counters == nil || !e.store.VaultNameExists(name) {
+		return nil
+	}
+	return e.store.WriteCoherence(ws, counters.Serialize())
 }
 
 // Stop gracefully shuts down all background workers.
@@ -674,9 +692,9 @@ func (e *Engine) Stop() {
 
 		if e.autoAssoc != nil {
 			e.autoAssoc.Stop()
-			if e.neighborWorker != nil {
-				e.neighborWorker.Stop()
-			}
+		}
+		if e.neighborWorker != nil {
+			e.neighborWorker.Stop()
 		}
 		if e.goalLinkWorker != nil {
 			e.goalLinkWorker.Stop()
@@ -704,15 +722,6 @@ func (e *Engine) Stop() {
 		if e.activation != nil {
 			e.activation.Close()
 		}
-		// Fix 5: Stop coherence flush goroutine and wait for final flush.
-		if e.coherenceFlushStop != nil {
-			close(e.coherenceFlushStop)
-			select {
-			case <-e.coherenceFlushDone:
-			case <-time.After(5 * time.Second):
-				slog.Warn("engine: coherence flush worker did not exit within 5s")
-			}
-		}
 		// Drain synchronous vault-operation setup paths before waiting on jobWG or
 		// closing the job manager. These entrypoints can still create/fail jobs and
 		// touch Pebble while Stop() is in progress.
@@ -734,6 +743,15 @@ func (e *Engine) Stop() {
 		case <-jobDone:
 		case <-time.After(30 * time.Second):
 			slog.Warn("engine: job goroutines did not drain within 30s")
+		}
+
+		if e.coherenceFlushStop != nil {
+			close(e.coherenceFlushStop)
+			select {
+			case <-e.coherenceFlushDone:
+			case <-time.After(5 * time.Second):
+				slog.Warn("engine: coherence flush worker did not exit within 5s")
+			}
 		}
 
 		// Stop the vault job GC goroutine.
@@ -1241,10 +1259,6 @@ func observeWriteFloor(vaultName, inlineMode string, eng *storage.Engram) {
 
 // Write implements mbp.EngineAPI.Write.
 func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {
-	return e.writeWithPreflight(ctx, req, nil)
-}
-
-func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, preflight func([8]byte) error) (*mbp.WriteResponse, error) {
 	// Label pipeline: create/evolve provenance records the writer's hashed
 	// session and credential, so a later label can tell self-labelling.
 	ctx = e.withWriterIdentity(ctx)
@@ -1290,15 +1304,15 @@ func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, 
 			return response, err
 		}
 	}
-	key := contentKey{wsPrefix, storage.ContentHash(req.Content)}
+	eng, err := newWriteEngram(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	key := writeContentKey(wsPrefix, eng)
 	unlock := sync.OnceFunc(e.contentLocks.Lock(key))
 	defer unlock()
-	if preflight != nil {
-		if err := preflight(wsPrefix); err != nil {
-			return nil, err
-		}
-	}
-	existing, err := e.store.FindDuplicate(ctx, key.ws, key.hash, req.Content, time.Now())
+	now := time.Now()
+	existing, err := e.store.FindDuplicate(ctx, key.ws, key.match(req.Content), now)
 	if err != nil {
 		return nil, err
 	}
@@ -1308,14 +1322,15 @@ func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, 
 			e.recordOperation(ctx, opID, existing.ID.String())
 		}
 		releaseOp()
-		return e.reinforceDuplicate(ctx, wsPrefix, existing), nil
+		return e.reinforceDuplicate(ctx, wsPrefix, req.Vault, existing, now), nil
 	}
 
-	p, err := e.prepareWrite(ctx, wsPrefix, req, writeStart)
+	eng.ContentChecked = true
+	p, err := e.prepareNewWrite(ctx, wsPrefix, req, eng, writeStart)
 	if err != nil {
 		return nil, err
 	}
-	eng, vaultName := p.eng, p.vault
+	vaultName := p.vault
 	if declaresSupersedes {
 		edges := eng.Associations
 		ordinary, declared, splitErr := splitInlineSupersedes(edges)
@@ -1364,11 +1379,8 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	if _, err := e.validateClientEmbeddingDim(ctx, wsPrefix, req.Embedding); err != nil {
 		return nil, err
 	}
-	// COG-38 / SEC-15: the append gate, here as well as in Write, because
-	// WriteBatch enters this function directly. It is the only thing this
-	// path does about an inline supersedes in this increment: a create still
-	// writes the edge inline with the engram and a hit still ignores it.
-	if declaresInlineSupersedes(req) {
+	declaresSupersedes := declaresInlineSupersedes(req)
+	if declaresSupersedes {
 		if err := e.refuseInlineSupersedesForAppend(ctx); err != nil {
 			return nil, err
 		}
@@ -1409,12 +1421,18 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 		if err != nil {
 			return nil, err
 		}
+		if declaresSupersedes {
+			ordinary, declared, err := splitInlineSupersedes(p.eng.Associations)
+			if err != nil {
+				return nil, err
+			}
+			p.eng.Associations = append(ordinary, declared...)
+		}
 		batch := e.store.NewBatch()
 		defer batch.Discard()
-		if err := batch.WriteEngram(ctx, wsPrefix, p.eng); err != nil {
+		if err := batch.WriteKeyedEngram(ctx, wsPrefix, p.eng, req.IdempotentID, existingID); err != nil {
 			return nil, engramWriteError(err)
 		}
-		batch.RepointUpsertKey(wsPrefix, keyHash, p.eng.ID)
 		if err := batch.Commit(); err != nil {
 			return nil, engramWriteError(err)
 		}
@@ -2490,6 +2508,7 @@ func (e *Engine) Unsubscribe(ctx context.Context, subID string) error {
 }
 
 func engramWriteError(err error) error {
+	err = supersessionError(err)
 	var refused *inlineSupersedesError
 	var mismatch *types.DimMismatchError
 	switch {
@@ -2579,7 +2598,7 @@ func (e *Engine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkRespo
 		if errors.As(err, &collision) {
 			return nil, linkCollisionError(collision)
 		}
-		return nil, fmt.Errorf("write association: %w", err)
+		return nil, fmt.Errorf("write association: %w", supersessionError(err))
 	}
 
 	// An explicit RelSupersedes link closes the target's validity window at
@@ -2826,10 +2845,19 @@ func (e *Engine) hardDelete(ctx context.Context, ws [8]byte, id storage.ULID) (*
 	if err != nil {
 		return nil, err
 	}
+	e.tombstoneDeleted(ws, id)
+	return eng, nil
+}
+
+func (e *Engine) tombstoneDeleted(ws [8]byte, id storage.ULID) {
+	if e.noveltyDet != nil {
+		unlock := e.noveltyLocks.Lock(ws)
+		e.noveltyDet.Remove(ws, id.String())
+		unlock()
+	}
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.TombstoneNode(ws, id)
 	}
-	return eng, nil
 }
 
 // Stat implements mbp.EngineAPI.Stat.
@@ -3543,7 +3571,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		batch.RepointUpsertKey(wsPrefix, *upsertKeyHash, newULID)
 	}
 	if err := batch.Commit(); err != nil {
-		return nil, fmt.Errorf("evolve: batch commit: %w", clientEmbeddingError(err))
+		return nil, fmt.Errorf("evolve: batch commit: %w", supersessionError(clientEmbeddingError(err)))
 	}
 
 	// Caller-supplied inline entities replace the carry: the update changed what
@@ -3635,136 +3663,6 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	}
 
 	return newEng, nil
-}
-
-// Consolidate merges multiple engrams into a single new engram and SUPERSEDES
-// the originals. Returns a ConsolidateResult with the new ID, the superseded
-// (Archived) IDs, and any non-fatal warnings.
-//
-// Consolidation is content REPLACEMENT, and it declares that the same way its
-// siblings do (issue #779): each source gets a `RelSupersedes` edge from the
-// merged engram plus a soft-delete and a CLOSED `ValidUntil` stamp, in one
-// atomic batch per source — the exact shape `EvolveAt` writes.
-//
-// Before this, sources were archived with a plain soft-delete: no edge, an OPEN
-// `ValidUntil`. That is the signature COG-28 reads as "trash, not history", so
-// consolidation was the ONE content-replacing operation excluded from the
-// mechanism built to close exactly this hole — a query phrased against a
-// source's wording reached a record the lifecycle cut discards, with nothing
-// declaring where the content went, and recall returned nothing about the fact
-// the merge was meant to PRESERVE. Unlike the embed-lag race #779 describes
-// (already closed: `Write` fires `onWrite`, #767), that hole was permanent.
-//
-// Two consequences of declaring it, both deliberate and both user-visible:
-//
-//   - Sources become time-travellable lineage. `as_of` before the merge and
-//     `include_invalid` now return them, and `muninn_read` reports
-//     `superseded_by` = the merged id instead of a bare soft-delete.
-//   - Their FTS postings are KEPT, exactly as evolve keeps a predecessor's.
-//     That is what lets the old wording reach the source and be redirected to
-//     the merged memory; deleting them (what the old `Forget` path did) is
-//     precisely what made the hole unreachable from the lexical side.
-//
-// A JOIN is not a FORK: many sources point at ONE merged engram, so each source
-// still has exactly one superseder and every chain resolves.
-func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, mergedContent string) (*ConsolidateResult, error) {
-	if err := e.refuseWrite(ctx); err != nil {
-		return nil, err
-	}
-	if len(ids) > 50 {
-		return nil, fmt.Errorf("consolidate: too many ids (max 50, got %d)", len(ids))
-	}
-	wsPrefix, release, err := e.beginSpaceWrite(vault)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	var warnings []string
-	var targets []storage.ULID
-	names := make(map[storage.ULID]string, len(ids))
-	for _, id := range ids {
-		parsed, err := storage.ParseULID(id)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", id, err))
-			continue
-		}
-		if _, seen := names[parsed]; !seen {
-			targets = append(targets, parsed)
-			names[parsed] = id
-		}
-	}
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("%w: consolidate requires a valid source id", ErrInvalidID)
-	}
-	var eligible []storage.ULID
-	var unlock func()
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	mergedResp, err := e.writeWithPreflight(ctx, &mbp.WriteRequest{
-		Vault:   vault,
-		Concept: "Consolidated memory",
-		Content: mergedContent,
-	}, func(ws [8]byte) error {
-		unlock = e.lockSupersedeTargets(ws, targets)
-		var refused []error
-		for _, id := range targets {
-			if err := e.checkSupersedeTarget(ctx, vault, ws, id, storage.ULID{}); err != nil {
-				refused = append(refused, err)
-				warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", names[id], err))
-				continue
-			}
-			eligible = append(eligible, id)
-		}
-		if len(eligible) == 0 {
-			return fmt.Errorf("no eligible consolidation sources: %w", errors.Join(refused...))
-		}
-		return ctx.Err()
-	})
-	if err != nil {
-		return nil, fmt.Errorf("consolidate: write merged: %w", err)
-	}
-	mergedULID, err := storage.ParseULID(mergedResp.ID)
-	if err != nil {
-		return nil, fmt.Errorf("consolidate: parse merged id: %w", err)
-	}
-
-	var archived []string
-	now := time.Now()
-	for _, inputULID := range eligible {
-		if inputULID == mergedULID {
-			continue
-		}
-		id := names[inputULID]
-		supersedes := &storage.Association{
-			TargetID:      inputULID,
-			RelType:       storage.RelSupersedes,
-			Weight:        1.0,
-			Confidence:    1.0,
-			CreatedAt:     now,
-			LastActivated: int32(now.Unix()),
-		}
-		supersedeErr := func() error {
-			batch := e.store.NewBatch()
-			defer batch.Discard()
-			if err := batch.WriteAssociation(ctx, wsPrefix, mergedULID, inputULID, supersedes); err != nil {
-				return err
-			}
-			if err := batch.SupersedeEngram(ctx, wsPrefix, inputULID, now); err != nil {
-				return err
-			}
-			return batch.Commit()
-		}()
-		if supersedeErr != nil {
-			warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", id, supersedeErr))
-			continue
-		}
-		archived = append(archived, id)
-	}
-
-	return &ConsolidateResult{MergedID: mergedULID, Archived: archived, Warnings: warnings}, nil
 }
 
 // SessionDefaultLimit / SessionMaxLimit bound one page of the session timeline.
@@ -4097,126 +3995,81 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	resolved := e.ResolveVaultPlasticity(vaultName)
 
 	var pruned int64
-	prune := func(id storage.ULID) {
-		removed, err := e.hardDelete(opCtx, ws, id)
-		if err != nil {
-			slog.Debug("prune vault: hard-delete failed", "vault", vaultName, "id", id, "err", err)
-		} else if removed != nil {
-			pruned++
-		}
-	}
-
-	// MaxEngrams: two-phase prune — use stale relevance index as pre-filter, then
-	// re-rank candidates by real ACT-R base-level score to delete the worst engrams.
-	if resolved.MaxEngrams > 0 {
-		count := e.store.GetVaultCount(opCtx, ws)
-		excess := count - int64(resolved.MaxEngrams)
-		if excess > 0 {
-			// Phase 1: fetch heuristic candidates from the relevance bucket index.
-			// Over-fetch to compensate for index staleness (new engrams start at relevance=0).
-			topK := int(excess) * 2
-			var candidates []storage.ULID
-			for attempt := 0; attempt < 2; attempt++ {
-				ids, err := e.store.LowestRelevanceIDs(opCtx, ws, topK)
-				if err != nil {
-					return pruned, fmt.Errorf("prune vault %s (max_engrams scan): %w", vaultName, err)
-				}
-				candidates = ids
-				if int64(len(candidates)) >= excess {
-					break
-				}
-				topK = int(excess) * 4
+	prune := func(batch storage.PruneBatch, limit int) error {
+		for _, candidate := range batch.Candidates[:min(limit, len(batch.Candidates))] {
+			deleted, err := batch.Delete(opCtx, candidate)
+			if err != nil {
+				return fmt.Errorf("prune vault %s (hard-delete %s): %w", vaultName, candidate.ID, err)
 			}
-
-			// Phase 2: load metadata and compute real ACT-R base-level score for each candidate.
-			// B(M) = ln(n+1) - d * ln(max(ageDays, 0.1) / n)  where d=0.5 (standard decay).
-			// Engrams with low B(M) are stale and rarely accessed — safest to delete.
-			//
-			// COG-20: candidates with EffectiveImportance >= HighImportanceFloor
-			// are exempt from this retrieval-strength prune path — an important
-			// memory is never deleted just because it is cold. The exemption
-			// deliberately performs NO validity check: an expired-but-important
-			// fact stays findable via as_of (valid-time gives time travel;
-			// importance guarantees the destination still exists). RetentionDays
-			// below remains an authoritative age policy and is NOT exempt.
-			type scoredCandidate struct {
-				id    storage.ULID
-				score float64
-			}
-			const actrDecay = 0.5
-			scored := make([]scoredCandidate, 0, len(candidates))
-			var exempted int
-
-			if len(candidates) > 0 {
-				metas, err := e.store.GetMetadata(opCtx, ws, candidates)
-				if err != nil {
-					// Degrade loudly, never importance-blind: without metadata we
-					// cannot honor the COG-20 exemption, so skip this MaxEngrams
-					// pass entirely (the prune worker retries in ~60s) instead of
-					// deleting candidates in index order.
-					slog.Warn("prune vault: metadata load failed; skipping MaxEngrams prune this cycle (COG-20 exemption needs metadata)",
-						"vault", vaultName, "excess", excess, "err", err)
-					metas = nil
-				}
-				if metas != nil {
-					for i, id := range candidates {
-						var b float64
-						if i < len(metas) && metas[i] != nil {
-							m := metas[i]
-							if m.EffectiveImportance() >= storage.HighImportanceFloor {
-								exempted++
-								continue // COG-20: never pruned by the MaxEngrams path
-							}
-							lastAccess := m.LastAccess
-							if storage.IsUnsetTimestamp(lastAccess) {
-								lastAccess = now
-							}
-							ageDays := math.Max(now.Sub(lastAccess).Hours()/24.0, 0.1)
-							n := float64(m.AccessCount + 1)
-							b = math.Log(n) - actrDecay*math.Log(math.Max(ageDays, 0.1)/n)
-						}
-						scored = append(scored, scoredCandidate{id: id, score: b})
-					}
-					// Sort ascending: lowest base-level (worst engrams) first.
-					sort.Slice(scored, func(i, j int) bool {
-						return scored[i].score < scored[j].score
-					})
-				}
-			}
-
-			// Delete the bottom `excess` by ACT-R base-level score (or all available if fewer).
-			for _, candidate := range scored[:min(int(excess), len(scored))] {
-				prune(candidate.id)
-			}
-
-			// Degrade loudly, no loop (COG-15/COG-20): if importance exemptions
-			// left the vault over MaxEngrams, say so — a vault marking most of
-			// its memories >= HighImportanceFloor cannot shrink via this path.
-			if pruned < excess && exempted > 0 {
-				slog.Warn("prune vault: high-importance exemptions left vault over MaxEngrams",
-					"vault", vaultName, "excess", excess, "pruned", pruned, "exempted", exempted,
-					"floor", storage.HighImportanceFloor)
+			if deleted {
+				e.tombstoneDeleted(ws, candidate.ID)
+				pruned++
 			}
 		}
+		return opCtx.Err()
 	}
 
-	// RetentionDays: hard-delete engrams older than the retention threshold.
+	var cutoff time.Time
 	if resolved.RetentionDays > 0 {
-		cutoff := now.Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
-		// Scan 0x01 EngramKey range for engrams created before cutoff.
-		// EngramIDsByCreatedRange with epoch→cutoff returns IDs of old engrams.
-		const retentionBatchSize = 500
-		epoch := time.Unix(0, 0)
-		ids, err := e.store.EngramIDsByCreatedRange(opCtx, ws, epoch, cutoff, retentionBatchSize)
+		const batchSize = 500
+		cutoff = retentionCutoff(now, resolved.RetentionDays)
+		batch, err := e.store.RetentionCandidates(opCtx, ws, cutoff, batchSize)
 		if err != nil {
 			return pruned, fmt.Errorf("prune vault %s (retention scan): %w", vaultName, err)
 		}
-		for _, id := range ids {
-			prune(id)
+		if err := prune(batch, batchSize); err != nil {
+			return pruned, err
 		}
 	}
 
+	if resolved.MaxEngrams <= 0 {
+		return pruned, opCtx.Err()
+	}
+	batch, err := e.store.CapacityCandidates(opCtx, ws, resolved.MaxEngrams, cutoff)
+	if err != nil {
+		slog.Warn("prune vault: metadata load failed; skipping MaxEngrams prune this cycle", "vault", vaultName, "err", err)
+		return pruned, fmt.Errorf("prune vault %s (max_engrams scan): %w", vaultName, err)
+	}
+	rankPruneCandidates(batch.Candidates, now)
+	before := pruned
+	if err := prune(batch, batch.Excess); err != nil {
+		return pruned, err
+	}
+	if len(batch.Candidates) < batch.Excess && batch.Exempted > 0 {
+		slog.Warn("prune vault: high-importance exemptions left vault over MaxEngrams",
+			"vault", vaultName, "excess", batch.Excess, "pruned", pruned-before, "exempted", batch.Exempted,
+			"floor", storage.HighImportanceFloor)
+	}
 	return pruned, nil
+}
+
+func retentionCutoff(now time.Time, days float32) time.Time {
+	earliest := time.Unix(0, math.MinInt64)
+	whole, fraction := math.Modf(float64(days))
+	if whole > float64((now.Unix()-earliest.Unix())/86400) {
+		return earliest
+	}
+	cutoff := now.UTC().AddDate(0, 0, -int(whole)).Add(-time.Duration(fraction * float64(24*time.Hour)))
+	if cutoff.Before(earliest) {
+		return earliest
+	}
+	return cutoff
+}
+
+func rankPruneCandidates(candidates []storage.PruneCandidate, now time.Time) {
+	const actrDecay = 0.5
+	baseLevel := func(c storage.PruneCandidate) float64 {
+		lastAccess := c.LastAccess
+		if storage.IsUnsetTimestamp(lastAccess) {
+			lastAccess = now
+		}
+		ageDays := math.Max(now.Sub(lastAccess).Hours()/24, 0.1)
+		n := float64(c.AccessCount) + 1
+		return math.Log(n) - actrDecay*math.Log(ageDays/n)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return baseLevel(candidates[i]) < baseLevel(candidates[j])
+	})
 }
 
 // runPruneWorker is a periodic background sweep that prunes vaults according to their
@@ -4568,7 +4421,15 @@ func (e *Engine) runNoveltyJob(job noveltyJob) {
 	if e.noveltyJobHook != nil {
 		e.noveltyJobHook()
 	}
-	m := e.noveltyDet.Check(job.vaultID, job.id.String(), job.concept, job.content)
+	unlock := e.noveltyLocks.Lock(job.wsPrefix)
+	defer unlock()
+	if e.coherence.Get(job.vaultName) != job.counters {
+		return
+	}
+	if err := e.store.RequireEngram(job.wsPrefix, job.id); err != nil {
+		return
+	}
+	m := e.noveltyDet.Check(job.wsPrefix, job.id.String(), job.concept, job.content)
 	if m == nil {
 		return
 	}
@@ -4583,9 +4444,8 @@ func (e *Engine) runNoveltyJob(job noveltyJob) {
 		Confidence: 1.0,
 		CreatedAt:  time.Now(),
 	}
-	_ = e.store.WriteAssociation(e.stopCtx, job.wsPrefix, job.id, targetID, refinesAssoc)
-	if e.coherence != nil {
-		e.coherence.GetOrCreate(job.vaultName).RecordLinkCreated(true, true)
+	if err := e.store.WriteAssociation(e.stopCtx, job.wsPrefix, job.id, targetID, refinesAssoc); err == nil {
+		job.counters.RecordLinkCreated(true, true)
 	}
 }
 

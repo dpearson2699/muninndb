@@ -22,6 +22,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // topicSpec is one cluster of the starvation fixture: rel relevant live
@@ -257,30 +258,25 @@ func TestVersionHead_OldVersionEvidenceSurvivesChainPastCap(t *testing.T) {
 // A fork PAST the former cap is still refused, by name. Before, the walk never
 // reached it (it stopped at 8 hops) and the refusal was the generic
 // superseded_only; now the walk reaches the fork and says ambiguous_version.
-// The fork is written straight through the store: the evolve/link fork guards
-// on this trunk refuse to create one, which is the point of them.
 func TestVersionHead_ForkPastFormerCapIsAmbiguous(t *testing.T) {
 	env := openRCEnv(t, vfs.NewMem())
 	defer env.stop()
-	ids := oldWordingChain(env, 12)
-
-	forkAt := env.mustULID(ids[10])
-	if _, err := env.store.WriteEngram(env.ctx, env.ws, &storage.Engram{Concept: "hive routine rival", Content: "A rival branch: rotate frames fortnightly.", Associations: []storage.Association{{TargetID: forkAt, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now()}}}); err != nil {
+	ids := oldWordingChain(env, 10)
+	forkAt := legacySuccessor(t, env.store, env.mustULID(ids[9]), "hive routine", "Revision 10 of the routine: rotate frames weekly.")
+	keep := legacySuccessor(t, env.store, forkAt, "hive routine", "Revision 11 of the routine: rotate frames weekly.")
+	rival, err := env.store.WriteEngram(env.ctx, env.ws, &storage.Engram{Concept: "hive routine rival", Content: "A rival branch: rotate frames fortnightly."})
+	if err != nil {
 		t.Fatal(err)
 	}
+	v2test.SeedFork(t, env.db, "default", forkAt, keep, rival)
 	env.eng.waitWriteTimeIdle()
 
 	resp, err := env.eng.Activate(env.ctx, &mbp.ActivateRequest{Vault: "default", Context: []string{oldWordingQuery}, MaxResults: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range resp.Activations {
-		if a.SubstitutedFor != "" {
-			t.Fatalf("a forked chain substituted %s — recall must not pick a branch", a.ID)
-		}
-	}
-	if len(resp.Activations) == 0 && resp.AbstainedReason != activation.AbstainAmbiguousVersion {
-		t.Errorf("abstained_reason = %q, want %q", resp.AbstainedReason, activation.AbstainAmbiguousVersion)
+	if !resp.Abstained || resp.AbstainedReason != activation.AbstainAmbiguousVersion || len(resp.Activations) != 0 {
+		t.Fatalf("expected ambiguous version without a chosen branch, got %+v", resp)
 	}
 }
 

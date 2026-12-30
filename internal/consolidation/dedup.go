@@ -1,10 +1,12 @@
 package consolidation
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -33,6 +35,13 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 		return err
 	}
 	report.DedupClusters = len(clusters)
+	if len(clusters) == 0 {
+		return ctx.Err()
+	}
+	shared, err := sharedContent(ctx, candidates)
+	if err != nil {
+		return err
+	}
 
 	// Process each cluster: keep representative, archive others
 	for _, members := range clusters {
@@ -46,33 +55,37 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 			break
 		}
 
-		// Elect representative: highest relevance * confidence
-		var representative *storage.Engram
-		maxScore := float64(-1)
-		for _, member := range members {
-			score := float64(member.Relevance) * float64(member.Confidence)
-			if score > maxScore {
-				maxScore = score
-				representative = member
-			}
+		claims, err := clusterClaims(ctx, members, shared)
+		if err != nil {
+			return err
 		}
-
-		if representative == nil {
-			continue
-		}
-
-		cluster := storage.DuplicateCluster{Survivor: representative.ID}
+		representative := slices.MaxFunc(members, func(a, b *storage.Engram) int {
+			scoreA := float64(a.Relevance) * float64(a.Confidence)
+			scoreB := float64(b.Relevance) * float64(b.Confidence)
+			return cmp.Or(cmp.Compare(scoreA, scoreB), cmp.Compare(a.Confidence, b.Confidence))
+		})
+		winnerVector := measureVector(representative.Embedding)
+		cluster := storage.DuplicateCluster{Survivor: representative}
 		remaining := w.MaxDedup - report.MergedEngrams
 		for _, member := range members {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if member.ID == representative.ID {
 				continue
 			}
-			if divergesOnLoadBearingToken(representative, member) {
+			if winnerVector.cosine(measureVector(member.Embedding)) < similarityThreshold {
+				continue
+			}
+			if representative.State != member.State || representative.MemoryType != member.MemoryType ||
+				cmp.Or(representative.Trust, storage.TrustInferred) != cmp.Or(member.Trust, storage.TrustInferred) ||
+				representative.EffectiveImportance() < member.EffectiveImportance() ||
+				!claims[representative].canAbsorb(claims[member]) {
 				report.DedupSeparated++
 				continue
 			}
 			if len(cluster.Duplicates) < remaining {
-				cluster.Duplicates = append(cluster.Duplicates, member.ID)
+				cluster.Duplicates = append(cluster.Duplicates, member)
 			}
 		}
 		if len(cluster.Duplicates) == 0 {
@@ -89,8 +102,8 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			slog.Warn("consolidation phase 2: failed to merge cluster", "id", cluster.Survivor, "error", err)
-			report.Errors = append(report.Errors, fmt.Sprintf("dedup: merge into %s: %v", cluster.Survivor, err))
+			slog.Warn("consolidation phase 2: failed to merge cluster", "id", cluster.Survivor.ID, "error", err)
+			report.Errors = append(report.Errors, fmt.Sprintf("dedup: merge into %s: %v", cluster.Survivor.ID, err))
 		}
 	}
 

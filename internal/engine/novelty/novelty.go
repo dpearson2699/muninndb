@@ -10,7 +10,7 @@ import (
 const (
 	TopTerms  = 30   // terms per fingerprint
 	Threshold = 0.70 // Jaccard similarity threshold
-	CacheSize = 1000 // LRU capacity per vault (uint32 key)
+	CacheSize = 1000 // LRU capacity per vault
 	NumShards = 16   // shards to reduce lock contention
 )
 
@@ -169,7 +169,7 @@ func (c *vaultCache) FindSimilar(fp Fingerprint) *Match {
 // shard holds a set of per-vault caches.
 type shard struct {
 	mu     sync.RWMutex
-	vaults map[uint32]*vaultCache // key: vaultID (uint32)
+	vaults map[[8]byte]*vaultCache
 }
 
 // Detector is the novelty detection engine.
@@ -183,20 +183,20 @@ func New() *Detector {
 	d := &Detector{}
 	for i := 0; i < NumShards; i++ {
 		d.shards[i] = &shard{
-			vaults: make(map[uint32]*vaultCache),
+			vaults: make(map[[8]byte]*vaultCache),
 		}
 	}
 	return d
 }
 
 // shardFor returns the shard for the given vaultID.
-func (d *Detector) shardFor(vaultID uint32) *shard {
-	return d.shards[vaultID%uint32(NumShards)]
+func (d *Detector) shardFor(vaultID [8]byte) *shard {
+	return d.shards[vaultID[0]%NumShards]
 }
 
 // getOrCreateVault returns the vaultCache for the given vaultID within a shard.
 // Must be called with shard.mu held (write lock).
-func (s *shard) getOrCreateVault(vaultID uint32) *vaultCache {
+func (s *shard) getOrCreateVault(vaultID [8]byte) *vaultCache {
 	vc, ok := s.vaults[vaultID]
 	if !ok {
 		vc = newVaultCache()
@@ -205,14 +205,22 @@ func (s *shard) getOrCreateVault(vaultID uint32) *vaultCache {
 	return vc
 }
 
-// PurgeVault removes all cached fingerprint data for the given vaultID from every
-// shard. Call this after a vault clear or delete to release memory and prevent
-// stale fingerprints from influencing novelty detection on future writes.
-func (d *Detector) PurgeVault(vaultID uint32) {
-	for i := range d.shards {
-		d.shards[i].mu.Lock()
-		delete(d.shards[i].vaults, vaultID)
-		d.shards[i].mu.Unlock()
+func (d *Detector) PurgeVault(vaultID [8]byte) {
+	s := d.shardFor(vaultID)
+	s.mu.Lock()
+	delete(s.vaults, vaultID)
+	s.mu.Unlock()
+}
+
+func (d *Detector) Remove(vaultID [8]byte, ulid string) {
+	s := d.shardFor(vaultID)
+	s.mu.RLock()
+	vc := s.vaults[vaultID]
+	s.mu.RUnlock()
+	if vc != nil {
+		vc.mu.Lock()
+		delete(vc.entries, ulid)
+		vc.mu.Unlock()
 	}
 }
 
@@ -220,7 +228,7 @@ func (d *Detector) PurgeVault(vaultID uint32) {
 // Returns a Match if a similar engram exists, nil otherwise.
 // After checking, adds the fingerprint to the cache for future comparisons.
 // ulidStr is the ULID string of the newly written engram (for caching).
-func (d *Detector) Check(vaultID uint32, ulidStr, concept, content string) *Match {
+func (d *Detector) Check(vaultID [8]byte, ulidStr, concept, content string) *Match {
 	// Step 1: Compute fingerprint
 	fp := BuildFingerprint(concept, content)
 

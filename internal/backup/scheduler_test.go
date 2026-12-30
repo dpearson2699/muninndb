@@ -5,30 +5,51 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 	"github.com/stretchr/testify/require"
 )
 
-// stubCheckpointer is a test double for Checkpointer.
-// It writes a marker file inside destDir to confirm the call happened.
 type stubCheckpointer struct {
-	called    atomic.Int32
-	markerErr error // if non-nil, Checkpoint returns this error
+	called     atomic.Int32
+	checkpoint func(string) error
 }
 
 func (s *stubCheckpointer) Checkpoint(destDir string) error {
 	s.called.Add(1)
-	if s.markerErr != nil {
-		return s.markerErr
-	}
-	if err := os.MkdirAll(destDir, 0700); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(destDir, "checkpoint.marker"), []byte("ok"), 0600)
+	return s.checkpoint(destDir)
+}
+
+func newCheckpointer(t *testing.T) *stubCheckpointer {
+	t.Helper()
+	clock := policy.NewManualClock(1700000000000000000)
+	session, err := upgrade.EnsureV2(t.TempDir(), upgrade.Options{Target: upgrade.NewTarget(), AppliedAt: time.Unix(0, clock.NowUnixNano())})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, session.Close()) })
+	opts, err := session.StorageOptions(clock)
+	require.NoError(t, err)
+	db, err := storage.Open(opts)
+	require.NoError(t, err)
+	store := v2bridge.New(db, clock)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.NoError(t, store.CreateVault(t.Context(), "orchard"))
+	return &stubCheckpointer{checkpoint: store.Checkpoint}
+}
+
+func requireReadableBackup(t *testing.T, path string) {
+	t.Helper()
+	db, err := upgrade.OpenReadOnly(path, policy.NewManualClock(1700000000000000000))
+	require.NoError(t, err)
+	_, _, found := db.LookupVault("orchard")
+	require.NoError(t, db.Close())
+	require.True(t, found)
 }
 
 // TestNew_DisabledWhenNoInterval verifies that New returns nil when Interval is zero.
@@ -44,7 +65,7 @@ func TestNew_DisabledWhenNoInterval(t *testing.T) {
 // with the expected timestamp-based name and calls Checkpoint inside it.
 func TestRunOnce_CreatesCheckpoint(t *testing.T) {
 	dir := t.TempDir()
-	stub := &stubCheckpointer{}
+	stub := newCheckpointer(t)
 
 	sched := New(Config{
 		Interval:  time.Hour, // won't tick in test
@@ -91,23 +112,68 @@ func TestRunOnce_CreatesCheckpoint(t *testing.T) {
 		t.Fatalf("timestamp %v not in expected range [%v, %v]", ts, before, after)
 	}
 
-	// Verify the pebble sub-directory and marker exist.
-	markerPath := filepath.Join(dir, name, "pebble-v2", "checkpoint.marker")
-	if _, err := os.Stat(markerPath); err != nil {
-		t.Fatalf("marker file missing at %s: %v", markerPath, err)
-	}
+	requireReadableBackup(t, filepath.Join(dir, name))
 }
 
-// TestPruneOldBackups_KeepsRetainCount creates 7 backup directories, sets
-// retain=3, runs runOnce (which adds an 8th), and verifies only 3 remain.
+func runInitialBackup(t *testing.T, sched *Scheduler, dir string) string {
+	t.Helper()
+	sched.runOnce()
+	status := sched.GetStatus()
+	require.True(t, status.LastRunOK, status.LastError)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	return filepath.Join(dir, entries[0].Name())
+}
+
+func TestRunOnce_InvalidCheckpointPreservesPreviousBackup(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "backup-20230101-000000"), 0700))
+	stub := newCheckpointer(t)
+	sched := New(Config{Interval: time.Hour, BackupDir: dir, Retain: 1}, stub)
+	initial := runInitialBackup(t, sched, dir)
+	require.Equal(t, 1, sched.GetStatus().PrunedCount)
+	previous := filepath.Join(dir, "backup-20240101-000000")
+	require.NoError(t, os.Rename(initial, previous))
+
+	stub.checkpoint = func(path string) error { return os.Mkdir(path, 0700) }
+	sched.runOnce()
+	status := sched.GetStatus()
+	require.False(t, status.LastRunOK)
+	require.NotEmpty(t, status.LastError)
+	require.Zero(t, status.PrunedCount)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	requireReadableBackup(t, previous)
+}
+
+func TestRunOnce_ExistingDestinationSurvivesCheckpointFailure(t *testing.T) {
+	dir := t.TempDir()
+	stub := newCheckpointer(t)
+	sched := New(Config{Interval: time.Hour, BackupDir: dir}, stub)
+	initial := runInitialBackup(t, sched, dir)
+	var previous string
+	synctest.Test(t, func(t *testing.T) {
+		previous = filepath.Join(dir, "backup-"+time.Now().UTC().Format("20060102-150405"))
+		require.NoError(t, os.Rename(initial, previous))
+		stub.checkpoint = func(string) error { return fmt.Errorf("destination exists") }
+		sched.runOnce()
+		require.False(t, sched.GetStatus().LastRunOK)
+	})
+	requireReadableBackup(t, previous)
+}
+
 func TestPruneOldBackups_KeepsRetainCount(t *testing.T) {
 	dir := t.TempDir()
-	stub := &stubCheckpointer{}
+	stub := newCheckpointer(t)
 
 	const retain = 3
 
-	// Pre-create 7 backup dirs with ascending timestamps so pruning removes
-	// the oldest ones first.
+	unrelated := []string{"archive", "backup-20240231-120000", "backup-20240101-120000.5", "notes"}
+	for _, name := range unrelated {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0700))
+	}
 	for i := 0; i < 7; i++ {
 		ts := time.Date(2024, 1, i+1, 12, 0, 0, 0, time.UTC)
 		name := fmt.Sprintf("backup-%s", ts.Format("20060102-150405"))
@@ -125,29 +191,22 @@ func TestPruneOldBackups_KeepsRetainCount(t *testing.T) {
 
 	sched.runOnce()
 
+	status := sched.GetStatus()
+	require.True(t, status.LastRunOK, status.LastError)
+	require.Equal(t, 5, status.PrunedCount)
+	for _, name := range unrelated {
+		require.DirExists(t, filepath.Join(dir, name))
+	}
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read backup dir: %v", err)
-	}
-
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names)
-
-	if len(names) != retain {
-		t.Fatalf("expected %d backup dirs after prune, got %d: %v", retain, len(names), names)
-	}
+	require.NoError(t, err)
+	require.Len(t, entries, retain+len(unrelated))
 }
 
 // TestGetStatus_ReflectsLastRun verifies that after runOnce completes the
 // status fields are populated correctly.
 func TestGetStatus_ReflectsLastRun(t *testing.T) {
 	dir := t.TempDir()
-	stub := &stubCheckpointer{}
+	stub := newCheckpointer(t)
 
 	cfg := Config{
 		Interval:  5 * time.Minute,
@@ -202,7 +261,7 @@ func TestGetStatus_ReflectsLastRun(t *testing.T) {
 // a very short interval and that the engine Checkpoint is called at least once.
 func TestScheduler_Start(t *testing.T) {
 	dir := t.TempDir()
-	stub := &stubCheckpointer{}
+	stub := newCheckpointer(t)
 
 	sched := New(Config{
 		Interval:  50 * time.Millisecond,
@@ -228,7 +287,7 @@ func TestScheduler_Start(t *testing.T) {
 func TestRunOnce_CheckpointError(t *testing.T) {
 	dir := t.TempDir()
 	stub := &stubCheckpointer{
-		markerErr: fmt.Errorf("disk full"),
+		checkpoint: func(string) error { return fmt.Errorf("disk full") },
 	}
 
 	sched := New(Config{
@@ -503,7 +562,7 @@ func TestRunOnce_CopiesAuxFiles(t *testing.T) {
 		t.Fatalf("write auth_secret: %v", err)
 	}
 
-	stub := &stubCheckpointer{}
+	stub := newCheckpointer(t)
 	sched := New(Config{
 		Interval:  time.Hour,
 		BackupDir: backupDir,

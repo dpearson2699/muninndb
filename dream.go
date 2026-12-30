@@ -10,7 +10,7 @@ import (
 // DreamOpts configures a dream consolidation pass.
 type DreamOpts struct {
 	DryRun bool
-	Force  bool   // bypass trigger gates
+	Force  bool
 	Scope  string // limit to single vault ("" = all)
 }
 

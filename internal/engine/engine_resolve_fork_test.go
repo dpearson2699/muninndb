@@ -132,12 +132,33 @@ func TestResolveForkRequiresFullModeAndExactConsent(t *testing.T) {
 	}
 }
 
+func legacySuccessor(t *testing.T, store storage.EngineStore, target storage.ULID, concept, content string) storage.ULID {
+	t.Helper()
+	ws := store.ResolveVaultPrefix("default")
+	e := &storage.Engram{Concept: concept, Content: content, Associations: []storage.Association{{TargetID: target, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1}}}
+	batch := store.NewBatch()
+	defer batch.Discard()
+	if err := batch.WriteEngram(t.Context(), ws, e); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.SupersedeEngram(t.Context(), ws, target, e.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return e.ID
+}
+
 func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
-	root, head := seedRetentionChain(h)
-	middle := head
-	for i := 1; i < 100; i++ {
+	root, first := seedRetentionChain(h)
+	forkAt := legacySuccessor(t, h.eng.store, h.mustParse(first), "retention policy", "Cold storage revision 1")
+	keep := legacySuccessor(t, h.eng.store, forkAt, "retention policy", "Cold storage revision 2")
+	head := legacySuccessor(t, h.eng.store, keep, "retention policy", "Cold storage revision 3").String()
+	rival := h.write("orchard", "Spare tools hang by the door.")
+	for i := 4; i < 100; i++ {
 		head = h.evolve(head, "retention policy", "Cold storage revision "+strconv.Itoa(i))
 	}
 
@@ -151,22 +172,29 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 			return gate.Nameable(h.ctx, h.eng.store, h.ws, eng)
 		})
 	}
-	if walk := resolve(); !walk.OK || walk.Head.ID.String() != head {
-		t.Fatalf("cold lookup: %+v", walk)
-	}
-	if walk := resolve(); !walk.OK || walk.Head.ID.String() != head || checked != 1 {
-		t.Fatalf("warm lookup: %+v, checked %d versions", walk, checked)
+	requireWarmHead := func() {
+		t.Helper()
+		if walk := resolve(); !walk.OK || walk.Head.ID.String() != head {
+			t.Fatalf("cold lookup: %+v", walk)
+		}
+		if walk := resolve(); !walk.OK || walk.Head.ID.String() != head || checked != 1 {
+			t.Fatalf("warm lookup: %+v, checked %d versions", walk, checked)
+		}
 	}
 	if _, err := h.eng.Claim(h.ctx, "default", head, "another-crew", 300); err != nil {
 		t.Fatal(err)
 	}
+	gate.req.CallerOwner = "another-crew"
+	requireWarmHead()
+	gate.req.CallerOwner = ""
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockHidden {
 		t.Fatalf("leased head: %+v", walk)
 	}
-	dst := h.mustParse(middle)
-	if _, err := h.eng.store.WriteEngram(h.ctx, h.ws, &storage.Engram{Concept: "orchard", Content: "Spare tools hang by the door.", Associations: []storage.Association{{TargetID: dst, RelType: storage.RelSupersedes, Weight: .9}}}); err != nil {
-		t.Fatal(err)
+	if release, err := h.eng.Release(h.ctx, "default", head, "another-crew"); err != nil || !release.Released {
+		t.Fatalf("release head: %+v, %v", release, err)
 	}
+	requireWarmHead()
+	v2test.SeedFork(t, h.db, "default", forkAt, keep, h.mustParse(rival))
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockAmbiguous {
 		t.Fatalf("late fork: %+v", walk)
 	}

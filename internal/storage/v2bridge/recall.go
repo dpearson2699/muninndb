@@ -43,7 +43,7 @@ func (s *Store) RecallEventEntries(ctx context.Context, ws [8]byte, keys []id, p
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		row, ok, err := v2.LookupRecallEvent(v, key)
+		row, ok, err := v.GetRecallEvent(key)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +65,7 @@ func (s *Store) RecallEventExists(ws [8]byte, key id) bool {
 		return false
 	}
 	defer v.Close()
-	_, ok, err := v2.LookupRecallEvent(v, key)
+	_, ok, err := v.GetRecallEvent(key)
 	return err == nil && ok
 }
 
@@ -142,7 +142,7 @@ func (s *Store) ScanRecallDayMarkers(ctx context.Context, ws [8]byte, from, to i
 		return emptyVaultError(err)
 	}
 	defer v.Close()
-	return v2.ScanRecallMarkers(v, keys.RecallDayEventID(from), keys.RecallDayEventID(to+1), func(r codec.RecallDayMarker) error {
+	return v.ScanRecallMarkers(keys.RecallDayEventID(from), keys.RecallDayEventID(to+1), func(r codec.RecallDayMarker) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -164,7 +164,7 @@ func (s *Store) ScanRecallLabels(ctx context.Context, ws [8]byte, purpose storag
 		return emptyVaultError(err)
 	}
 	defer v.Close()
-	return v2.ScanRecallLabels(v, func(r codec.RecallLabel) error {
+	return v.ScanRecallLabels(func(r codec.RecallLabel) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

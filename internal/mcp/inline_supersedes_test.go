@@ -229,10 +229,18 @@ func TestInlineSupersedes_MCPRefusalNamesTheHead(t *testing.T) {
 	if second.Error == nil {
 		t.Fatalf("a second inline supersedes of the same memory was accepted — a fork")
 	}
+	if second.Error.Code != -32009 {
+		t.Errorf("second inline supersedes: got %+v, want conflict -32009", second.Error)
+	}
 	for _, want := range []string{head, "nothing was stored", "already has a successor"} {
 		if !strings.Contains(second.Error.Message, want) {
 			t.Errorf("the refusal should contain %q; got: %s", want, second.Error.Message)
 		}
+	}
+	link := h.call("mk_full", "muninn_link", map[string]any{
+		"source_id": h.seed("rival glaze"), "target_id": old, "relation": "supersedes"})
+	if link.Error == nil || link.Error.Code != -32009 || !strings.Contains(link.Error.Message, head) {
+		t.Errorf("second successor via link: got %+v, want conflict -32009 naming %s", link.Error, head)
 	}
 
 	batch := h.call("mk_full", "muninn_remember_batch", map[string]any{"memories": []any{

@@ -37,6 +37,10 @@ func PrepareBatch(commands ...Prepared) (*PreparedBatch, error) {
 			return nil, ErrInvalidRequest
 		}
 		switch c.(type) {
+		case *mutation[mergeProof]:
+			if len(commands) != 1 {
+				return nil, ErrInvalidRequest
+			}
 		case *PreparedBatch, *PreparedCreateVault, *PreparedClearVault, *PreparedDeleteVault, *PreparedRenameVault:
 			return nil, ErrInvalidRequest
 		}

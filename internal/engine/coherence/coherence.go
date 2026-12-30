@@ -201,20 +201,23 @@ func NewRegistry() *Registry {
 	}
 }
 
+func (r *Registry) Get(name string) *VaultCounters {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.vaults[name]
+}
+
 // GetOrCreate returns the VaultCounters for the named vault, creating if needed.
 func (r *Registry) GetOrCreate(vaultName string) *VaultCounters {
-	r.mu.RLock()
-	c, ok := r.vaults[vaultName]
-	r.mu.RUnlock()
-	if ok {
+	if c := r.Get(vaultName); c != nil {
 		return c
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok = r.vaults[vaultName]; ok {
+	if c, ok := r.vaults[vaultName]; ok {
 		return c
 	}
-	c = &VaultCounters{}
+	c := &VaultCounters{}
 	r.vaults[vaultName] = c
 	return c
 }
@@ -241,17 +244,6 @@ func (r *Registry) RenameVault(oldName, newName string) {
 	delete(r.vaults, oldName)
 }
 
-// SerializeAll returns a snapshot of all vault counters as a map of vault name → [7]int64.
-func (r *Registry) SerializeAll() map[string][7]int64 {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make(map[string][7]int64, len(r.vaults))
-	for name, vc := range r.vaults {
-		out[name] = vc.Serialize()
-	}
-	return out
-}
-
 // RestoreVault sets the counter values for the named vault.
 // Creates the vault entry if it does not exist.
 func (r *Registry) RestoreVault(name string, data [7]int64) {
@@ -259,21 +251,24 @@ func (r *Registry) RestoreVault(name string, data [7]int64) {
 	vc.Restore(data)
 }
 
-// Snapshots returns Result for all vaults.
-func (r *Registry) Snapshots() []Result {
+func (r *Registry) Names() []string {
 	r.mu.RLock()
+	defer r.mu.RUnlock()
 	names := make([]string, 0, len(r.vaults))
 	for name := range r.vaults {
 		names = append(names, name)
 	}
-	r.mu.RUnlock()
+	return names
+}
 
+// Snapshots returns Result for all vaults.
+func (r *Registry) Snapshots() []Result {
+	names := r.Names()
 	results := make([]Result, 0, len(names))
 	for _, name := range names {
-		r.mu.RLock()
-		c := r.vaults[name]
-		r.mu.RUnlock()
-		results = append(results, c.Snapshot(name))
+		if c := r.Get(name); c != nil {
+			results = append(results, c.Snapshot(name))
+		}
 	}
 	return results
 }

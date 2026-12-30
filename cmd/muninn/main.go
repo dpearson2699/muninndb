@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,17 +28,21 @@ func main() {
 	}
 
 	// --daemon flag: run server inline (forked by runStart)
-	for i, arg := range os.Args[1:] {
-		if arg == "--daemon" {
-			os.Args = append(os.Args[:i+1], os.Args[i+2:]...)
+	if strings.HasPrefix(os.Args[1], "-") {
+		if i := slices.Index(os.Args[1:], "--daemon"); i >= 0 {
+			os.Args = slices.Delete(os.Args, i+1, i+2)
 			runServer()
 			return
 		}
 	}
 
-	sub := parseSubcommand(os.Args[1:])
 	rest := os.Args[2:]
+	if strings.EqualFold(os.Args[1], "dream") {
+		runDream(rest)
+		return
+	}
 
+	sub := parseSubcommand(os.Args[1:])
 	// For commands without FlagSets, check for -h/--help and show subcommand help
 	if sub != "" && sub != "help" && sub != "--help" && sub != "-h" {
 		helpKey := sub
@@ -83,8 +88,6 @@ func main() {
 		runExec(rest)
 	case "remember":
 		runRemember(rest)
-	case "dream":
-		runDream(rest)
 	case "backup":
 		runBackup(rest)
 	case "twin-replay":

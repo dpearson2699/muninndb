@@ -1091,7 +1091,8 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 			s.sendError(r, w, http.StatusNotFound, ErrEngramNotFound, err.Error())
 			return
 		}
-		if errors.Is(err, engine.ErrEngramSoftDeleted) {
+		if errors.Is(err, engine.ErrEngramSoftDeleted) ||
+			(storage.RelType(relType) == storage.RelSupersedes && engine.IsSupersessionConflict(err)) {
 			s.sendError(r, w, http.StatusConflict, ErrInvalidAssociation, err.Error())
 			return
 		}
@@ -2133,9 +2134,9 @@ func (s *Server) handleResolveFork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConsolidateEngrams(w http.ResponseWriter, r *http.Request) {
-	var body ConsolidateRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
+	body, err := decodeRequest[ConsolidateRequest](r.Body)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return
 	}
 	if len(body.IDs) < 2 {
@@ -2157,7 +2158,11 @@ func (s *Server) handleConsolidateEngrams(w http.ResponseWriter, r *http.Request
 	}
 	resp, err := s.engine.Consolidate(r.Context(), vault, body.IDs, body.MergedContent)
 	if err != nil {
-		s.sendEngramWriteError(r, w, err)
+		if conflict := app.ConsolidationConflict(err); conflict != nil {
+			s.sendAppError(r, w, conflict)
+		} else {
+			s.sendEngramWriteError(r, w, err)
+		}
 		return
 	}
 	s.sendJSON(w, http.StatusOK, resp)

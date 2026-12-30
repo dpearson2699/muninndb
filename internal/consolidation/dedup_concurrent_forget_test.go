@@ -2,7 +2,6 @@ package consolidation
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"testing"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
@@ -29,9 +29,9 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 		Concept: "rep", Content: "hive scale reading logged", Confidence: 0.9, Relevance: 0.9,
 		Stability: 30, Embedding: embed, AccessCount: 5,
 	})
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		writeEngramWithEmbedding(t, ctx, store, nil, wsPrefix, &storage.Engram{
-			Concept: fmt.Sprintf("dup-%c", 'a'+i), Content: "hive scale reading logged",
+			Concept: "rep", Content: "hive scale reading logged",
 			Confidence: 0.5, Relevance: 0.5, Stability: 30, Embedding: embed,
 		})
 	}
@@ -49,8 +49,20 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	if err := w.deduplicate(ctx, wsPrefix, report, candidates); err != nil {
 		t.Fatal(err)
 	}
-	if report.MergedEngrams != 3 {
-		t.Fatalf("merged %d, want 3", report.MergedEngrams)
+	require.Equal(t, 1, report.DedupClusters)
+	require.Zero(t, report.DedupSeparated)
+	require.Zero(t, report.MergedEngrams)
+	for _, candidate := range candidates {
+		if candidate.ID == repID {
+			continue
+		}
+		row, err := store.GetEngramUncached(ctx, wsPrefix, candidate.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.State != storage.StateActive {
+			t.Errorf("member %s is %s after winner was forgotten", candidate.ID, row.State)
+		}
 	}
 
 	rep, err := store.GetEngramUncached(ctx, wsPrefix, repID)
@@ -60,8 +72,8 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	if rep.State != storage.StateSoftDeleted {
 		t.Fatalf("representative state = %v after a forget committed during the pass: dedup's frequency bump reverted it", rep.State)
 	}
-	if rep.AccessCount != 5+3 {
-		t.Fatalf("representative AccessCount = %d, want 8", rep.AccessCount)
+	if rep.AccessCount != 5 {
+		t.Fatalf("representative AccessCount = %d, want 5", rep.AccessCount)
 	}
 }
 
@@ -201,6 +213,61 @@ func TestDedupArchiveRequiresCompleteClusterWrite(t *testing.T) {
 			if other.State != storage.StateActive {
 				t.Fatalf("failed merge left the first duplicate %v", other.State)
 			}
+		})
+	}
+}
+
+func TestDreamRejectsStaleMerge(t *testing.T) {
+	for _, change := range []string{"edit after scan", "change member trust after scan", "pause winner after scan", "forget winner at commit", "replace member vector at commit"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			db := v2test.New(t)
+			publisher := &v2test.Publisher{Store: db}
+			store := v2bridge.New(publisher, policy.NewSystemClock())
+			other := v2bridge.New(db, policy.NewSystemClock())
+			const vault = "notes"
+			ws := store.ResolveVaultPrefix(vault)
+			rows := dreamRows(2)
+			rows[1].Tags = []string{"loser"}
+			winner := writeEngramWithEmbedding(t, ctx, store, db, ws, &rows[0])
+			member := writeEngramWithEmbedding(t, ctx, store, db, ws, &rows[1])
+			_, candidates, err := scanDedupVault(ctx, store, ws, vault)
+			require.NoError(t, err)
+			require.Len(t, candidates, 2)
+			switch change {
+			case "edit after scan":
+				rows[1].Content = "Paris is not the capital."
+				require.NoError(t, other.EditInput(ctx, ws, &rows[1]))
+			case "change member trust after scan":
+				require.NoError(t, other.UpdateTrust(ctx, ws, member, storage.TrustVerified))
+			case "pause winner after scan":
+				paused := storage.StatePaused
+				_, err = other.CompareAndSet(ctx, ws, winner, storage.CASCondition{}, storage.CASMutation{State: &paused})
+				require.NoError(t, err)
+			case "forget winner at commit":
+				publisher.BeforeSubmit = func() error {
+					publisher.BeforeSubmit = nil
+					return other.SoftDelete(ctx, ws, winner)
+				}
+			case "replace member vector at commit":
+				publisher.BeforeSubmit = func() error {
+					publisher.BeforeSubmit = nil
+					return other.UpdateEmbedding(ctx, ws, member, dreamVector(1, 1))
+				}
+			}
+			w := NewWorker(&mockEngineInterface{store: store})
+			report := &ConsolidationReport{Vault: vault}
+			require.NoError(t, w.deduplicate(ctx, ws, report, candidates))
+			require.Nil(t, publisher.BeforeSubmit)
+			require.Empty(t, report.Errors)
+			require.Zero(t, report.MergedEngrams)
+			survivor, err := store.GetEngramUncached(ctx, ws, winner)
+			require.NoError(t, err)
+			require.Empty(t, survivor.Tags)
+			require.Zero(t, survivor.AccessCount)
+			live, err := store.GetEngramUncached(ctx, ws, member)
+			require.NoError(t, err)
+			require.Equal(t, storage.StateActive, live.State)
 		})
 	}
 }

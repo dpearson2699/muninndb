@@ -510,7 +510,7 @@ func TestCOG24TransactionalFTSZeroDriftAcross100Retags(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer vAfter.Close()
-	live, shadows, err := vAfter.Keywords().SearchLive("xylophone interferometer", 10, 16)
+	live, shadows, err := vAfter.Keywords().SearchLive("xylophone interferometer", 10, 16, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,8 +658,9 @@ func TestCOG13IdempotencyBeforeContentDedupAndBodyCacheSTO22(t *testing.T) {
 	oldView.Close()
 	newView.Close()
 
-	kRev1 := bodyCacheKey{DatasetID: env.store.DatasetID(), IncarnationID: env.incID, EngramID: docID1, BodyRev: 1}
-	kRev2 := bodyCacheKey{DatasetID: env.store.DatasetID(), IncarnationID: env.incID, EngramID: docID1, BodyRev: 2}
+	scope := prefix.Scope{DatasetID: env.store.DatasetID(), VaultID: env.vaultID, IncarnationID: env.incID}
+	kRev1 := bodyCacheKey{Scope: scope, EngramID: docID1, BodyRev: 1}
+	kRev2 := bodyCacheKey{Scope: scope, EngramID: docID1, BodyRev: 2}
 	env.store.bodyCache.Put(kRev2, "rev-2-body", false)
 	env.store.bodyCache.Put(kRev1, "rev-1-body", false)
 	if got, ok := env.store.bodyCache.Get(kRev2, false); !ok || got != "rev-2-body" {

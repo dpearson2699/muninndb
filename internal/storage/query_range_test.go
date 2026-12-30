@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/stretchr/testify/require"
 )
 
 // TestListByStateInRange writes 3 engrams with CreatedAt values spanning a range,
@@ -389,71 +390,41 @@ func TestListByTagsAllInRange_DuplicateTagsEquivalent(t *testing.T) {
 	}
 }
 
-// TestLowestRelevanceIDs writes 5 engrams with distinct relevance scores, calls
-// LowestRelevanceIDs(ctx, ws, 3), and verifies that 3 IDs are returned and they
-// correspond to the 3 lowest-relevance engrams.
-func TestLowestRelevanceIDs(t *testing.T) {
+func TestCapacityCandidatesRankOnlyNonRetiredMemories(t *testing.T) {
 	store := newV2Store(t)
 	ws := store.VaultPrefix("lowest-relevance-test")
-	ctx := context.Background()
+	ctx := t.Context()
+	at := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	write := func(state storage.LifecycleState, relevance float32) storage.ULID {
+		t.Helper()
+		at = at.Add(time.Second)
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{
+			Concept: "sample", Content: at.String(), CreatedAt: at, State: state, Relevance: relevance,
+		})
+		require.NoError(t, err)
+		return id
+	}
+	write(storage.StateArchived, 0)
+	write(storage.StateSoftDeleted, 0)
+	cutoff := at
+	first := write(storage.StateActive, .2)
+	write(storage.StateActive, .9)
+	second := write(storage.StateActive, .2)
+	lowest := write(storage.StateActive, .1)
+	write(storage.StateActive, .8)
+	next := write(storage.StateActive, .3)
 
-	// Write 5 engrams with clearly differentiated relevance scores.
-	// Scores (ascending): 0.0, 0.1, 0.2, 0.7, 0.9
-	engrams := []struct {
-		relevance float32
-		concept   string
-	}{
-		{0.0, "very low relevance"},
-		{0.1, "low relevance"},
-		{0.2, "below average relevance"},
-		{0.7, "high relevance"},
-		{0.9, "very high relevance"},
-	}
+	deferred, err := store.CapacityCandidates(ctx, ws, 4, cutoff)
+	require.NoError(t, err)
+	require.Empty(t, deferred.Candidates)
+	require.Zero(t, deferred.Excess)
 
-	writtenIDs := make([]storage.ULID, len(engrams))
-	for i, e := range engrams {
-		eng := &storage.Engram{
-			Concept:   e.concept,
-			Content:   "content for relevance test",
-			Relevance: e.relevance,
-		}
-		id, err := store.WriteEngram(ctx, ws, eng)
-		if err != nil {
-			t.Fatalf("WriteEngram[%d]: %v", i, err)
-		}
-		writtenIDs[i] = id
+	batch, err := store.CapacityCandidates(ctx, ws, 4, time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, 2, batch.Excess)
+	var got []storage.ULID
+	for _, c := range batch.Candidates {
+		got = append(got, c.ID)
 	}
-
-	// Request the 3 lowest relevance IDs.
-	ids, err := store.LowestRelevanceIDs(ctx, ws, 3)
-	if err != nil {
-		t.Fatalf("LowestRelevanceIDs: %v", err)
-	}
-
-	if len(ids) != 3 {
-		t.Errorf("LowestRelevanceIDs returned %d IDs, want 3", len(ids))
-	}
-
-	// The 3 lowest relevance engrams are at indices 0, 1, 2 (scores 0.0, 0.1, 0.2).
-	lowestSet := map[storage.ULID]bool{
-		writtenIDs[0]: true,
-		writtenIDs[1]: true,
-		writtenIDs[2]: true,
-	}
-	for _, id := range ids {
-		if !lowestSet[id] {
-			t.Errorf("ID %v is not among the 3 lowest-relevance engrams", id)
-		}
-	}
-
-	// The 2 highest relevance engrams (indices 3, 4) must NOT appear in results.
-	highSet := map[storage.ULID]bool{
-		writtenIDs[3]: true,
-		writtenIDs[4]: true,
-	}
-	for _, id := range ids {
-		if highSet[id] {
-			t.Errorf("high-relevance engram %v appeared in lowest-relevance results", id)
-		}
-	}
+	require.Equal(t, []storage.ULID{lowest, first, second, next}, got)
 }

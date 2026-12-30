@@ -20,6 +20,12 @@ import (
 // 15 such forks.
 var ErrEvolveTargetSuperseded = errors.New("evolve target is already superseded")
 
+func IsSupersessionConflict(err error) bool {
+	return errors.Is(err, ErrEvolveTargetSuperseded) ||
+		errors.Is(err, ErrEngramSoftDeleted) ||
+		errors.Is(err, ErrEngramArchived)
+}
+
 // ErrTrustTargetSuperseded is returned (wrapped) when SetTrust targets a memory
 // that already has a successor. A trust level set on a retired version does not
 // reach the version recall returns: the write would succeed and change nothing

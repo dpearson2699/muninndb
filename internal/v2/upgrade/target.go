@@ -133,7 +133,7 @@ func (t *productionTarget) prepare(root codec.NodeRoot, source pebble.Reader, wo
 				if len(k) != 25 || len(v) < erf.OffsetAssocCount+2 || binary.BigEndian.Uint16(v[erf.OffsetAssocCount:]) == 0 {
 					return nil
 				}
-				e, err := erf.DecodeAt(memoryID(k[9:]), v)
+				e, err := erf.DecodeForImportAt(memoryID(k[9:]), v)
 				if err != nil {
 					return err
 				}
@@ -166,13 +166,17 @@ func ownerKey(ws, id []byte) []byte {
 	return append(append([]byte{prefix.StagingScratch, v1.ContentHash}, ws...), id...)
 }
 
+func importedScope(dataset [16]byte, ws [8]byte) prefix.Scope {
+	hash := sha256.Sum256(append(dataset[:], ws[:]...))
+	return prefix.Scope{DatasetID: dataset, VaultID: prefix.ID16(hash[:16]), IncarnationID: prefix.ID16(hash[16:])}
+}
+
 func (t *productionTarget) vault(ws []byte) *importVault {
 	w := [8]byte(ws)
 	if v := t.vaults[w]; v != nil {
 		return v
 	}
-	hash := sha256.Sum256(append(t.root.ActiveDataset[:], ws...))
-	v := &importVault{scope: prefix.Scope{DatasetID: t.root.ActiveDataset, VaultID: prefix.ID16(hash[:16]), IncarnationID: prefix.ID16(hash[16:])}, spaces: make(map[[32]byte]codec.SpaceSpec), graph: make(legacyGraph)}
+	v := &importVault{scope: importedScope(t.root.ActiveDataset, w), spaces: make(map[[32]byte]codec.SpaceSpec), graph: make(legacyGraph)}
 	t.vaults[w] = v
 	return v
 }

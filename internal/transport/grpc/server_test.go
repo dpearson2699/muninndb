@@ -1197,6 +1197,32 @@ func TestLink_ACollisionIsFailedPrecondition(t *testing.T) {
 	}
 }
 
+func TestWriteAndLinkConflictStatus(t *testing.T) {
+	stale := fmt.Errorf("read the current version first: %w", engine.ErrEvolveTargetSuperseded)
+	for _, tc := range []struct {
+		refusal error
+		code    codes.Code
+		message string
+	}{
+		{stale, codes.FailedPrecondition, stale.Error()},
+		{fmt.Errorf("changed key owner: %w", storage.ErrConflict), codes.Aborted, storage.ErrConflict.Error()},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			srv := newPublicTestServer(t, &mockEngine{
+				writeFn: func(context.Context, *pb.WriteRequest) (*pb.WriteResponse, error) { return nil, tc.refusal },
+				linkFn:  func(context.Context, *pb.LinkRequest) (*pb.LinkResponse, error) { return nil, tc.refusal },
+			})
+			_, writeErr := srv.Write(t.Context(), &pb.WriteRequest{})
+			_, linkErr := srv.Link(t.Context(), &pb.LinkRequest{RelType: uint32(storage.RelSupersedes)})
+			for rpc, err := range map[string]error{"Write": writeErr, "Link": linkErr} {
+				if st := status.Convert(err); st.Code() != tc.code || st.Message() != tc.message {
+					t.Errorf("%s returned %v, want %v with %q", rpc, err, tc.code, tc.message)
+				}
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Streaming RPC tests
 // ---------------------------------------------------------------------------

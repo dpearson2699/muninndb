@@ -17,6 +17,7 @@ var (
 	ErrLineageConflicted      = errors.New("lineage: lineage is conflicted")
 	ErrTargetNotFound         = errors.New("lineage: target memory not found")
 	ErrTargetRetired          = errors.New("lineage: target memory is retired")
+	ErrTargetArchived         = fmt.Errorf("%w: archived", ErrTargetRetired)
 	ErrRevisionMismatch       = errors.New("lineage: revision or head mismatch")
 	ErrInvalidAction          = errors.New("lineage: invalid resolve fork action")
 	ErrMissingRetireConsent   = errors.New("lineage: retire_other requires explicit consent for all unchosen branches")
@@ -235,6 +236,16 @@ type DeclareRequest struct {
 	NewLineageID    [16]byte
 }
 
+func CheckEndpoint(state codec.LifecycleState) error {
+	if state == codec.StateArchived {
+		return ErrTargetArchived
+	}
+	if state.IsRetired() {
+		return ErrTargetRetired
+	}
+	return nil
+}
+
 func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, error) {
 	var zeroID [16]byte
 	if req.SuccessorID == zeroID || len(req.PredecessorIDs) == 0 {
@@ -279,8 +290,8 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 		if !found {
 			return Plan{}, ErrTargetNotFound
 		}
-		if h.State.IsRetired() {
-			return Plan{}, ErrTargetRetired
+		if err := CheckEndpoint(h.State); err != nil {
+			return Plan{}, err
 		}
 		succHeader = h
 	}
@@ -356,8 +367,8 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 			if head.CanonicalHead != pred {
 				return Plan{}, buildStaleError(r, gate, pred, head)
 			}
-			if ph.State.IsRetired() {
-				return Plan{}, ErrTargetRetired
+			if err := CheckEndpoint(ph.State); err != nil {
+				return Plan{}, err
 			}
 			if succInLineage && succMember.LineageID == pm.LineageID {
 				return Plan{}, ErrCycleDetected
@@ -365,8 +376,8 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 			predMembers[pred] = pm
 			predHeads[pm.LineageID] = head
 		} else {
-			if ph.State.IsRetired() {
-				return Plan{}, ErrTargetRetired
+			if err := CheckEndpoint(ph.State); err != nil {
+				return Plan{}, err
 			}
 			if req.ExpectedHeadID != nil && *req.ExpectedHeadID != pred {
 				return Plan{}, ErrRevisionMismatch
@@ -505,7 +516,7 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 		hasValidUntil := ph.HasValidUntil()
 		validUntilNs := ph.ValidUntilNs
 		stampValidUntil := false
-		if !hasValidUntil {
+		if !hasValidUntil || (req.Kind == codec.SupersedeKindConsolidate && validUntilNs > req.DeclaredAtNs) {
 			hasValidUntil = true
 			validUntilNs = req.DeclaredAtNs
 			stampValidUntil = true

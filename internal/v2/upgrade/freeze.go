@@ -19,23 +19,31 @@ const (
 	receipt = ".v2-cutover.json"
 )
 
-type lockFS struct{ vfs.FS }
+type lockFS struct {
+	vfs.FS
+	readOnly bool
+}
 
-func (lockFS) Lock(name string) (io.Closer, error) { return acquire(name, false) }
+func (fs lockFS) Lock(name string) (io.Closer, error) { return fs.acquire(name, false) }
 
 var acquiring sync.Mutex
 
-func acquire(path string, create bool) (*os.File, error) {
+func (fs lockFS) acquire(path string, outerLock bool) (*os.File, error) {
 	acquiring.Lock()
 	defer acquiring.Unlock()
 	info, err := os.Lstat(path)
-	if err != nil && !(create && errors.Is(err, os.ErrNotExist)) {
-		return nil, err
+	if err != nil {
+		if !outerLock || !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if fs.readOnly {
+			return nil, nil
+		}
 	}
 	if info != nil && !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("unsafe lock %s", path)
 	}
-	file, err := lockFile(path, info)
+	file, err := lockFile(path, info, fs.readOnly)
 	if err != nil {
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
@@ -68,6 +76,10 @@ type frozen struct {
 }
 
 func freeze(path string) (*frozen, error) {
+	return lockFS{FS: vfs.Default}.freeze(path)
+}
+
+func (fs lockFS) freeze(path string) (*frozen, error) {
 	exists, err := directory(path)
 	if err != nil {
 		return nil, err
@@ -75,7 +87,7 @@ func freeze(path string) (*frozen, error) {
 	if !exists {
 		return nil, os.ErrNotExist
 	}
-	lock, err := pebble.LockDirectory(path, lockFS{vfs.Default})
+	lock, err := pebble.LockDirectory(path, fs)
 	if err != nil {
 		return nil, err
 	}
@@ -143,9 +155,14 @@ type guard struct {
 	dir            string
 	outer          *os.File
 	source, target *frozen
+	locks          lockFS
 }
 
 func exclusive(dir string) (*guard, error) {
+	return lockDataDir(dir, false)
+}
+
+func lockDataDir(dir string, readOnly bool) (*guard, error) {
 	ok, err := directory(dir)
 	if err != nil {
 		return nil, err
@@ -153,11 +170,12 @@ func exclusive(dir string) (*guard, error) {
 	if !ok {
 		return nil, os.ErrNotExist
 	}
-	file, err := acquire(filepath.Join(dir, outer), true)
+	locks := lockFS{FS: vfs.Default, readOnly: readOnly}
+	file, err := locks.acquire(filepath.Join(dir, outer), true)
 	if err != nil {
 		return nil, err
 	}
-	return &guard{dir: dir, outer: file}, nil
+	return &guard{dir: dir, outer: file, locks: locks}, nil
 }
 
 func (g *guard) close() error {
@@ -168,11 +186,14 @@ func (g *guard) close() error {
 	if g.source != nil {
 		err = errors.Join(err, g.source.close())
 	}
-	return errors.Join(err, g.outer.Close())
+	if g.outer != nil {
+		err = errors.Join(err, g.outer.Close())
+	}
+	return err
 }
 
 func (g *guard) hold(name string) error {
-	f, err := freeze(filepath.Join(g.dir, name))
+	f, err := g.locks.freeze(filepath.Join(g.dir, name))
 	if err != nil {
 		return err
 	}

@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func lockFile(path string, info os.FileInfo) (*os.File, error) {
+func lockFile(path string, info os.FileInfo, readOnly bool) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -18,7 +18,11 @@ func lockFile(path string, info os.FileInfo) (*os.File, error) {
 	if info == nil {
 		disposition = windows.CREATE_NEW
 	}
-	h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, disposition, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	access := uint32(windows.GENERIC_READ)
+	if !readOnly {
+		access |= windows.GENERIC_WRITE
+	}
+	h, err := windows.CreateFile(p, access, 0, nil, disposition, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -3,14 +3,16 @@ package storage
 import (
 	"container/list"
 	"sync"
+
+	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
 type bodyCacheKey struct {
-	CacheGen      uint64
-	DatasetID     [16]byte
-	IncarnationID [16]byte
-	EngramID      [16]byte
-	BodyRev       uint64
+	CacheGen        uint64
+	RegistrationSeq uint64
+	Scope           prefix.Scope
+	EngramID        [16]byte
+	BodyRev         uint64
 }
 
 type bodyCacheEntry struct {

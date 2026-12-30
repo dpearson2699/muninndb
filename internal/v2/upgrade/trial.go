@@ -80,6 +80,9 @@ func (g *guard) resume() error {
 	if id == "" {
 		return nil
 	}
+	if g.locks.readOnly {
+		return errors.New("pending restore requires writable startup")
+	}
 	b, err := loadBackup(g.dir, id)
 	if err != nil {
 		return err

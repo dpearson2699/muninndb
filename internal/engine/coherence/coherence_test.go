@@ -2,6 +2,7 @@ package coherence
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -700,43 +701,24 @@ func TestSerializeRestoreRoundTrip(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Fix 5: SerializeAll captures all vaults
-// ---------------------------------------------------------------------------
-
-// TestSerializeAllCapturesAllVaults verifies that SerializeAll returns one
-// entry per registered vault and that each entry is correct.
-func TestSerializeAllCapturesAllVaults(t *testing.T) {
+func TestRegistryNamesAndCounters(t *testing.T) {
 	reg := NewRegistry()
-
 	reg.GetOrCreate("vault-x").RecordWrite(0.5)
 	reg.GetOrCreate("vault-x").RecordLinkCreated(true, false)
 	reg.GetOrCreate("vault-y").RecordWrite(0.8)
 	reg.GetOrCreate("vault-z").RecordWrite(0.3)
 
-	all := reg.SerializeAll()
-
-	if len(all) != 3 {
-		t.Errorf("SerializeAll: expected 3 vaults, got %d", len(all))
+	names := reg.Names()
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"vault-x", "vault-y", "vault-z"}) {
+		t.Fatalf("unexpected vaults: %v", names)
 	}
-	if _, ok := all["vault-x"]; !ok {
-		t.Error("SerializeAll missing vault-x")
+	if data := reg.Get("vault-x").Serialize(); data[0] != 1 || data[1] != 0 {
+		t.Errorf("want one engram and no orphans, got %v", data)
 	}
-	if _, ok := all["vault-y"]; !ok {
-		t.Error("SerializeAll missing vault-y")
-	}
-	if _, ok := all["vault-z"]; !ok {
-		t.Error("SerializeAll missing vault-z")
-	}
-
-	// vault-x had 1 engram + 1 link — orphan count should be 0.
-	x := &VaultCounters{}
-	x.Restore(all["vault-x"])
-	if x.TotalEngrams.Load() != 1 {
-		t.Errorf("vault-x TotalEngrams: got %d, want 1", x.TotalEngrams.Load())
-	}
-	if x.OrphanCount.Load() != 0 {
-		t.Errorf("vault-x OrphanCount: got %d, want 0", x.OrphanCount.Load())
+	reg.DeleteVault("vault-y")
+	if reg.Get("vault-y") != nil || len(reg.Names()) != 2 {
+		t.Error("reading a removed vault must leave it absent")
 	}
 }
 

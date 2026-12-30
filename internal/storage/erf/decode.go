@@ -31,11 +31,18 @@ func CheckID(id [16]byte, data []byte) error {
 	return nil
 }
 
-func DecodeAt(id [16]byte, data []byte) (*Engram, error) {
+func DecodeForImportAt(id [16]byte, data []byte) (*Engram, error) {
 	if err := CheckID(id, data); err != nil {
 		return nil, err
 	}
-	return Decode(data)
+	e, err := Decode(data)
+	if err != nil {
+		return nil, err
+	}
+	if _, present := storedStart(data); !present {
+		e.ValidFrom = time.Time{}
+	}
+	return e, nil
 }
 
 func CheckHeader(data []byte) error {
@@ -185,6 +192,7 @@ func Decode(data []byte) (*Engram, error) {
 	eng.Classification = binary.BigEndian.Uint16(data[OffsetClassification : OffsetClassification+2])
 	eng.Trust = data[OffsetTrust]
 	eng.DedupMode = data[OffsetDedupMode]
+	eng.ImplicitStart = data[OffsetValidityFlags]&implicitStartFlag != 0
 	eng.ValidFrom, eng.ValidUntil = decodeValidity(data, eng.CreatedAt)
 	eng.Importance = math.Float32frombits(binary.BigEndian.Uint32(data[OffsetImportance : OffsetImportance+4]))
 
@@ -262,24 +270,25 @@ func decodeTimestamp(raw uint64) time.Time {
 	return time.Unix(0, int64(raw))
 }
 
-// decodeValidity reads the valid-time fields from the fixed metadata section.
-// Zero-default idiom (no ERF version bump, no rewrite migration): a raw zero
-// ValidFrom decodes to CreatedAt ("valid from creation") and a raw zero
-// ValidUntil decodes to the zero time ("open / still current"), so every
-// legacy record — whose bytes 72-99 are zero-filled — decodes silently correct.
-// Semantics are half-open: [ValidFrom, ValidUntil).
+func storedStart(data []byte) (int64, bool) {
+	ns := int64(binary.BigEndian.Uint64(data[OffsetValidFrom:]))
+	return ns, ns != 0 || data[OffsetValidityFlags]&(implicitStartFlag|epochStartFlag) != 0
+}
+
 func decodeValidity(data []byte, createdAt time.Time) (from, until time.Time) {
-	rawFrom := binary.BigEndian.Uint64(data[OffsetValidFrom : OffsetValidFrom+8])
-	if rawFrom == 0 {
-		from = createdAt
-	} else {
-		from = time.Unix(0, int64(rawFrom))
+	from = createdAt
+	if ns, present := storedStart(data); present {
+		from = time.Unix(0, ns)
 	}
-	rawUntil := binary.BigEndian.Uint64(data[OffsetValidUntil : OffsetValidUntil+8])
-	if rawUntil != 0 {
-		until = time.Unix(0, int64(rawUntil))
+	return from, decodeValidUntil(data)
+}
+
+func decodeValidUntil(data []byte) time.Time {
+	ns := int64(binary.BigEndian.Uint64(data[OffsetValidUntil:]))
+	if ns == 0 && data[OffsetValidityFlags]&epochEndFlag == 0 {
+		return time.Time{}
 	}
-	return from, until
+	return time.Unix(0, ns)
 }
 
 // maxVarEnd returns the maximum offset+length across all variable fields.

@@ -31,7 +31,7 @@ func (u ULID) String() string {
 
 // ParseULID parses a 26-character string into a ULID.
 func ParseULID(s string) (ULID, error) {
-	id, err := ulid.Parse(s)
+	id, err := ulid.ParseStrict(s)
 	if err != nil {
 		return ULID{}, fmt.Errorf("parse ulid: %w", err)
 	}

@@ -85,12 +85,7 @@ func (s *Store) catalog(ctx context.Context) (v2.View, error) {
 }
 
 func (s *Store) DiskSize() int64 {
-	v, err := s.catalog(context.Background())
-	if err != nil {
-		return 0
-	}
-	defer v.Close()
-	return v2.DiskSize(v)
+	return int64(s.Metrics().DiskSpaceUsage())
 }
 
 func (s *Store) VaultPrefix(name string) [8]byte {
@@ -241,7 +236,7 @@ func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 		if snap.view == nil {
 			return nil, v2.ErrVaultNotFound
 		}
-		return v2.Retain(snap.view, storage.NoAccessCacheStampFromContext(ctx))
+		return snap.view.Retain(storage.NoAccessCacheStampFromContext(ctx))
 	}
 	g, err := s.resolve(ctx, ws, policy.OpRead, false)
 	if err != nil {
@@ -310,6 +305,38 @@ func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared)
 		return v2.Commit{}, err
 	}
 	return s.commit(ctx, g, p)
+}
+
+func (s *Store) cleanupStamp(ctx context.Context, ws [8]byte) (v2.Stamp, error) {
+	name, err := s.name(ctx, ws)
+	if err != nil {
+		return v2.Stamp{}, err
+	}
+	view, err := s.catalog(ctx)
+	if err != nil {
+		return v2.Stamp{}, err
+	}
+	defer view.Close()
+	reg, found, err := view.GetVaultRegistration(name)
+	if err != nil {
+		return v2.Stamp{}, err
+	}
+	if !found || reg.AuthOnly {
+		return v2.Stamp{}, v2.ErrVaultNotFound
+	}
+	return v2.Stamp{DatasetID: view.Stamp().DatasetID, VaultID: reg.VaultID, IncarnationID: reg.IncarnationID}, nil
+}
+
+func submitCleanup[T any](s *Store, ctx context.Context, stamp v2.Stamp, p v2.Prepared) (T, error) {
+	c, err := s.SubmitPinned(ctx, stamp, p)
+	if err != nil {
+		var zero T
+		if errors.Is(err, v2.ErrVaultNotFound) || errors.Is(err, v2.ErrIncarnationMismatch) {
+			return zero, nil
+		}
+		return zero, err
+	}
+	return c.Result.(T), nil
 }
 
 func (s *Store) commit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {

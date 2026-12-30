@@ -44,6 +44,7 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 			return nil, ErrNotFound
 		}
 		eligible := eligibleForFTS(h)
+		previous := *h
 		if u.until == nil {
 			if u.onlyIfOpen || !h.HasValidUntil() {
 				return false, nil
@@ -65,6 +66,9 @@ func PrepareStampValidUntil(id [16]byte, untilNs *int64, onlyIfOpen bool) (*Prep
 		if err := writeHeaderScratch(w, s, h); err != nil {
 			return nil, err
 		}
+		if err := changeContentOwner(w, s, &previous, h, now, nil); err != nil {
+			return nil, err
+		}
 		return true, appendProvenance(w, s, u.id, codec.ProvenanceRecord{Event: "stamp-valid-until", RecordedAtNs: now, LineageID: h.LineageID})
 	}), nil
 }
@@ -78,43 +82,48 @@ func PreparePutIdempotencyReceipt(op string, rec codec.IdempotencyReceipt) (*Pre
 	return putRow(cmdDomain, prefix.IdempotencyReceiptKey(prefix.Scope{}, sha256.Sum256([]byte(op))), rec, codec.EncodeIdempotencyReceipt)
 }
 
-func LookupReceipt(v View, op string) (codec.IdempotencyReceipt, bool, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return codec.IdempotencyReceipt{}, false, ErrInvalidRequest
-	}
+func (p *pinnedView) LookupReceipt(op string) (codec.IdempotencyReceipt, bool, error) {
 	return readSpaceRow(p, prefix.IdempotencyReceiptKey(p.scope, sha256.Sum256([]byte(op))), func(_, raw []byte) (codec.IdempotencyReceipt, error) { return codec.DecodeIdempotencyReceipt(raw) })
 }
 
-func LookupUpsertKey(v View, hash [32]byte) ([16]byte, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return [16]byte{}, ErrInvalidRequest
-	}
+func (p *pinnedView) LookupUpsertKey(hash [32]byte) ([16]byte, error) {
 	owner, _, err := readSpaceRow(p, prefix.UpsertOwnerKey(p.scope, hash), func(_, raw []byte) (codec.OwnerPointer, error) { return codec.DecodeOwnerPointer(raw) })
 	return owner.OwnerID, err
 }
 
-func DiskSize(v View) int64 {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return 0
-	}
-	return int64(p.store.db.Metrics().DiskSpaceUsage())
-}
+type upsertAction uint8
+
+const (
+	repointUpsert upsertAction = iota
+	claimFreeUpsert
+	recordFormerUpsert
+)
 
 type upsertOwner struct {
-	id   [16]byte
-	hash [32]byte
+	id     [16]byte
+	hash   [32]byte
+	action upsertAction
 }
 
 type PreparedRepointUpsertKey = mutation[upsertOwner]
 
 func PrepareRepointUpsertKey(hash [32]byte, id [16]byte) (*PreparedRepointUpsertKey, error) {
-	if id == [16]byte{} {
+	return prepareUpsertOwner(upsertOwner{id, hash, repointUpsert})
+}
+
+func PrepareImportUpsertKey(hash [32]byte, id [16]byte, current bool) (Prepared, error) {
+	action := recordFormerUpsert
+	if current {
+		action = claimFreeUpsert
+	}
+	return prepareUpsertOwner(upsertOwner{id, hash, action})
+}
+
+func prepareUpsertOwner(owner upsertOwner) (*PreparedRepointUpsertKey, error) {
+	if owner.id == [16]byte{} {
 		return nil, ErrInvalidRequest
 	}
-	return newMutation(cmdDomain, upsertOwner{id, hash}, 0, func(w *cmdScratch, s prefix.Scope, _ int64, u upsertOwner) (any, error) {
+	return newMutation(cmdDomain, owner, 0, func(w *cmdScratch, s prefix.Scope, _ int64, u upsertOwner) (any, error) {
 		h, ok, err := readHeaderScratch(w, s, u.id)
 		if err != nil {
 			return nil, err
@@ -122,15 +131,27 @@ func PrepareRepointUpsertKey(hash [32]byte, id [16]byte) (*PreparedRepointUpsert
 		if !ok {
 			return nil, ErrNotFound
 		}
-		if h.HasOwnerHash && (h.Ownership != codec.OwnershipUpsert || h.OwnerHash != u.hash) {
+		if h.HasOwnerHash && (u.action != repointUpsert || h.Ownership != codec.OwnershipUpsert || h.OwnerHash != u.hash) {
 			return nil, ErrConflict
 		}
-		raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: u.id})
-		if err != nil {
-			return nil, err
+		key := prefix.UpsertOwnerKey(s, u.hash)
+		assign := u.action == repointUpsert
+		if u.action == claimFreeUpsert {
+			_, found, err := scratchRow(w, key, codec.DecodeOwnerPointer)
+			if err != nil {
+				return nil, err
+			}
+			assign = !found
 		}
-		w.Set(prefix.UpsertOwnerKey(s, u.hash), raw)
-		h.Ownership = codec.OwnershipUpsert
+		h.Ownership = codec.OwnershipFormer
+		if assign {
+			raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: u.id})
+			if err != nil {
+				return nil, err
+			}
+			w.Set(key, raw)
+			h.Ownership = codec.OwnershipUpsert
+		}
 		h.HasOwnerHash = true
 		h.OwnerHash = u.hash
 		h.RecordRev++
@@ -219,7 +240,7 @@ func appendProvenance(w *cmdScratch, s prefix.Scope, id [16]byte, row codec.Prov
 			return err
 		}
 		if !ok {
-			w.Set(key, raw)
+			w.setGrouped(prefix.ProvenanceEngramPrefix(s, id), key, raw)
 			return nil
 		}
 	}
@@ -248,6 +269,11 @@ func PrepareFlagContradiction(a, b [16]byte) (*PreparedFlagContradiction, error)
 }
 
 type RecordMetadata struct {
+	ContentOwner              [16]byte
+	ContentChecked            bool
+	SkipNativeOwner           bool
+	Superseded                bool
+	ExpectedUpsertOwner       [16]byte
 	Stages                    []codec.DigestState
 	State                     codec.LifecycleState
 	UpdatedAtNs, LastAccessNs int64
@@ -257,7 +283,7 @@ type RecordMetadata struct {
 }
 
 func PrepareRecord(in RememberInput, meta RecordMetadata, clock policy.Clock) (*PreparedRemember, error) {
-	if meta.Provenance.Event == "" || in.UpsertKey != "" {
+	if meta.Provenance.Event == "" || (in.UpsertKey != "" && meta.Provenance.Event != "create") {
 		return nil, ErrInvalidRequest
 	}
 	p, err := PrepareRemember(in, clock)
@@ -283,11 +309,7 @@ func PrepareRecord(in RememberInput, meta RecordMetadata, clock policy.Clock) (*
 	return p, nil
 }
 
-func LookupRecallEvent(v View, key [16]byte) (codec.RecallEvent, bool, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return codec.RecallEvent{}, false, ErrInvalidRequest
-	}
+func (p *pinnedView) GetRecallEvent(key [16]byte) (codec.RecallEvent, bool, error) {
 	return readRow(p, prefix.RecallEventKey(p.scope, key), codec.DecodeRecallEvent)
 }
 
@@ -316,21 +338,19 @@ func (s *Store) editInput(w *cmdScratch, scope prefix.Scope, cmd *PreparedRememb
 		return result, ErrConflict
 	}
 	if h.Ownership == codec.OwnershipContent {
-		key := prefix.ContentOwnerKey(scope, cmd.contentHash)
-		owner, found, err := scratchRow(w, key, codec.DecodeOwnerPointer)
+		omitted, err := w.validity(scope).importedOmittedStart(h, "")
 		if err != nil {
 			return result, err
 		}
-		if found && owner.OwnerID != h.ID {
-			return result, ErrConflict
+		if omitted {
+			h.TimePresenceMask &^= codec.TimeMaskValidFrom
+			h.ValidFromNs = 0
 		}
-		deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, h.OwnerHash), h.ID)
-		raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: h.ID})
-		if err != nil {
-			return result, err
-		}
-		w.Set(key, raw)
+		previous := *h
 		h.OwnerHash = cmd.contentHash
+		if err := changeContentOwner(w, scope, &previous, h, now, &cmd.content); err != nil {
+			return result, err
+		}
 	}
 	if err := retireWorkJobsForEngramScratch(w, scope, h.ID, now, false); err != nil {
 		return result, err

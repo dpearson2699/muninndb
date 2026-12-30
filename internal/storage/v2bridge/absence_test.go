@@ -53,7 +53,7 @@ func TestUncreatedVaultReads(t *testing.T) {
 	empty(f.GetLease(ctx, ws, key))
 	empty(f.GetEmbedding(ctx, ws, key))
 	empty(f.GetUpsertKey(ctx, ws, space))
-	empty(f.FindDuplicate(ctx, ws, storage.ContentHash("fruit"), "fruit", now))
+	empty(f.FindDuplicate(ctx, ws, storage.ContentMatch{Content: "fruit"}, now))
 	empty(f.RetiredIDs(ctx, ws))
 	empty(f.VaultStats(ctx, ws))
 	empty(f.VaultEmbedDimOnDisk(ws))

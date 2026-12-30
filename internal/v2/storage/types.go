@@ -163,6 +163,7 @@ type ReplicaSink interface {
 }
 
 type View interface {
+	PrepareMergeRetirement(ctx context.Context, sourceName, targetName string) (*PreparedBatch, error)
 	ListVaults() ([]codec.VaultRegistration, error)
 	GetVaultRegistration(string) (codec.VaultRegistration, bool, error)
 	GetAdminUser(name string) (codec.AdminUser, bool, error)
@@ -182,6 +183,7 @@ type View interface {
 	ListPASTransitions(limit int) ([]codec.PASTransition, error)
 	ListEpisodes(limit int) ([]codec.Episode, error)
 	ListRecallEvents(limit int) ([]codec.RecallEvent, error)
+	GetRecallEvent(id [16]byte) (codec.RecallEvent, bool, error)
 	ListProspectiveIntents(limit int) ([]codec.ProspectiveIntent, error)
 	ListEntities(limit int) ([]codec.EntityRecord, error)
 	GetEpisode(id [16]byte) (codec.Episode, bool, error)
@@ -191,6 +193,10 @@ type View interface {
 	GetRecallReadOnlyHeader(id [16]byte) (codec.RecallReadOnlyHeader, bool, error)
 	GetRecallLabel(event, id [16]byte, cred [8]byte) (codec.RecallLabel, bool, error)
 	GetRecallDayMarker(day, id [16]byte, cred [8]byte) (codec.RecallDayMarker, bool, error)
+	ScanRecallMarkers(from, until [16]byte, fn func(codec.RecallDayMarker) error) error
+	ScanRecallLabels(fn func(codec.RecallLabel) error) error
+	LookupReceipt(op string) (codec.IdempotencyReceipt, bool, error)
+	LookupUpsertKey(hash [32]byte) ([16]byte, error)
 	ListEpisodeFrames(id [16]byte) ([]codec.EpisodeFrame, error)
 	ListOrdinals(parent [16]byte) ([]codec.Ordinal, error)
 	ListWorkJobs(dueBeforeNs int64, limit int) ([]codec.WorkJob, error)
@@ -219,20 +225,31 @@ type View interface {
 	Vectors() VectorReader
 	Entities() EntityReader
 	Stats() (codec.VaultStats, error)
+	Metrics() *pebble.Metrics
+	Checkpoint(path string) error
 	ExportAuthoritative(ctx context.Context) ([]KV, error)
 	Policy() policy.Resolved
+	Retain(observe bool) (View, error)
 	Close() error
 }
 
 type MemoryReader interface {
 	ScanDigests(*[16]byte, func(*codec.HeaderV2, []DigestStage) error) error
 	ScanBodies(func([16]byte, string) (bool, error)) error
+	ScanCapacityHeaders(ctx context.Context, visit func(*codec.HeaderV2)) error
+	CreatedBefore(ctx context.Context, cutoffNs int64, limit int) ([][16]byte, error)
+	ContentValidFrom(h *codec.HeaderV2, content string) (int64, bool, error)
+	PublicContentOwner(key [32]byte, nowNs int64) ([16]byte, error)
+	ContentWindowOwner(h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) ([16]byte, error)
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)
+	CacheAccessTime(h *codec.HeaderV2, stamp int64) int64
 	GetLease(id [16]byte) (codec.AdvisoryLease, bool, error)
 	GetDigestState(id [16]byte, stage uint8, spaceID [32]byte) (codec.DigestState, bool, error)
 	ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error)
+	ScanPendingImports(ctx context.Context, visit func([16]byte, ImportProgress) error) error
+	EligibleForDedup(h *codec.HeaderV2, content string) (bool, error)
 	IsRetired(id [16]byte) (bool, error)
 	IsHardDeleted(id [16]byte) (bool, error)
 	ListByState(state codec.LifecycleState) ([][16]byte, error)
@@ -258,13 +275,15 @@ type RelationReader interface {
 	GetEdge(src [16]byte, relType codec.RelType, dst [16]byte) (codec.AssocEdge, bool, error)
 	GetForward(src [16]byte, limit int) ([]AssocRecord, error)
 	GetReverse(dst [16]byte, limit int) ([]AssocRecord, error)
+	HasSuperseder(dst [16]byte) (bool, error)
+	HasArchivedEdges(src [16]byte) (bool, error)
 	GetRankingNeighbors(id [16]byte, limit int) ([]AssocRecord, error)
 }
 
 type KeywordReader interface {
 	SearchIncludingArchived(query string, topK int) ([]ScoredID, error)
 	Search(query string, topK int) ([]ScoredID, error)
-	SearchLive(query string, topK int, shadowBudget int) (live, shadows []ScoredID, err error)
+	SearchLive(query string, topK, shadowBudget int, retired func([16]byte) bool) (live, shadows []ScoredID, err error)
 	Stats() (codec.FTSStats, error)
 	TermDF(term string) (uint64, bool, error)
 	DocLedger(id [16]byte) (codec.FTSDocLedger, bool, error)
@@ -308,6 +327,11 @@ type EntityReader interface {
 
 type GrantVerifier func(g policy.Grant, nowNs int64) error
 
+type ImportedValidity interface {
+	OmittedStart(stamp Stamp, h *codec.HeaderV2, content string) (bool, error)
+	Close() error
+}
+
 type Options struct {
 	MustExist             bool
 	ReadOnly              bool
@@ -329,6 +353,7 @@ type Options struct {
 	GroupCommitMaxBytes   int64
 	BodyCacheCapacity     int
 	GrantVerifier         GrantVerifier
+	OpenImportedValidity  func(datasetID [16]byte) (ImportedValidity, error)
 }
 
 type PriorityClass uint8
@@ -596,7 +621,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 		frozen:         true,
 		id:             id,
 		dedupByContent: in.DedupByContent,
-		contentHash:    hashLengthDelimited(concept, content),
+		contentHash:    NativeContentHash(concept, content),
 		concept:        concept,
 		content:        content,
 		encodedBody:    encodedBody,
@@ -876,6 +901,7 @@ type PreparedHardDelete struct {
 	id       [16]byte
 	prio     PriorityClass
 	estBytes int64
+	prune    pruneCondition
 }
 
 func (p *PreparedHardDelete) isPrepared() bool                { return p != nil && p.frozen }
@@ -1015,7 +1041,7 @@ func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) 
 		newConcept:      newConcept,
 		newContent:      newContent,
 		encodedBody:     encodedBody,
-		contentHash:     hashLengthDelimited(newConcept, newContent),
+		contentHash:     NativeContentHash(newConcept, newContent),
 		newTags:         tags,
 		replaceTags:     in.ReplaceTags,
 		newEntities:     entities,
@@ -1052,19 +1078,21 @@ type ConsolidateInput struct {
 }
 
 type PreparedConsolidate struct {
-	frozen       bool
-	sourceIDs    [][16]byte
-	mergedID     [16]byte
-	concept      string
-	content      string
-	encodedBody  []byte
-	contentHash  [32]byte
-	tags         []string
-	ftsLedger    codec.FTSDocLedger
-	reason       string
-	viewPolicy   frozenViewPolicy
-	newLineageID [16]byte
-	estBytes     int64
+	frozen        bool
+	sourceIDs     [][16]byte
+	mergedID      [16]byte
+	create        *PreparedRemember
+	expected      []consolidationRevision
+	effectiveAtNs int64
+	reason        string
+	viewPolicy    frozenViewPolicy
+	newLineageID  [16]byte
+	estBytes      int64
+}
+
+type consolidationRevision struct {
+	id  [16]byte
+	rev uint64
 }
 
 func (p *PreparedConsolidate) isPrepared() bool                { return p != nil && p.frozen }
@@ -1078,11 +1106,10 @@ func (p *PreparedConsolidate) cloneOwned() Prepared {
 	}
 	cp := *p
 	cp.sourceIDs = append([][16]byte(nil), p.sourceIDs...)
-	cp.concept = strings.Clone(p.concept)
-	cp.content = strings.Clone(p.content)
-	cp.encodedBody = cloneBytesExact(p.encodedBody)
-	cp.tags = cloneStrings(p.tags)
-	cp.ftsLedger = cloneFTSLedger(p.ftsLedger)
+	cp.expected = append([]consolidationRevision(nil), p.expected...)
+	if p.create != nil {
+		cp.create = p.create.cloneOwned().(*PreparedRemember)
+	}
 	cp.reason = strings.Clone(p.reason)
 	cp.viewPolicy = cloneFrozenViewPolicy(p.viewPolicy)
 	return &cp
@@ -1092,67 +1119,43 @@ func PrepareConsolidate(in ConsolidateInput, clock policy.Clock) (*PreparedConso
 	if len(in.SourceIDs) == 0 {
 		return nil, ErrInvalidRequest
 	}
-	if uint64(len(in.Content)) > uint64(codec.MaxBodyRawLen) {
-		return nil, codec.ErrBodyTooLarge
-	}
-	if err := validateTags(in.Tags); err != nil {
-		return nil, err
-	}
-	ts := int64(0)
-	if clock != nil {
-		ts = clock.NowUnixNano()
-	}
-	var zeroID [16]byte
-	mergedID := in.MergedID
-	if mergedID == zeroID {
-		mergedID = NewULIDAt(ts)
-	}
-	newLineageID := in.NewLineageID
-	if newLineageID == zeroID {
-		newLineageID = NewULIDAt(ts)
-	}
-	concept := strings.Clone(in.Concept)
-	content := strings.Clone(in.Content)
-	reason := strings.Clone(in.Reason)
-	encodedBody, err := codec.EncodeBodyV2([]byte(content), true)
+	create, err := PrepareRemember(RememberInput{
+		ID: in.MergedID, Concept: in.Concept, Content: in.Content, Tags: in.Tags,
+		ViewPolicy: in.ViewPolicy, NewLineageID: in.NewLineageID,
+	}, clock)
 	if err != nil {
 		return nil, err
 	}
-	tags := cloneStrings(in.Tags)
-	ledger := BuildDocLedger(FTSDocument{
-		Concept: concept,
-		Content: content,
-		Tags:    tags,
-	})
-	srcIDs := append([][16]byte(nil), in.SourceIDs...)
-	vp, err := freezeViewPolicy(in.ViewPolicy)
-	if err != nil {
-		return nil, err
+	p := &PreparedConsolidate{
+		frozen: true, sourceIDs: append([][16]byte(nil), in.SourceIDs...), mergedID: create.id,
+		create: create, reason: strings.Clone(in.Reason), viewPolicy: create.viewPolicy, newLineageID: create.newLineageID,
 	}
-	est := int64(unsafe.Sizeof(PreparedConsolidate{}))
-	est = addSaturatingBytes(est, int64(cap(encodedBody)))
-	est = addSaturatingBytes(est, int64(len(concept)))
-	est = addSaturatingBytes(est, int64(len(content)))
-	est = addSaturatingBytes(est, int64(len(reason)))
-	est = addSaturatingBytes(est, mulSaturatingBytes(int64(cap(srcIDs)), 16))
-	est = addSaturatingBytes(est, stringSliceBytes(tags))
-	est = addSaturatingBytes(est, ftsLedgerBytes(ledger))
-	est = addSaturatingBytes(est, frozenViewPolicyBytes(vp))
-	return &PreparedConsolidate{
-		frozen:       true,
-		sourceIDs:    srcIDs,
-		mergedID:     mergedID,
-		concept:      concept,
-		content:      content,
-		encodedBody:  encodedBody,
-		contentHash:  hashLengthDelimited(concept, content),
-		tags:         tags,
-		ftsLedger:    ledger,
-		reason:       reason,
-		viewPolicy:   vp,
-		newLineageID: newLineageID,
-		estBytes:     est,
-	}, nil
+	p.estBytes = addSaturatingBytes(int64(unsafe.Sizeof(*p)), create.estimatedBytes())
+	p.estBytes = addSaturatingBytes(p.estBytes, int64(len(p.reason)))
+	p.estBytes = addSaturatingBytes(p.estBytes, mulSaturatingBytes(int64(cap(p.sourceIDs)), 16))
+	return p, nil
+}
+
+func PrepareConsolidateInto(v View, inputs [][16]byte, merged [16]byte, at int64) (*PreparedConsolidate, error) {
+	p := &PreparedConsolidate{frozen: true, mergedID: merged, effectiveAtNs: at, newLineageID: NewULIDAt(at)}
+	for _, id := range inputs {
+		h, ok, err := v.Memories().GetHeader(id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrConflict
+		}
+		p.expected = append(p.expected, consolidationRevision{id, h.RecordRev})
+		if id != merged {
+			p.sourceIDs = append(p.sourceIDs, id)
+		}
+	}
+	if len(p.sourceIDs) == 0 || merged == [16]byte{} {
+		return nil, ErrInvalidRequest
+	}
+	p.estBytes = int64(unsafe.Sizeof(*p)) + int64(cap(p.sourceIDs))*16 + int64(cap(p.expected))*int64(unsafe.Sizeof(consolidationRevision{}))
+	return p, nil
 }
 
 type LinkInput struct {
@@ -1927,6 +1930,10 @@ type ClearVaultResult struct {
 	VaultID          [16]byte
 	OldIncarnationID [16]byte
 	NewIncarnationID [16]byte
+}
+
+func NativeContentHash(concept, content string) [32]byte {
+	return hashLengthDelimited(concept, content)
 }
 
 func hashLengthDelimited(parts ...string) [32]byte {

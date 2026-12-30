@@ -1,10 +1,16 @@
 package v2bridge
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -20,23 +26,93 @@ import (
 )
 
 type transferRecord struct {
+	implicitStart bool
 	memory        *storage.Engram
-	stages        []codec.DigestState
-	upsert        *[32]byte
+	upsert        *transferredUpsert
+	publicOwner   id
+	nativeOwner   id
 	edges         []v2.AssocRecord
-	ordinals      []storage.OrdinalEntry
+	superseded    bool
+	ordinals      []codec.Ordinal
+	transferEnrichment
+}
+
+type transferEnrichment struct {
+	stages        []codec.DigestState
 	entities      []v2.InlineEntityInput
 	relationships []v2.InlineRelationshipInput
 }
 
+type transferredUpsert struct {
+	Hash    [32]byte
+	Current bool
+}
+
+const formerUpsertMarker = 'f'
+
+func transferUpsert(v v2.View, h *codec.HeaderV2) (*transferredUpsert, error) {
+	if !h.HasOwnerHash || (h.Ownership != codec.OwnershipUpsert && h.Ownership != codec.OwnershipFormer) {
+		return nil, nil
+	}
+	u := &transferredUpsert{Hash: h.OwnerHash}
+	if h.Ownership == codec.OwnershipUpsert {
+		owner, err := v.LookupUpsertKey(h.OwnerHash)
+		if err != nil {
+			return nil, err
+		}
+		u.Current = owner == h.ID
+	}
+	return u, nil
+}
+
 type transfer struct {
+	source   string
 	episodes v2.View
 	space    codec.SpaceSpec
 	ids      []id
-	read     func(id) (*transferRecord, error)
+	owners   map[[32]byte]id
+	hints    map[[32]byte]id
+	read     func(key id, planning bool) (*transferRecord, error)
+	edges    func(id) ([]v2.AssocRecord, error)
+	ordinals func([16]byte) ([]codec.Ordinal, error)
 }
 
-func pinnedTransfer(v v2.View) (transfer, error) {
+func transferEngram(v v2.View, key id, space [32]byte) (*transferRecord, *codec.HeaderV2, error) {
+	h, body, ok, err := v.Memories().Get(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ok {
+		return nil, nil, v2.ErrNotFound
+	}
+	e := record(h, body)
+	if space != ([32]byte{}) {
+		vec, ok, err := v.Vectors().GetVector(space, key)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && vec.InputRev == h.InputRev && vec.Origin != codec.VectorOriginLegacyUnattributed {
+			e.Embedding = vec.ToFloat32()
+			e.CallerVector = vec.Origin == codec.VectorOriginCaller
+			e.EmbedDim = storage.EmbedDimension(storage.DimFromLen(len(e.Embedding)))
+		}
+	}
+	r := &transferRecord{memory: e}
+	_, explicit, err := v.Memories().ContentValidFrom(h, e.Content)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !explicit && h.HasValidFrom() {
+		if e.ValidFrom.Equal(e.CreatedAt) {
+			e.ValidFrom = time.Time{}
+		} else {
+			r.implicitStart = true
+		}
+	}
+	return r, h, nil
+}
+
+func pinnedTransfer(ctx context.Context, v v2.View, nowNs int64) (transfer, error) {
 	var t transfer
 	var err error
 	t.ids, err = allIDs(v)
@@ -44,11 +120,18 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 		return t, err
 	}
 	slices.SortFunc(t.ids, storage.CompareULIDs)
+	owners, err := contentOwners(ctx, v, nowNs, nil, nil)
+	if err != nil {
+		return t, err
+	}
+	t.owners = owners.byKey
 	ptr, ok, err := v.ActiveSpacePtr()
 	if err != nil {
 		return t, err
 	}
+	var serving [32]byte
 	if ok && ptr.HasServing {
+		serving = ptr.ServingSpaceID
 		t.space, ok, err = v.Vectors().GetSpaceSpec(ptr.ServingSpaceID)
 		if err != nil {
 			return t, err
@@ -57,20 +140,33 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			return t, v2.ErrNotFound
 		}
 	}
-	t.read = func(key id) (*transferRecord, error) {
-		e, err := readEngram(v, key)
+	t.edges = func(key id) ([]v2.AssocRecord, error) { return v.Relations().GetForward(key, 0) }
+	t.ordinals = v.ListOrdinals
+	t.read = func(key id, planning bool) (*transferRecord, error) {
+		r, h, err := transferEngram(v, key, serving)
 		if err != nil {
 			return nil, err
 		}
-		h, ok, err := v.Memories().GetHeader(key)
-		if err != nil {
-			return nil, err
+		r.upsert, err = transferUpsert(v, h)
+		if err != nil || !planning {
+			return r, err
 		}
-		if !ok || e == nil {
-			return nil, v2.ErrNotFound
+		if h.Ownership == codec.OwnershipContent {
+			window := contentKey(r.memory, r.implicitStart)
+			r.publicOwner, err = v.Memories().PublicContentOwner(window, math.MinInt64)
+			if err != nil {
+				return nil, err
+			}
+			explicit := !r.implicitStart && !r.memory.ValidFrom.IsZero()
+			r.nativeOwner, err = v.Memories().ContentWindowOwner(h, h.ValidFromNs, explicit, math.MinInt64)
+			if err != nil {
+				return nil, err
+			}
 		}
-		r := &transferRecord{memory: e}
 		for bit := uint8(1); bit != 0; bit <<= 1 {
+			if bit == embedFlag && len(r.memory.Embedding) == 0 {
+				continue
+			}
 			row, found, err := v.Memories().GetDigestState(key, bit, [32]byte{})
 			if err != nil {
 				return nil, err
@@ -78,37 +174,6 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			if found && row.InputRev == h.InputRev && row.Status == codec.DigestStatusApplied {
 				r.stages = append(r.stages, row)
 			}
-		}
-		if h.Ownership == codec.OwnershipUpsert && h.HasOwnerHash {
-			owner, err := v2.LookupUpsertKey(v, h.OwnerHash)
-			if err != nil {
-				return nil, err
-			}
-			if owner == key {
-				r.upsert = &h.OwnerHash
-			}
-		}
-		if t.space.Dim > 0 {
-			vec, ok, err := v.Vectors().GetVector(ptr.ServingSpaceID, key)
-			if err != nil {
-				return nil, err
-			}
-			if ok && vec.InputRev == h.InputRev && vec.Origin != codec.VectorOriginLegacyUnattributed {
-				e.Embedding = vec.ToFloat32()
-				e.CallerVector = vec.Origin == codec.VectorOriginCaller
-			}
-		}
-		rows, err := v.Relations().GetForward(key, 0)
-		if err != nil {
-			return nil, err
-		}
-		r.edges = rows
-		ord, err := v.ListOrdinals(key)
-		if err != nil {
-			return nil, err
-		}
-		for _, o := range ord {
-			r.ordinals = append(r.ordinals, storage.OrdinalEntry{ChildID: o.ChildID, Ordinal: o.Ordinal})
 		}
 		names, err := v.Entities().ListMentions(key)
 		if err != nil {
@@ -153,11 +218,12 @@ func (s *Store) copyVault(ctx context.Context, source, target [8]byte, merge boo
 		return 0, err
 	}
 	defer v.Close()
-	t, err := pinnedTransfer(v)
+	t, err := pinnedTransfer(ctx, v, s.clock.NowUnixNano())
 	if err != nil {
 		return 0, err
 	}
 	t.episodes = v
+	t.source = fmt.Sprintf("vault %x", v.Stamp().IncarnationID)
 	result, err := s.receive(ctx, target, t, merge, false, onCopy)
 	return result.EngramCount, err
 }
@@ -181,6 +247,117 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		return result, v2.ErrVaultExists
 	}
 	batch := func() *StoreBatch { return &StoreBatch{s: s, ws: ws, ctx: ctx, grant: grant} }
+	delivery := transferDelivery{batch: batch, stats: stats, result: result}
+	delivery.progress.Source = fmt.Sprintf("%x", sha256.Sum256([]byte(t.source)))
+	planned := make(map[id]bool)
+	arrivals := make(map[id]uint64, len(t.ids))
+	for _, key := range t.ids {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		h, found, err := target.Memories().GetHeader(key)
+		if err != nil {
+			return result, err
+		}
+		if !found {
+			if stats.NextOrdinal > stats.Total {
+				deleted, err := target.Memories().IsHardDeleted(key)
+				if err != nil {
+					return result, err
+				}
+				if deleted {
+					return result, v2.ErrConflict
+				}
+			}
+			planned[key] = true
+			continue
+		}
+		arrivals[key] = h.DenseOrdinal
+	}
+	start := stats.NextOrdinal
+	foreign := make(map[id]bool)
+	err = target.Memories().ScanPendingImports(ctx, func(key [16]byte, progress v2.ImportProgress) error {
+		if progress.Source != delivery.progress.Source {
+			foreign[key] = true
+			return nil
+		}
+		if delivery.first != (id{}) {
+			return fmt.Errorf("multiple unfinished copies from the same source: %w", v2.ErrConflict)
+		}
+		ordinal, offered := arrivals[key]
+		if !offered {
+			return fmt.Errorf("unfinished copy of %s requires the original source: %w", id(key), v2.ErrConflict)
+		}
+		delivery.first, start = key, ordinal
+		delivery.progress = progress
+		return nil
+	})
+	if err != nil {
+		return result, err
+	}
+	parents := make(map[id][]id)
+	superseded := make(map[id]bool)
+	lineage := make(map[id][]v2.AssocRecord)
+	for key := range planned {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		rows, err := t.edges(key)
+		if err != nil {
+			return result, err
+		}
+		for _, a := range rows {
+			if a.Edge.RelType == codec.RelSupersedes {
+				parents[key] = append(parents[key], a.TargetID)
+				superseded[a.TargetID] = true
+				lineage[key] = append(lineage[key], a)
+			}
+		}
+	}
+	dest := mergeDestination{superseded: superseded, copied: make(map[id]uint64)}
+	for key, ordinal := range arrivals {
+		if ordinal >= start {
+			dest.copied[key] = ordinal
+		}
+	}
+	now := s.now()
+	owners, err := contentOwners(ctx, target, now.UnixNano(), nil, &dest)
+	if err != nil {
+		return result, err
+	}
+	priority := make(map[id]bool)
+	for hash, owner := range t.owners {
+		_, copied := dest.copied[owner]
+		if !planned[owner] && !copied || superseded[owner] {
+			continue
+		}
+		if _, ok := owners.byKey[hash]; ok {
+			continue
+		}
+		owners.byKey[hash] = owner
+		if planned[owner] {
+			priority[owner] = true
+		}
+	}
+	order, err := transferOrder(t.ids, planned, parents, priority)
+	if err != nil {
+		return result, err
+	}
+	for i, key := range order {
+		arrivals[key] = stats.NextOrdinal + uint64(i)
+	}
+	if delivery.first != (id{}) {
+		foreign = nil
+	} else if len(order) > 0 {
+		delivery.first = order[0]
+	}
+	var links transferLinks
+	if delivery.first != (id{}) || len(foreign) != 0 {
+		links, err = t.planLinks(ctx, target, arrivals, foreign, reset, &delivery)
+		if err != nil {
+			return result, err
+		}
+	}
 	var space [32]byte
 	if t.space.Dim != 0 {
 		space = t.space.SpaceID()
@@ -208,24 +385,26 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			}
 		}
 	}
-	copied := make(map[id]bool)
-	parents := make(map[id][]id)
-	now := s.now()
-	for _, key := range t.ids {
+	if delivery.first != (id{}) && (len(links.outstanding) > 0 || len(order) == 0) {
+		if err := delivery.deliver(nil, links.outstanding, len(order) == 0); err != nil {
+			return result, err
+		}
+	}
+	for i, key := range order {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if _, found, err := target.Memories().GetHeader(key); err != nil {
-			return result, err
-		} else if found {
-			continue
-		}
-		r, err := t.read(key)
+		r, err := t.read(key, false)
 		if err != nil {
 			return result, err
 		}
+		r.transferEnrichment = delivery.enrichment[key]
 		e := r.memory
 		if reset {
+			if e.ValidFrom.IsZero() && !e.CreatedAt.Equal(now) {
+				e.ValidFrom = e.CreatedAt
+				r.implicitStart = !e.ValidFrom.IsZero()
+			}
 			e.CreatedAt = now
 			e.UpdatedAt = now
 			e.LastAccess = now
@@ -240,82 +419,64 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		in.Entities = r.entities
 		in.Relationships = r.relationships
-		meta := recordMetadata(e, codec.ProvenanceRecord{Event: "copy", Actor: e.CreatedBy})
+		event := v2.CopyEvent
+		if r.implicitStart {
+			event = v2.CopyImplicitStartEvent
+		}
+		meta := recordMetadata(e, codec.ProvenanceRecord{Event: event, Actor: e.CreatedBy})
 		meta.Stages = r.stages
+		meta.Superseded = superseded[key]
+		var native [32]byte
+		if in.DedupByContent {
+			window := contentKey(e, r.implicitStart)
+			meta.ContentOwner = owners.byKey[window]
+			native = v2.NativeContentKey(e.Concept, window)
+			nativeOwner := owners.byKey[native]
+			_, recorded := t.owners[window]
+			meta.SkipNativeOwner = (recorded || nativeOwner != (id{})) && nativeOwner != key
+		}
 		p, err := v2.PrepareRecord(in, meta, s.clock)
 		if err != nil {
 			return result, err
 		}
 		b := batch()
 		b.commands = []v2.Prepared{p}
-		if r.upsert != nil {
-			owner, err := v2.LookupUpsertKey(target, *r.upsert)
-			if err != nil {
+		if u := r.upsert; u != nil {
+			p, err := v2.PrepareImportUpsertKey(u.Hash, key, u.Current)
+			if err := b.add(ctx, ws, p, err); err != nil {
 				return result, err
 			}
-			if owner == (id{}) {
-				b.RepointUpsertKey(ws, *r.upsert, key)
+		}
+		for _, a := range lineage[key] {
+			if _, found := arrivals[a.TargetID]; !found {
+				delivery.hasLinks = true
+				if _, found, err := target.Memories().GetHeader(a.TargetID); err != nil {
+					return result, err
+				} else if !found {
+					continue
+				}
+			}
+			p, err := v2.PrepareImportAssociation(a, s.clock)
+			if err := b.add(ctx, ws, p, err); err != nil {
+				return result, err
 			}
 		}
-		c, err := b.submit()
-		if err != nil {
+		if err := t.reclaimContent(b, owners, parents[key]); err != nil {
 			return result, err
 		}
-		if c.Result.([]any)[0].(v2.RememberResult).DuplicateContent {
-			continue
-		}
-		copied[key] = true
-		for _, a := range r.edges {
-			if a.Edge.RelType == codec.RelSupersedes {
-				parents[key] = append(parents[key], a.TargetID)
+		if owner, ok := owners.unindexed[native]; ok {
+			claim, err := v2.PrepareImportContentOwner(native, owner)
+			if err := b.add(ctx, ws, claim, err); err != nil {
+				return result, err
 			}
+			delete(owners.unindexed, native)
 		}
-		result.EngramCount++
-		result.TotalKeys += int64(len(b.commands))
+		if err := delivery.deliver(b.commands, links.groups[arrivals[key]], i == len(order)-1); err != nil {
+			return result, err
+		}
 		if onCopy != nil {
 			onCopy(result.EngramCount)
 		}
-	}
-	order, err := transferOrder(t.ids, copied, parents)
-	if err != nil {
-		return result, err
-	}
-	present := func(key id) (bool, error) {
-		if copied[key] {
-			return true, nil
-		}
-		_, ok, err := target.Memories().GetHeader(key)
-		return ok, err
-	}
-	for _, key := range order {
-		r, err := t.read(key)
-		if err != nil {
-			return result, err
-		}
-		b := batch()
-		for _, a := range r.edges {
-			if ok, err := present(a.TargetID); err != nil {
-				return result, err
-			} else if ok {
-				p, err := v2.PrepareImportAssociation(a, s.clock)
-				if err := b.add(ctx, ws, p, err); err != nil {
-					return result, err
-				}
-			}
-		}
-		for _, o := range r.ordinals {
-			if ok, err := present(o.ChildID); err != nil {
-				return result, err
-			} else if ok {
-				if err := b.WriteOrdinal(ctx, ws, key, o.ChildID, o.Ordinal); err != nil {
-					return result, err
-				}
-			}
-		}
-		if _, err = b.submit(); err != nil {
-			return result, err
-		}
-		result.TotalKeys += int64(len(b.commands))
 	}
 	if t.episodes != nil {
 		if err := copyEpisodes(t.episodes, target, batch); err != nil {
@@ -323,6 +484,227 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 	}
 	return result, nil
+}
+
+func (t *transfer) reclaimContent(b *StoreBatch, owners contentSelection, predecessors []id) error {
+	for _, pred := range predecessors {
+		released, ok := owners.released[pred]
+		if !ok {
+			continue
+		}
+		for _, key := range released {
+			owner := cmp.Or(owners.byKey[key], t.owners[key])
+			if owner == (id{}) {
+				continue
+			}
+			claim, err := v2.PrepareImportContentOwner(key, owner)
+			if err := b.add(b.ctx, b.ws, claim, err); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+type transferLink struct {
+	key     string
+	edge    *v2.AssocRecord
+	ordinal *codec.Ordinal
+}
+
+type transferLinks struct {
+	outstanding []transferLink
+	groups      map[uint64][]transferLink
+}
+
+func arrivalStart(ordinal uint64) string {
+	return fmt.Sprintf("%016x", ordinal)
+}
+
+func (t *transfer) planLinks(ctx context.Context, target v2.View, arrivals map[id]uint64, foreign map[id]bool, reset bool, d *transferDelivery) (transferLinks, error) {
+	links := transferLinks{groups: make(map[uint64][]transferLink)}
+	d.enrichment = make(map[id]transferEnrichment)
+	cursor := cmp.Or(d.progress.Links, arrivalStart(d.stats.NextOrdinal))
+	enqueue := func(from, to id, link transferLink) error {
+		if foreign[from] || foreign[to] {
+			return v2.ErrConflict
+		}
+		peer, found := arrivals[to]
+		if d.first == (id{}) || link.edge != nil && link.edge.Edge.RelType == codec.RelSupersedes {
+			return nil
+		}
+		d.hasLinks = true
+		if !found {
+			h, found, err := target.Memories().GetHeader(to)
+			if err != nil || !found {
+				return err
+			}
+			peer = h.DenseOrdinal
+			arrivals[to] = peer
+		}
+		arrival := max(arrivals[from], peer)
+		if link.edge != nil {
+			link.key = fmt.Sprintf("%016x0%x%x%04x", arrival, from[:], to[:], uint16(link.edge.Edge.RelType))
+		} else {
+			link.key = fmt.Sprintf("%016x1%x%x", arrival, from[:], to[:])
+		}
+		if link.key <= cursor {
+			return nil
+		}
+		if arrival < d.stats.NextOrdinal {
+			links.outstanding = append(links.outstanding, link)
+		} else {
+			links.groups[arrival] = append(links.groups[arrival], link)
+		}
+		return nil
+	}
+
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%s/%t/", t.source, reset)
+	encoder := msgpack.NewEncoder(hash)
+	if err := encoder.Encode(t.space); err != nil {
+		return transferLinks{}, err
+	}
+	for _, key := range sortedContentHashes(t.hints) {
+		if err := ctx.Err(); err != nil {
+			return transferLinks{}, err
+		}
+		if err := encoder.Encode([]any{key, t.hints[key]}); err != nil {
+			return transferLinks{}, err
+		}
+	}
+	for _, key := range t.ids {
+		if err := ctx.Err(); err != nil {
+			return transferLinks{}, err
+		}
+		edges, err := t.edges(key)
+		if err != nil {
+			return transferLinks{}, err
+		}
+		ordinals, err := t.ordinals(key)
+		if err != nil {
+			return transferLinks{}, err
+		}
+		if d.first != (id{}) {
+			r, err := t.read(key, true)
+			if err != nil {
+				return transferLinks{}, err
+			}
+			e := *r.memory
+			e.LastAccess, e.UpdatedAt, e.AccessCount = time.Time{}, time.Time{}, 0
+			if err := encoder.Encode([]any{
+				e, e.DedupMode, e.CallerVector, r.implicitStart, r.upsert, r.publicOwner, r.nativeOwner,
+				r.stages, r.entities, r.relationships, edges, ordinals,
+			}); err != nil {
+				return transferLinks{}, err
+			}
+			if arrivals[key] >= d.stats.NextOrdinal && len(r.stages)+len(r.entities)+len(r.relationships) > 0 {
+				d.enrichment[key] = r.transferEnrichment
+			}
+		}
+		for i, a := range edges {
+			if err := enqueue(key, a.TargetID, transferLink{edge: &edges[i]}); err != nil {
+				return transferLinks{}, err
+			}
+		}
+		for i, o := range ordinals {
+			if err := enqueue(key, o.ChildID, transferLink{ordinal: &ordinals[i]}); err != nil {
+				return transferLinks{}, err
+			}
+		}
+	}
+	fingerprint := fmt.Sprintf("%x", hash.Sum(nil))
+	if d.progress.Transfer != "" && d.progress.Transfer != fingerprint {
+		return transferLinks{}, fmt.Errorf("unfinished copy of %s requires the original source: %w", d.first, v2.ErrConflict)
+	}
+	d.progress.Transfer = fingerprint
+	return links, nil
+}
+
+type transferDelivery struct {
+	enrichment map[id]transferEnrichment
+	batch      func() *StoreBatch
+	stats      codec.VaultStats
+	result     *storage.ExportResult
+	first      id
+	progress   v2.ImportProgress
+	hasLinks   bool
+}
+
+func (d *transferDelivery) commit(core, links []v2.Prepared, cursor string) error {
+	next := d.progress
+	next.Links = cursor
+	stats := d.stats
+	if len(core) > 0 {
+		stats.NextOrdinal++
+		stats.Total++
+	}
+	b := d.batch()
+	b.commands = append(b.commands, core...)
+	b.commands = append(b.commands, links...)
+	b.commands = append(b.commands, v2.PrepareAdvanceImport(d.first, d.progress, next, stats, d.hasLinks))
+	if err := b.Commit(); err != nil {
+		return err
+	}
+	d.progress = next
+	d.stats = stats
+	if len(core) > 0 {
+		d.result.EngramCount++
+	}
+	d.result.TotalKeys += int64(len(core) + len(links))
+	return nil
+}
+
+func (d *transferDelivery) deliver(core []v2.Prepared, links []transferLink, last bool) error {
+	slices.SortFunc(links, func(a, b transferLink) int { return cmp.Compare(a.key, b.key) })
+	b := d.batch()
+	for _, link := range links {
+		var p v2.Prepared
+		var err error
+		if link.edge != nil {
+			p, err = v2.PrepareImportAssociation(*link.edge, b.s.clock)
+		} else {
+			p, err = v2.PrepareImportOrdinal(*link.ordinal)
+		}
+		if err := b.add(b.ctx, b.ws, p, err); err != nil {
+			return err
+		}
+	}
+	through := d.stats.NextOrdinal
+	if len(core) > 0 {
+		through++
+	}
+	next := arrivalStart(through)
+	if last {
+		next = ""
+	}
+	err := d.commit(core, b.commands, next)
+	if !errors.Is(err, v2.ErrTooLarge) || len(links) == 0 {
+		return err
+	}
+	if len(core) > 0 {
+		if err := d.commit(core, nil, arrivalStart(d.stats.NextOrdinal)); err != nil {
+			return err
+		}
+	}
+	size := len(links)
+	for i := 0; i < len(links); {
+		end := min(i+size, len(links))
+		cursor := next
+		if end < len(links) {
+			cursor = links[end-1].key
+		}
+		err := d.commit(nil, b.commands[i:end], cursor)
+		if errors.Is(err, v2.ErrTooLarge) && size > 1 {
+			size /= 2
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		i = end
+	}
+	return nil
 }
 
 func copyEpisodes(source, target v2.View, batch func() *StoreBatch) error {
@@ -369,18 +751,25 @@ func copyEpisodes(source, target v2.View, batch func() *StoreBatch) error {
 	return nil
 }
 
+func sortedContentHashes(owners map[[32]byte]id) [][32]byte {
+	return slices.SortedFunc(maps.Keys(owners), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+}
+
 func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, opts storage.ExportOpts, w io.Writer) (*storage.ExportResult, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return nil, err
 	}
 	defer v.Close()
-	t, err := pinnedTransfer(v)
+	now := s.now()
+	t, err := pinnedTransfer(ctx, v, now.UnixNano())
 	if err != nil {
 		return nil, err
 	}
 	var manifest []byte
+	var serving [32]byte
 	if spec := t.space; spec.Dim != 0 {
+		serving = spec.SpaceID()
 		full := spaces.SpaceSpec{Provider: spec.Provider, EndpointID: spec.EndpointID, Model: spec.Model, Revision: spec.ModelRev, Dim: int(spec.Dim), Pooling: spec.Pooling, QueryPrefix: spec.QueryPrefix, PassagePrefix: spec.PassagePrefix, Truncation: spec.Truncation, Normalization: spec.Normalization, Quantization: spec.Quantization}
 		space, err := storage.ArchiveSpaceID(full)
 		if err != nil {
@@ -393,17 +782,18 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 			return nil, err
 		}
 	}
+	hashes := sortedContentHashes(t.owners)
 	scan := func(visit func([]byte, []byte) error) error {
 		var callers []id
 		for _, key := range t.ids {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			e, err := readEngram(v, key)
+			r, _, err := transferEngram(v, key, serving)
 			if err != nil {
 				return err
 			}
-			raw, err := storage.EncodeArchiveEngram(e)
+			raw, err := storage.EncodeArchiveEngram(r.memory, r.implicitStart)
 			if err != nil {
 				return err
 			}
@@ -443,21 +833,36 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 				}
 			}
 		}
+		for _, hash := range hashes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			owner := t.owners[hash]
+			if err := visit(keys.ContentHashKey(ws, hash), owner[:]); err != nil {
+				return err
+			}
+		}
 		for _, key := range t.ids {
 			h, ok, err := v.Memories().GetHeader(key)
 			if err != nil {
 				return err
 			}
-			if ok && h.HasOwnerHash && h.Ownership == codec.OwnershipUpsert {
-				owner, err := v2.LookupUpsertKey(v, h.OwnerHash)
-				if err != nil {
-					return err
-				}
-				if owner == key {
-					if err = visit(keys.UpsertKeyKey(ws, h.OwnerHash), key[:]); err != nil {
-						return err
-					}
-				}
+			if !ok {
+				return v2.ErrNotFound
+			}
+			u, err := transferUpsert(v, h)
+			if err != nil {
+				return err
+			}
+			if u == nil {
+				continue
+			}
+			k, value := keys.UpsertKeyKey(ws, u.Hash), key[:]
+			if !u.Current {
+				k, value = append(k, key[:]...), []byte{formerUpsertMarker}
+			}
+			if err = visit(k, value); err != nil {
+				return err
 			}
 		}
 		if manifest != nil {
@@ -465,7 +870,7 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				vec, ok, err := v.Vectors().GetVector(t.space.SpaceID(), key)
+				vec, ok, err := v.Vectors().GetVector(serving, key)
 				if err != nil {
 					return err
 				}
@@ -497,7 +902,7 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 		}
 		return ctx.Err()
 	}
-	return storage.WriteVaultArchive(name, opts, s.now(), w, scan)
+	return storage.WriteVaultArchive(name, opts, now, w, scan)
 }
 
 func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, opts storage.ImportOpts, r io.Reader) (*storage.ExportResult, error) {
@@ -506,6 +911,8 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 	}
 	var t transfer
 	records := make(map[id]*transferRecord)
+	hints := make(map[[32]byte]id)
+	claimed := make(map[[32]byte]bool)
 	get := func(key id) *transferRecord {
 		if records[key] == nil {
 			records[key] = &transferRecord{}
@@ -517,12 +924,14 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 		switch k[0] {
 		case prefix.Engram:
 			key := id(k[9:])
-			e, err := storage.DecodeArchiveEngram(key, raw)
+			e, implicit, err := storage.DecodeArchiveEngram(key, raw)
 			if err != nil {
 				return err
 			}
 			e.Associations = nil
-			get(key).memory = e
+			rec := get(key)
+			rec.memory = e
+			rec.implicitStart = implicit
 			t.ids = append(t.ids, key)
 		case prefix.Embedding:
 			e := get(id(k[9:])).memory
@@ -549,20 +958,50 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 			a := storage.DecodeArchiveAssociation(raw)
 			a.TargetID = id(k[29:])
 			a.Weight = keys.WeightFromComplement([4]byte(k[25:29]))
-			rec := get(id(k[9:25]))
-			rec.edges = append(rec.edges, v2.AssocRecord{SourceID: id(k[9:25]), TargetID: a.TargetID, Edge: archiveEdge(a)})
+			edge := v2.AssocRecord{SourceID: id(k[9:25]), TargetID: a.TargetID, Edge: archiveEdge(a)}
+			src, dst := get(edge.SourceID), get(edge.TargetID)
+			src.edges = append(src.edges, edge)
+			if edge.Edge.RelType == codec.RelSupersedes {
+				dst.superseded = true
+			}
 		case prefix.Ordinal:
 			if len(k) != 41 || len(raw) != 4 {
 				return v2.ErrInvalidRequest
 			}
 			rec := get(id(k[9:25]))
-			rec.ordinals = append(rec.ordinals, storage.OrdinalEntry{ChildID: id(k[25:]), Ordinal: int32(binary.BigEndian.Uint32(raw))})
-		case prefix.UpsertKey:
+			rec.ordinals = append(rec.ordinals, codec.Ordinal{ParentID: id(k[9:25]), ChildID: id(k[25:]), Ordinal: int32(binary.BigEndian.Uint32(raw))})
+		case prefix.ContentHash:
 			if len(k) != 41 || len(raw) != 16 {
 				return v2.ErrInvalidRequest
 			}
 			hash := [32]byte(k[9:])
-			get(id(raw)).upsert = &hash
+			if _, ok := hints[hash]; ok {
+				return v2.ErrInvalidRequest
+			}
+			hints[hash] = id(raw)
+		case prefix.UpsertKey:
+			var owner id
+			u := &transferredUpsert{}
+			switch {
+			case len(k) == 41 && len(raw) == 16:
+				owner = id(raw)
+				u.Hash = [32]byte(k[9:])
+				if claimed[u.Hash] {
+					return v2.ErrInvalidRequest
+				}
+				claimed[u.Hash] = true
+				u.Current = true
+			case len(k) == 57 && len(raw) == 1 && raw[0] == formerUpsertMarker:
+				owner = id(k[41:])
+				u.Hash = [32]byte(k[9:41])
+			default:
+				return v2.ErrInvalidRequest
+			}
+			rec := records[owner]
+			if owner == (id{}) || rec == nil || rec.memory == nil || rec.upsert != nil || rec.memory.DedupMode == storage.DedupByContent {
+				return v2.ErrInvalidRequest
+			}
+			rec.upsert = u
 		}
 		return nil
 	})
@@ -575,38 +1014,94 @@ func (s *Store) ImportVaultData(ctx context.Context, ws [8]byte, name string, op
 	} else if vectors {
 		return nil, errors.New("missing embedding space manifest")
 	}
-	t.read = func(key id) (*transferRecord, error) { return records[key], nil }
+	t.owners, err = archiveContentOwners(ctx, records, hints, s.now())
+	if err != nil {
+		return nil, err
+	}
+	t.hints = hints
+	t.read = func(key id, _ bool) (*transferRecord, error) { return records[key], nil }
+	t.edges = func(key id) ([]v2.AssocRecord, error) { return records[key].edges, nil }
+	t.ordinals = func(key [16]byte) ([]codec.Ordinal, error) { return records[key].ordinals, nil }
+	t.source = fmt.Sprintf("archive %x", keys.VaultPrefix(m.Vault))
 	s.VaultPrefix(name)
 	return s.receive(ctx, ws, t, true, opts.ResetMetadata || m.ResetMetadata, nil)
 }
 
-func transferOrder(keys []id, copied map[id]bool, parents map[id][]id) ([]id, error) {
-	order := make([]id, 0, len(copied))
+func archiveContentOwners(ctx context.Context, records map[id]*transferRecord, hints map[[32]byte]id, now time.Time) (map[[32]byte]id, error) {
+	if len(hints) == 0 {
+		return nil, nil
+	}
+	owners := make(map[[32]byte]id)
+	for owner, rec := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		e := rec.memory
+		if owner == (id{}) || e == nil || rec.upsert != nil || e.DedupMode == storage.DedupIndependent {
+			continue
+		}
+		legacyOwner := hints[storage.ContentHash(e.Content)] == owner
+		if legacyOwner && e.DedupMode == storage.DedupUnspecified {
+			e.DedupMode = storage.DedupByContent
+		}
+		if e.DedupMode != storage.DedupByContent {
+			continue
+		}
+		if codec.LifecycleState(e.State).IsRetired() || e.IsExpired(now) {
+			continue
+		}
+		if rec.superseded {
+			continue
+		}
+		window := contentKey(e, rec.implicitStart)
+		native := v2.NativeContentKey(e.Concept, window)
+		for _, key := range [2][32]byte{window, native} {
+			if hints[key] == owner || legacyOwner && owners[key] == (id{}) {
+				owners[key] = owner
+			}
+		}
+	}
+	return owners, nil
+}
+
+func transferOrder(keys []id, planned map[id]bool, parents map[id][]id, priority map[id]bool) ([]id, error) {
+	order := make([]id, 0, len(planned))
 	pending := make(map[id]int)
 	children := make(map[id][]id)
 	for _, key := range keys {
-		if !copied[key] {
+		if !planned[key] {
 			continue
 		}
 		for _, parent := range parents[key] {
-			if copied[parent] {
+			if planned[parent] {
 				pending[key]++
 				children[parent] = append(children[parent], key)
 			}
 		}
-		if pending[key] == 0 {
+	}
+	var deferred []id
+	ready := func(key id) {
+		if len(priority) > 0 && !priority[key] && len(children[key]) == 0 {
+			deferred = append(deferred, key)
+		} else {
 			order = append(order, key)
+		}
+	}
+	for _, key := range keys {
+		if planned[key] && pending[key] == 0 {
+			ready(key)
 		}
 	}
 	for i := 0; i < len(order); i++ {
 		for _, child := range children[order[i]] {
 			pending[child]--
 			if pending[child] == 0 {
-				order = append(order, child)
+				ready(child)
 			}
 		}
 	}
-	if len(order) != len(copied) {
+	order = append(order, deferred...)
+	if len(order) != len(planned) {
 		return nil, v2.ErrInvalidRequest
 	}
 	return order, nil

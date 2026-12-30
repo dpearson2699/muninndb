@@ -595,6 +595,139 @@ func (b beforeSubmitBackend) Submit(ctx context.Context, g policy.Grant, p v2.Pr
 	return b.Backend.Submit(ctx, g, p)
 }
 
+func TestMergeRetirementChecksLastLiveCopy(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	dest := f.VaultPrefix("dest")
+	var last storage.Engram
+	for _, ws := range [][8]byte{f.ws, dest} {
+		batch := f.NewBatch()
+		for i := 1; i <= 129; i++ {
+			last = storage.Engram{ID: storage.ULID{15: byte(i)}, Concept: "berth", Content: fmt.Sprint(i)}
+			require.NoError(t, batch.WriteEngram(ctx, ws, &last))
+		}
+		require.NoError(t, batch.Commit())
+	}
+	retirement := storage.VaultRetirement{MergeTarget: "dest"}
+	move := func(before func()) error {
+		s := v2bridge.New(beforeSubmitBackend{f.db, sync.OnceFunc(before)}, f.clock)
+		_, err := s.RetireVault(ctx, "sample", retirement)
+		return err
+	}
+	err := move(func() {
+		edit := last
+		edit.Content = "changed during retirement"
+		require.NoError(t, f.EditInput(ctx, dest, &edit))
+	})
+	require.ErrorIs(t, err, v2.ErrConflict)
+	changed, err := f.GetEngram(ctx, dest, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, "changed during retirement", changed.Content)
+	_, err = f.RetireVault(ctx, "sample", retirement)
+	require.ErrorIs(t, err, v2.ErrConflict)
+	require.EqualValues(t, 129, f.GetVaultCount(ctx, f.ws))
+	original, err := f.GetEngram(ctx, f.ws, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, last.Content, original.Content)
+
+	require.NoError(t, f.EditInput(ctx, dest, &last))
+	err = move(func() {
+		require.NoError(t, f.TouchAccess(ctx, dest, last.ID))
+		first := storage.ULID{15: 1}
+		require.NoError(t, f.WriteLastAccessEntry(ctx, dest, first, 0, 1000))
+		require.NoError(t, f.UpdateTags(ctx, dest, first, []string{"harbor"}))
+		require.NoError(t, f.UpdateAssocWeight(ctx, dest, first, last.ID, 0.4, 1))
+		_, _, err := f.UpdateConfidenceWithContradiction(ctx, dest, last.ID, 0.1, first, true)
+		require.NoError(t, err)
+		_, err = f.ApplyEnrichmentAtomicWithOutcome(ctx, dest, last.ID, storage.EnrichmentBundle{ApplySummary: true, Summary: "south pier", Explicit: true})
+		require.NoError(t, err)
+		_, err = f.WriteEngram(ctx, f.VaultPrefix("other"), &storage.Engram{Concept: "pier", Content: "south"})
+		require.NoError(t, err)
+	})
+	require.NoError(t, err)
+	require.False(t, f.VaultNameExists("sample"))
+	saved, err := f.GetEngram(ctx, dest, last.ID)
+	require.NoError(t, err)
+	require.Equal(t, "south pier", saved.Summary)
+}
+
+func TestReceiptSweepSkipsRetiredAndReplacedVaults(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	require.NoError(t, f.CreateVault(ctx, "alpha"))
+	require.NoError(t, f.CreateVault(ctx, "gone"))
+	require.NoError(t, f.CreateVault(ctx, "sample"))
+	_, err := f.Remember(ctx, f.VaultPrefix("tail"), v2.RememberInput{Concept: "fruit", Content: "pear", OpID: "live"})
+	require.NoError(t, err)
+
+	sweep := v2bridge.New(beforeSubmitBackend{f.db, sync.OnceFunc(func() {
+		_, err := f.RetireVault(ctx, "gone", storage.VaultRetirement{})
+		require.NoError(t, err)
+		_, err = f.ClearVault(ctx, f.ws)
+		require.NoError(t, err)
+		_, err = f.Remember(ctx, f.ws, v2.RememberInput{Concept: "fruit", Content: "plum", OpID: "replacement"})
+		require.NoError(t, err)
+		f.clock.Advance(2 * time.Hour)
+	})}, f.clock)
+	n, err := sweep.PurgeExpiredIdempotency(ctx, time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.NoError(t, f.CreateVault(ctx, "gone"))
+	rec, err := f.CheckIdempotency(ctx, "replacement")
+	require.NoError(t, err)
+	assert.NotNil(t, rec)
+	rec, err = f.CheckIdempotency(ctx, "live")
+	require.NoError(t, err)
+	assert.Nil(t, rec)
+}
+
+func TestAssociationCleanupLeavesRetiredVaultAbsent(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	require.NoError(t, f.CreateVault(ctx, "sample"))
+	_, err := f.RetireVault(ctx, "sample", storage.VaultRetirement{})
+	require.NoError(t, err)
+	ws := f.ResolveVaultPrefix("sample")
+	_, err = f.GCArchivedEdges(ctx, ws)
+	require.NoError(t, err)
+	assert.False(t, f.VaultNameExists("sample"))
+	_, err = f.DecayAssocWeights(ctx, ws, time.Hour, .05, .1)
+	require.NoError(t, err)
+	require.NoError(t, f.CreateVault(ctx, "sample"))
+}
+
+func TestDecayStopsAtVaultReplacement(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	var ids [66]storage.ULID
+	for i := range ids {
+		ids[i] = f.write(t, "original")
+	}
+	var edges []storage.AssocWeightUpdate
+	for _, src := range ids {
+		for _, dst := range ids {
+			if src != dst {
+				edges = append(edges, storage.AssocWeightUpdate{WS: f.ws, Src: src, Dst: dst, Weight: .8})
+			}
+		}
+	}
+	require.NoError(t, f.UpdateAssocWeightBatch(ctx, edges))
+	f.clock.Advance(time.Hour)
+	var a, b storage.ULID
+	sweep := v2bridge.New(v2test.Publisher{Store: f.db, AfterCommit: sync.OnceFunc(func() {
+		_, err := f.ClearVault(ctx, f.ws)
+		require.NoError(t, err)
+		a, b = f.write(t, "new"), f.write(t, "edge")
+		require.NoError(t, f.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{WS: f.ws, Src: a, Dst: b, Weight: .8}}))
+		f.clock.Advance(time.Hour)
+	})}, f.clock)
+	_, err := sweep.DecayAssocWeights(ctx, f.ws, time.Hour, .05, .1)
+	require.NoError(t, err)
+	weight, err := f.GetAssocWeight(ctx, f.ws, a, b)
+	require.NoError(t, err)
+	require.Equal(t, float32(.8), weight)
+}
+
 func TestRetireForkWithDescendants(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws
@@ -784,16 +917,32 @@ func TestPendingAfterVectorRestore(t *testing.T) {
 	count, err := f.CountEmbeddedInVault(ctx, ws, v2.DigestEmbed)
 	require.NoError(t, err)
 	require.Zero(t, count)
+	for _, key := range []storage.ULID{generated, legacy} {
+		require.NoError(t, f.SetDigestFlag(ctx, ws, key, v2.DigestEmbed))
+		row, err := f.GetEngram(ctx, ws, key)
+		require.NoError(t, err)
+		require.NoError(t, f.MarkDigestStageFailed(ctx, ws, key, v2.DigestEmbed, storage.EnrichmentInputHash(row), row.UpdatedAt))
+	}
+	work, err = f.PendingEngrams(ctx, exclude, 10)
+	require.NoError(t, err)
+	assert.Zero(t, work.Total)
+	flags, err := f.GetDigestFlags(ctx, ws, generated)
+	require.NoError(t, err)
+	assert.EqualValues(t, v2.DigestEmbed, flags)
 	f.check(t)
 }
 
 func TestMergeDuplicateTagsAndArchive(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx := t.Context()
-	survivor := f.write(t, "tree")
-	duplicate := f.write(t, "orchard")
+	survivor := f.write(t, "tree", 1, 0)
+	duplicate := f.write(t, "orchard", 1, 0)
 	require.NoError(t, f.UpdateTags(ctx, f.ws, duplicate, []string{"fruit:apple", "ripe"}))
-	cluster := storage.DuplicateCluster{Survivor: survivor, Duplicates: []storage.ULID{survivor, duplicate, duplicate}}
+	tree, err := f.GetEngramUncached(ctx, f.ws, survivor)
+	require.NoError(t, err)
+	orchard, err := f.GetEngramUncached(ctx, f.ws, duplicate)
+	require.NoError(t, err)
+	cluster := storage.DuplicateCluster{Survivor: tree, Duplicates: []*storage.Engram{tree, orchard, orchard}}
 	unlock := f.LockDuplicateCluster(cluster)
 	merge, err := f.MergeDuplicatesLocked(ctx, f.ws, cluster)
 	unlock()

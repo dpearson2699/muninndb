@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,6 +95,18 @@ func TestStartClone_TargetAlreadyExists(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Validation tests: StartMerge error paths
 // ---------------------------------------------------------------------------
+
+func TestStartMerge_RequiresBothVaultNames(t *testing.T) {
+	e, done := testEnv(t)
+	defer done()
+	require.NoError(t, e.RegisterVaultName("default"))
+	require.NoError(t, e.RegisterVaultName("river"))
+	for _, tc := range []struct{ source, target string }{{"river", ""}, {"", "river"}} {
+		job, err := e.StartMerge(t.Context(), tc.source, tc.target, true)
+		require.ErrorIs(t, err, ErrInvalidRequest)
+		require.Nil(t, job)
+	}
+}
 
 // TestStartMerge_SameSourceTarget verifies that StartMerge with the same source
 // and target vault returns a "must be different" error.
@@ -549,6 +563,136 @@ func TestEngineGetVaultJob_ReturnsJob(t *testing.T) {
 	cleanup()
 }
 
+func TestMergePreservesContentOwner(t *testing.T) {
+	e, store, done := testEnvWithStore(t)
+	defer done()
+	ctx := t.Context()
+	from := time.Date(2018, 1, 1, 0, 0, 0, 0, time.UTC)
+	later := from.AddDate(1, 0, 0)
+	write := func(t *testing.T, vault, concept string, year int, start *time.Time) string {
+		t.Helper()
+		created := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+		req := writeReq(vault, concept, "Pier one")
+		req.CreatedAt, req.ValidFrom = &created, start
+		row, err := e.Write(ctx, req)
+		require.NoError(t, err)
+		return row.ID
+	}
+	open := write(t, "harbor", "ferry", 2020, nil)
+	dated := write(t, "harbor", "ferry", 2021, &from)
+	renamed := write(t, "harbor", "ferry", 2020, &later)
+	copyID := write(t, "river", "ferry", 2021, nil)
+	write(t, "river", "ferry", 2020, &from)
+	fallback := write(t, "river", "crossing", 2021, &later)
+	write(t, "inlet", "crossing", 2019, &later)
+	e.WaitWriteTimeIdle()
+	wait := func(job *vaultjob.Job, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	}
+	wait(e.StartMerge(ctx, "river", "harbor", false))
+	wait(e.StartMerge(ctx, "inlet", "harbor", false))
+	wait(e.StartClone(ctx, "harbor", "copy"))
+	var archive bytes.Buffer
+	_, err := e.ExportVault(ctx, "harbor", "", 0, false, &archive)
+	require.NoError(t, err)
+	wait(e.StartImport(ctx, "loaded", "", 0, false, &archive))
+	for _, name := range []string{"harbor", "copy", "loaded"} {
+		t.Run(name, func(t *testing.T) {
+			require.EqualValues(t, 7, store.GetVaultCount(ctx, store.VaultPrefix(name)))
+			require.Equal(t, open, write(t, name, "ferry", 2022, nil))
+			first, second := writeReq(name, "crossing", "Pier one"), writeReq(name, "ferry", "Pier one")
+			first.ValidFrom, second.ValidFrom = &from, &later
+			rows, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{first, second})
+			require.NoError(t, errs[0])
+			require.NoError(t, errs[1])
+			require.Equal(t, dated, rows[0].ID)
+			require.Equal(t, renamed, rows[1].ID)
+			_, err := e.Forget(ctx, &mbp.ForgetRequest{Vault: name, ID: open, Hard: true})
+			require.NoError(t, err)
+			require.Equal(t, copyID, write(t, name, "ferry", 2022, nil))
+			_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: name, ID: renamed})
+			require.NoError(t, err)
+			require.Equal(t, fallback, write(t, name, "crossing", 2022, &later))
+		})
+	}
+}
+
+func TestMergeReplacesContentOwner(t *testing.T) {
+	e, store, done := testEnvWithStore(t)
+	defer done()
+	ctx := t.Context()
+	write := func(vault, concept, body string, at time.Time) string {
+		t.Helper()
+		req := writeReq(vault, concept, body)
+		req.CreatedAt = &at
+		row, err := e.Write(ctx, req)
+		require.NoError(t, err)
+		return row.ID
+	}
+	wait := func(job *vaultjob.Job, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	}
+	at := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	same := write("harbor", "ferry", "Pier one", at)
+	moved := write("harbor", "ferry", "Pier two", at)
+	earlier := write("harbor", "ferry", "Pier three", at)
+	alternative := write("river", "crossing", "Pier two", at)
+	interrupted := write("harbor", "ferry", "Pier six", at)
+	sameTitle := write("harbor", "ferry", "Pier seven", at)
+	survivor := write("river", "crossing", "Pier six", at.AddDate(1, 0, 0))
+	native := write("river", "ferry", "Pier seven", at.AddDate(1, 0, 0))
+	e.WaitWriteTimeIdle()
+	wait(e.StartClone(ctx, "harbor", "branch"))
+	wait(e.StartMerge(ctx, "river", "harbor", false))
+	next, err := e.Evolve(ctx, "branch", same, "Pier one", "renew", nil, "ferry")
+	require.NoError(t, err)
+	newPier, err := e.Evolve(ctx, "branch", moved, "Pier four", "move", nil, "ferry")
+	require.NoError(t, err)
+	row, err := store.GetEngramUncached(ctx, store.VaultPrefix("branch"), newPier)
+	require.NoError(t, err)
+	write("branch", "crossing", "Pier two", row.CreatedAt.Add(time.Minute))
+	_, err = e.Evolve(ctx, "branch", earlier, "Pier five", "move", nil, "ferry")
+	require.NoError(t, err)
+	backdated := write("branch", "ferry", "Pier three", at.AddDate(-1, 0, 0))
+	_, err = e.Evolve(ctx, "branch", interrupted, "Pier eight", "move", nil, "ferry")
+	require.NoError(t, err)
+	incoming := write("branch", "gondola", "Pier six", at.AddDate(2, 0, 0))
+	_, err = e.Evolve(ctx, "branch", sameTitle, "Pier nine", "move", nil, "ferry")
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	dest := store.VaultPrefix("harbor")
+	for _, expected := range []string{backdated, incoming} {
+		partial, cancel := context.WithCancel(ctx)
+		copied, err := store.MergeVaultData(partial, store.VaultPrefix("branch"), dest, func(int64) { cancel() })
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.EqualValues(t, 1, copied)
+		id, err := storage.ParseULID(expected)
+		require.NoError(t, err)
+		landed, err := store.GetEngramUncached(ctx, dest, id)
+		require.NoError(t, err)
+		require.NotNil(t, landed)
+	}
+	wait(e.StartMerge(ctx, "branch", "harbor", false))
+	require.Equal(t, alternative, write("harbor", "crossing", "Pier two", at))
+	assert.Equal(t, survivor, write("harbor", "crossing", "Pier six", at), "public write after retry")
+	for _, tc := range []struct{ body, want string }{
+		{"Pier one", next.String()},
+		{"Pier three", backdated},
+		{"Pier seven", native},
+	} {
+		id, err := store.WriteEngram(ctx, dest, &storage.Engram{Concept: "ferry", Content: tc.body, DedupMode: storage.DedupByContent})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, id.String(), tc.body)
+	}
+}
+
 func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {
 	env := openRCEnv(t, vfs.NewMem())
 	defer env.stop()
@@ -588,6 +732,46 @@ func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {
 		require.EqualValues(t, want, stats.TotalDocs, op)
 		require.Equal(t, want, env.reg.VaultVectors(ws))
 	}
+}
+
+func TestDeletingMergePreservesRestoredSource(t *testing.T) {
+	e, done := testEnv(t)
+	defer done()
+	ctx := t.Context()
+	row, err := e.Write(ctx, writeReq("river", "ferry", "Pier one"))
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: "river", ID: row.ID})
+	require.NoError(t, err)
+	require.NoError(t, e.RegisterVaultName("harbor"))
+	merge := func(remove bool, want vaultjob.Status) {
+		t.Helper()
+		job, err := e.StartMerge(ctx, "river", "harbor", remove)
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, want, job.GetStatus(), job.GetErr())
+	}
+	merge(false, vaultjob.StatusDone)
+	_, err = e.Restore(ctx, "river", row.ID)
+	require.NoError(t, err)
+	feedback := FeedbackGroup{QueryID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", IDs: []string{row.ID}}
+	require.NoError(t, e.RecordFeedbackLabels(ctx, "river", []FeedbackGroup{feedback}, FeedbackChannelDirect))
+	before, err := e.LabelStats(ctx, "river")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, before.Rejected[labelRejectUnknownEvent])
+	merge(true, vaultjob.StatusError)
+	after, err := e.LabelStats(ctx, "river")
+	require.NoError(t, err)
+	require.Equal(t, before.Rejected, after.Rejected)
+	require.Equal(t, before.RejectedSince, after.RejectedSince)
+	live, err := e.Read(ctx, &mbp.ReadRequest{Vault: "river", ID: row.ID, ReadOnly: true})
+	require.NoError(t, err)
+	require.EqualValues(t, storage.StateActive, live.State)
+	require.Equal(t, "Pier one", live.Content)
+	_, err = e.Restore(ctx, "harbor", row.ID)
+	require.NoError(t, err)
+	merge(true, vaultjob.StatusDone)
+	require.False(t, e.VaultNameExists("river"))
 }
 
 func TestDeletingMergePreservesIncompatibleVaults(t *testing.T) {

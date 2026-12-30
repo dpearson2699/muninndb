@@ -24,6 +24,15 @@ func PrepareDigestUpdate(u DigestUpdate) (Prepared, error) {
 	return newMutation(cmdDomain, u, 0, updateDigest), nil
 }
 
+func hasCurrentEmbedding(w *cmdScratch, s prefix.Scope, h *codec.HeaderV2) (bool, error) {
+	ptr, ok, err := scratchRow(w, prefix.ActiveSpacePtrKey(s), codec.DecodeActiveSpacePtr)
+	if err != nil || !ok || !ptr.HasServing {
+		return false, err
+	}
+	vec, ok, err := scratchRow(w, prefix.VectorKey(s, ptr.ServingSpaceID, h.ID), codec.DecodeVector)
+	return ok && vec.InputRev == h.InputRev && vec.Origin != codec.VectorOriginLegacyUnattributed, err
+}
+
 func updateDigest(w *cmdScratch, s prefix.Scope, now int64, u DigestUpdate) (any, error) {
 	h, ok, err := readHeaderScratch(w, s, u.ID)
 	if err != nil {
@@ -47,7 +56,15 @@ func updateDigest(w *cmdScratch, s prefix.Scope, now int64, u DigestUpdate) (any
 		if err != nil {
 			return nil, err
 		}
-		if found && row.InputRev == h.InputRev && row.Status == codec.DigestStatusApplied {
+		if bit == DigestEmbed && u.Applied&bit == 0 {
+			current, err := hasCurrentEmbedding(w, s, h)
+			if err != nil {
+				return nil, err
+			}
+			if current {
+				continue
+			}
+		} else if found && row.InputRev == h.InputRev && row.Status == codec.DigestStatusApplied {
 			continue
 		}
 		row.Stage, row.InputRev, row.UpdatedAtNs = uint8(bit), h.InputRev, now

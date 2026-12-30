@@ -163,16 +163,16 @@ var subcommandHelp = map[string]func(){
 			})
 	},
 	"dream": func() {
-		printSubcommandUsage("dream", "LLM-driven memory consolidation", "muninn dream [flags]",
+		printSubcommandUsage("dream", "Find and archive near-duplicates using stored embeddings. Stop the server first.", "muninn dream [flags]",
 			[][2]string{
-				{"--force", "Bypass trigger gates (not yet implemented)"},
-				{"--dry-run", "Preview changes without writing"},
-				{"--scope <vault>", "Limit to a single vault"},
+				{"--dry-run", "Preview an existing v2 database without writing or migrating it"},
+				{"--scope <vault>", "Limit to one vault (default: all eligible vaults)"},
 				{"--data-dir <dir>", "Data directory (default: ~/.muninn/data)"},
+				{"--force", "Reserved for compatibility. Has no effect."},
 			},
 			[]string{
-				"muninn dream --dry-run",
-				"muninn dream --force --scope work",
+				"muninn dream --dry-run --scope work",
+				"muninn dream --scope work",
 			})
 	},
 	"backup": func() {
@@ -393,7 +393,7 @@ func printHelp() {
 	fmt.Printf("  %-32s %s\n", cyan("muninn admin change-password"), "Change the admin password")
 	fmt.Printf("  %-32s %s\n", cyan("muninn remember [flags]"), "Store a memory via the running daemon (REST)")
 	fmt.Printf("  %-32s %s\n", cyan("muninn exec <op> [flags]"), "One-shot remember/recall/read/forget (no daemon needed)")
-	fmt.Printf("  %-32s %s\n", cyan("muninn dream [--dry-run]"), "LLM-driven memory consolidation (server must be stopped)")
+	fmt.Printf("  %-32s %s\n", cyan("muninn dream [--dry-run]"), "Preview or archive near-duplicates offline")
 	fmt.Printf("  %-32s %s\n", cyan("muninn backup --output <dir>"), "Offline point-in-time backup (server must be stopped)")
 	fmt.Printf("  %-32s %s\n", cyan("muninn cluster"), "Cluster management (info, status, failover, add-node, remove-node)")
 	fmt.Printf("  %-32s %s\n", cyan("muninn mcp"), "stdio→HTTP MCP proxy (for OpenClaw)")

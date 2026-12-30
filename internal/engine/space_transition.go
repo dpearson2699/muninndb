@@ -76,7 +76,7 @@ func (s *semanticEngine) wake(name string) {
 		}
 		name := *pending
 		ctx := e.stopCtx
-		if s.writable(ctx) != nil {
+		if s.writable(ctx) != nil || e.store.VaultIncarnation(name) == "" {
 			return
 		}
 		_, release, err := e.vaults.Begin(name)

@@ -41,7 +41,9 @@ func (s *Server) sendEngramWriteError(r *http.Request, w http.ResponseWriter, er
 		s.sendError(r, w, http.StatusUnprocessableEntity, ErrInvalidEngram, err.Error())
 	case errors.Is(err, engine.ErrAppendForbidden):
 		s.sendError(r, w, http.StatusForbidden, ErrVaultForbidden, err.Error())
-	case errors.Is(err, engine.ErrEvolveTargetSuperseded), errors.Is(err, engine.ErrEngramSoftDeleted), errors.Is(err, engine.ErrEngramArchived):
+	case errors.Is(err, storage.ErrConflict):
+		s.sendError(r, w, http.StatusConflict, mbp.ErrCASConflict, storage.ErrConflict.Error())
+	case engine.IsSupersessionConflict(err):
 		s.sendError(r, w, http.StatusConflict, ErrInvalidAssociation, err.Error())
 	default:
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())

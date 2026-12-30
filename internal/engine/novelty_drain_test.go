@@ -1,12 +1,17 @@
 package engine
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestWaitWriteTimeIdle_WaitsForTheNoveltyWorker pins that the test drain covers
@@ -135,4 +140,83 @@ func TestWaitWriteTimeIdle_ReturnsOnceTheNoveltyWorkerHasExited(t *testing.T) {
 			t.Fatal("WaitWriteTimeIdle hangs after the novelty worker panicked")
 		}
 	})
+}
+
+func TestNoveltyLinkLifecycle(t *testing.T) {
+	for _, change := range []string{"clear", "replace", "forget queued", "forget cached", "rejected"} {
+		t.Run(change, func(t *testing.T) {
+			publisher := &v2test.Publisher{Store: v2test.New(t)}
+			eng, store, cleanup := testEnvWithBackend(t, publisher)
+			defer cleanup()
+			const vault = "kiln"
+			ctx := t.Context()
+			write := func(hours string) storage.ULID {
+				t.Helper()
+				w, err := eng.Write(ctx, writeReq(vault, "kiln log", "Bisque firing reached cone six after "+hours+" hours in the small kiln."))
+				require.NoError(t, err)
+				id, err := storage.ParseULID(w.ID)
+				require.NoError(t, err)
+				return id
+			}
+			release := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			if change != "forget cached" {
+				eng.noveltyJobHook = func() { <-release }
+			}
+			first := write("nine")
+			if change == "forget cached" {
+				eng.WaitWriteTimeIdle()
+				eng.noveltyJobHook = func() { <-release }
+			}
+			second := write("ten")
+			require.NotEqual(t, first, second)
+			ws := store.ResolveVaultPrefix(vault)
+			switch change {
+			case "clear":
+				require.NoError(t, eng.ClearVault(ctx, vault))
+			case "replace":
+				require.NoError(t, eng.DeleteVault(ctx, vault))
+				require.NoError(t, eng.RegisterVaultName(vault))
+			case "rejected":
+				publisher.BeforeSubmit = func() error {
+					publisher.BeforeSubmit = nil
+					return v2.ErrOverloaded
+				}
+			case "forget queued", "forget cached":
+				_, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: first.String(), Hard: true})
+				require.NoError(t, err)
+			}
+			resume()
+			eng.WaitWriteTimeIdle()
+			require.Nil(t, publisher.BeforeSubmit)
+			eng.flushCoherence()
+			data, found, err := store.ReadCoherence(ws)
+			require.NoError(t, err)
+			target := second
+			switch change {
+			case "clear", "replace":
+				assert.False(t, found, "retired counters %v", data)
+				target = write("eleven")
+			default:
+				require.True(t, found)
+				assert.Zero(t, data[3])
+				if change == "rejected" {
+					return
+				}
+			}
+			source := write("nine")
+			eng.WaitWriteTimeIdle()
+			edges, err := store.GetReverseAssociations(ctx, ws, target, 0)
+			require.NoError(t, err)
+			require.Len(t, edges, 1)
+			require.Equal(t, storage.RelRefines, edges[0].RelType)
+			require.Equal(t, source, edges[0].TargetID)
+			eng.Stop()
+			data, found, err = store.ReadCoherence(ws)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, int64(1), data[3])
+		})
+	}
 }

@@ -990,9 +990,15 @@ func TestInlineSupersedes_BackgroundOnlyVaultRefusesRatherThanDrops(t *testing.T
 	old := write(glazeOld)
 	req := supersedingReq(viaRelationships, glazeConcept, glazeNew, old)
 	req.Vault = vault
-	_, err := eng.Write(ctx, req)
-	if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "background_only") {
-		t.Fatalf("err = %v, want ErrInvalidRequest naming background_only — the declaration must not be silently dropped", err)
+	for _, tc := range []struct{ relation, key string }{
+		{"supersedes", ""}, {" SUPERSEDES ", ""}, {"supersedes", "glaze-handbook"},
+	} {
+		req.Relationships[0].Relation = tc.relation
+		req.UpsertMode, req.IdempotentID = tc.key != "", tc.key
+		_, err := eng.Write(ctx, req)
+		if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "background_only") {
+			t.Errorf("relation %q key %q: err = %v, want ErrInvalidRequest naming background_only", tc.relation, tc.key, err)
+		}
 	}
 	if e, succ := state(old); !e.ValidUntil.IsZero() || len(succ) != 0 {
 		t.Errorf("a refused write changed the target (valid_until=%v successors=%v)", e.ValidUntil, succ)
@@ -1222,14 +1228,7 @@ func TestInlineSupersedes_AppendBatchUpsertItemIsRefused(t *testing.T) {
 	}
 }
 
-// TestInlineSupersedes_ExistingMemoryPathsAreUnchangedInThisIncrement pins the
-// boundary of this increment. COG-38 here covers a write that CREATES a memory.
-// A write that resolves to a memory that already exists — identical content, or
-// an upsert_mode key — does exactly what it did before, so that this increment
-// cannot make a retried write or a re-synced document fail on its own earlier
-// success. The next increment gives those paths their own rule and replaces
-// this test. GREEN before and after this increment, by design.
-func TestInlineSupersedes_ExistingMemoryPathsAreUnchangedInThisIncrement(t *testing.T) {
+func TestInlineSupersedes_DedupAndUpsertResync(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
 
@@ -1242,11 +1241,9 @@ func TestInlineSupersedes_ExistingMemoryPathsAreUnchangedInThisIncrement(t *test
 		t.Fatalf("dedup hit: resp=%+v err=%v, want %s duplicate_content", resp, err, existing)
 	}
 	if eng := h.engram(old); !eng.ValidUntil.IsZero() || len(h.successors(old)) != 0 {
-		t.Errorf("dedup hit applied the declaration (valid_until=%v successors=%v); that belongs to the next increment", eng.ValidUntil, h.successors(old))
+		t.Errorf("dedup hit applied the declaration (valid_until=%v successors=%v)", eng.ValidUntil, h.successors(old))
 	}
 
-	// upsert_mode create: the edge is written inline with the engram — no
-	// guard, no stamp.
 	replaced := h.write(wheelConcept, wheelOld)
 	sync := func(content string) (*mbp.WriteResponse, error) {
 		req := supersedingReq(viaRelationships, wheelConcept, content, replaced)
@@ -1261,7 +1258,7 @@ func TestInlineSupersedes_ExistingMemoryPathsAreUnchangedInThisIncrement(t *test
 		t.Errorf("upsert create: successors = %v, want the inline edge from %s", got, v1.ID)
 	}
 	if eng := h.engram(replaced); !eng.ValidUntil.IsZero() {
-		t.Errorf("upsert create stamped its target (valid_until=%v); that belongs to the next increment", eng.ValidUntil)
+		t.Errorf("upsert create stamped its target (valid_until=%v)", eng.ValidUntil)
 	}
 	// upsert_mode hits — unchanged and changed content — are not refused.
 	if v2, err := sync(wheelNew); err != nil || v2.Hint != "upsert-identical" {
@@ -1279,6 +1276,9 @@ func TestInlineSupersedes_ExistingMemoryPathsAreUnchangedInThisIncrement(t *test
 	h.evolve(v4.ID, wheelConcept, "Wheel head runout is checked weekly, by whoever opens the studio.")
 	if v5, err := sync("Wheel head runout is checked weekly."); err != nil || v5.Hint != "upsert-created" {
 		t.Errorf("upsert re-sync after an external evolve: resp=%+v err=%v, want upsert-created", v5, err)
+	}
+	if got := h.successors(replaced); len(got) != 1 || got[0] != v1.ID || !h.engram(replaced).ValidUntil.IsZero() {
+		t.Errorf("re-sync redeclared the original supersession: %v", got)
 	}
 }
 
@@ -1321,8 +1321,13 @@ func TestInlineSupersedes_DifferentWeightsAcrossFieldsRefuseEntireWrite(t *testi
 	b := h.write(wheelConcept, wheelOld)
 	req := supersedingReq(viaAssociations, glazeConcept, glazeNew, a, b)
 	req.Relationships = []mbp.InlineRelationship{{TargetID: b, Relation: "supersedes", Weight: 0.5}}
-	if resp, err := h.eng.Write(h.ctx, req); resp != nil || !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), b) {
-		t.Fatalf("conflicting weights on %s: got response=%v, err=%v", b, resp, err)
+	for _, keyed := range []bool{false, true} {
+		if keyed {
+			req.UpsertMode, req.IdempotentID = true, "studio-handbook"
+		}
+		if resp, err := h.eng.Write(h.ctx, req); resp != nil || !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), b) {
+			t.Fatalf("keyed=%t: conflicting weights on %s: got response=%v, err=%v", keyed, b, resp, err)
+		}
 	}
 	if n := h.countEngrams(); n != 2 {
 		t.Fatalf("stored %d memories, want the original two", n)

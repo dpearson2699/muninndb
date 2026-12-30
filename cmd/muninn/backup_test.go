@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/backup"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/storage"
@@ -94,13 +95,13 @@ func TestVerifyCheckpoint_Valid(t *testing.T) {
 	}
 	db.Close()
 
-	if err := verifyCheckpoint(dir); err != nil {
+	if err := backup.VerifyCheckpoint(dir); err != nil {
 		t.Fatalf("expected valid checkpoint, got error: %v", err)
 	}
 }
 
 func TestVerifyCheckpoint_InvalidDir(t *testing.T) {
-	err := verifyCheckpoint(filepath.Join(t.TempDir(), "nonexistent"))
+	err := backup.VerifyCheckpoint(filepath.Join(t.TempDir(), "nonexistent"))
 	if err == nil {
 		t.Fatal("expected error for nonexistent checkpoint dir")
 	}

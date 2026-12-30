@@ -369,10 +369,20 @@ func (s *Store) updateWeights(ctx context.Context, updates []storage.AssocWeight
 
 func (s *Store) DecayAssocWeights(ctx context.Context, ws [8]byte, halfLife time.Duration, minWeight float32, threshold float64) (int, error) {
 	params := v2.AssocDecay{HalfLife: halfLife, MinWeight: minWeight, ArchiveThreshold: threshold}
+	var stamp v2.Stamp
 	removed := 0
 	for {
 		p, err := v2.PrepareDecayAssocWeights(params)
-		r, err := submit[v2.AssocDecayResult](s, ctx, ws, p, err)
+		if err != nil {
+			return removed, err
+		}
+		if params.After == (v2.AssociationKey{}) {
+			stamp, err = s.cleanupStamp(ctx, ws)
+			if err != nil {
+				return 0, emptyVaultError(err)
+			}
+		}
+		r, err := submitCleanup[v2.AssocDecayResult](s, ctx, stamp, p)
 		if err != nil {
 			return removed, err
 		}
@@ -395,7 +405,7 @@ func (s *Store) ArchiveBloomMayContain(src [16]byte) bool {
 		if err != nil {
 			return true
 		}
-		found, err := v2.HasArchivedEdges(v, src)
+		found, err := v.Relations().HasArchivedEdges(src)
 		v.Close()
 		if err != nil || found {
 			return true
@@ -410,7 +420,7 @@ func (s *Store) RestoreArchivedEdges(ctx context.Context, ws [8]byte, src [16]by
 		return nil, emptyVaultError(err)
 	}
 	stamp := v.Stamp()
-	found, err := v2.HasArchivedEdges(v, src)
+	found, err := v.Relations().HasArchivedEdges(src)
 	v.Close()
 	if err != nil || !found {
 		return nil, err

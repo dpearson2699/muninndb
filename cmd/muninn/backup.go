@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/backup"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -99,7 +98,7 @@ func runBackup(args []string) {
 	start := time.Now()
 	slog.Info("starting backup", "data_dir", dataDir, "output", outputDir)
 
-	if err := os.MkdirAll(outputDir, 0700); err != nil {
+	if err := backup.CreateOutputDir(outputDir); err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to create output directory: %v\n", err)
 		osExit(1)
 		return
@@ -127,7 +126,7 @@ func runBackup(args []string) {
 	slog.Info("pebble checkpoint complete", "dir", checkpointDir)
 
 	// 1b. Verify the checkpoint is actually openable before proceeding.
-	if err := verifyCheckpoint(checkpointDir); err != nil {
+	if err := backup.VerifyCheckpoint(checkpointDir); err != nil {
 		os.RemoveAll(outputDir)
 		fmt.Fprintf(os.Stderr, "error: backup verification failed: %v\n", err)
 		osExit(1)
@@ -214,32 +213,6 @@ func dirSizeBytes(dir string) int64 {
 		return nil
 	})
 	return total
-}
-
-// verifyCheckpoint opens a Pebble checkpoint in read-only mode and scans a
-// few keys to confirm the data is not corrupted. Returns nil on success.
-func verifyCheckpoint(checkpointDir string) error {
-	verifyDB, err := pebble.Open(checkpointDir, &pebble.Options{ReadOnly: true})
-	if err != nil {
-		return fmt.Errorf("open checkpoint: %w", err)
-	}
-	defer verifyDB.Close()
-
-	iter, err := verifyDB.NewIter(nil)
-	if err != nil {
-		return fmt.Errorf("create iterator: %w", err)
-	}
-	defer iter.Close()
-
-	const maxScan = 10
-	n := 0
-	for iter.First(); iter.Valid() && n < maxScan; iter.Next() {
-		n++
-	}
-	if err := iter.Error(); err != nil {
-		return fmt.Errorf("scan keys: %w", err)
-	}
-	return nil
 }
 
 func formatBytes(b int64) string {

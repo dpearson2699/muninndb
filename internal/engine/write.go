@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/engine/autoassoc"
+	"github.com/scrypster/muninndb/internal/engine/coherence"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -27,8 +29,17 @@ type preparedWrite struct {
 }
 
 type contentKey struct {
-	ws   [8]byte
-	hash [32]byte
+	ws                    [8]byte
+	hash                  [32]byte
+	validFrom, validUntil time.Time
+}
+
+func writeContentKey(ws [8]byte, eng *storage.Engram) contentKey {
+	return contentKey{ws, storage.ContentHash(eng.Content), eng.ValidFrom.UTC(), eng.ValidUntil.UTC()}
+}
+
+func (k contentKey) match(content string) storage.ContentMatch {
+	return storage.ContentMatch{Content: content, ValidFrom: k.validFrom, ValidUntil: k.validUntil}
 }
 
 func (e *Engine) replayOperation(ctx context.Context, id string) (*mbp.WriteResponse, error) {
@@ -58,9 +69,17 @@ func (e *Engine) callerVector(vector []float32) bool {
 }
 
 func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteRequest, now time.Time) (preparedWrite, error) {
-	trust, err := resolveTrust(ctx, req.Trust)
+	eng, err := newWriteEngram(ctx, req)
 	if err != nil {
 		return preparedWrite{}, err
+	}
+	return e.prepareNewWrite(ctx, ws, req, eng, now)
+}
+
+func newWriteEngram(ctx context.Context, req *mbp.WriteRequest) (*storage.Engram, error) {
+	trust, err := resolveTrust(ctx, req.Trust)
+	if err != nil {
+		return nil, err
 	}
 	eng := &storage.Engram{
 		DedupMode:  dedupMode(req.UpsertMode),
@@ -76,14 +95,17 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	}
 	if req.CreatedAt != nil {
 		if err := validateCreatedAt(*req.CreatedAt); err != nil {
-			return preparedWrite{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 		eng.CreatedAt = *req.CreatedAt
 	}
 	if err := applyValidity(eng, req.ValidFrom, req.ValidUntil); err != nil {
-		return preparedWrite{}, err
+		return nil, err
 	}
+	return eng, nil
+}
 
+func (e *Engine) prepareNewWrite(ctx context.Context, ws [8]byte, req *mbp.WriteRequest, eng *storage.Engram, now time.Time) (preparedWrite, error) {
 	vault := req.Vault
 	if vault == "" {
 		vault = "default"
@@ -96,9 +118,9 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 		p.entities = req.Entities
 		p.relationships = req.EntityRelationships
 		links = req.Relationships
-	} else if !req.UpsertMode {
+	} else {
 		for _, link := range req.Relationships {
-			if link.Relation == storage.RelSupersedes.Name() {
+			if inlineRelation(link.Relation) == storage.RelSupersedes {
 				return preparedWrite{}, fmt.Errorf("%w: write refused, nothing was stored: vault %q has inline_enrichment=background_only and would ignore the supersedes relationship to %s. Use a supersedes link or evolve the old memory", ErrInvalidRequest, vault, link.TargetID)
 			}
 		}
@@ -106,6 +128,7 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	callerProvided := eng.Summary != "" || eng.TypeLabel != "" ||
 		len(p.entities) != 0 || len(p.relationships) != 0 || len(links) != 0
 	p.skipEnrichment = mode == "disabled" || (mode == "caller_only" && callerProvided)
+	var err error
 	eng.Associations, err = parseWriteAssociations(req.Associations, links, now)
 	if err != nil {
 		return preparedWrite{}, err
@@ -117,6 +140,11 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 	eng.Embedding = slices.Clone(req.Embedding)
 	eng.CallerVector = e.callerVector(eng.Embedding)
 	return p, nil
+}
+
+func inlineRelation(name string) storage.RelType {
+	relation, _ := storage.LookupRelType(strings.ToLower(strings.TrimSpace(name)))
+	return relation
 }
 
 func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRelationship, now time.Time) ([]storage.Association, error) {
@@ -137,17 +165,17 @@ func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRe
 		if err != nil {
 			return nil, fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, link.TargetID, err)
 		}
-		relType, _ := storage.LookupRelType(strings.ToLower(strings.TrimSpace(link.Relation)))
 		edges = append(edges, storage.Association{
-			TargetID: target, RelType: relType,
+			TargetID: target, RelType: inlineRelation(link.Relation),
 			Weight: link.Weight, Confidence: 1, CreatedAt: now,
 		})
 	}
 	return edges, nil
 }
 
-func (e *Engine) reinforceDuplicate(ctx context.Context, ws [8]byte, eng *storage.Engram) *mbp.WriteResponse {
-	if e.shouldDedupReinforce(eng.ID) {
+func (e *Engine) reinforceDuplicate(ctx context.Context, ws [8]byte, vault string, eng *storage.Engram, now time.Time) *mbp.WriteResponse {
+	key := dedupReinforceKey{incarnation: e.store.VaultIncarnation(cmp.Or(vault, "default")), id: eng.ID}
+	if e.shouldDedupReinforce(key, now) {
 		_ = e.store.TouchAccess(ctx, ws, eng.ID)
 	}
 	return &mbp.WriteResponse{ID: eng.ID.String(), CreatedAt: eng.CreatedAt.UnixNano(), Hint: "duplicate_content"}
@@ -240,10 +268,9 @@ func (e *Engine) finishWrite(ctx context.Context, p *preparedWrite) {
 	}
 	eng := p.eng
 	e.submitContradictions(p.ws, eng)
-	if e.coherence != nil {
-		e.coherence.GetOrCreate(p.vault).RecordWrite(eng.Confidence)
-	}
-	e.enqueueNovelty(p)
+	counters := e.coherence.GetOrCreate(p.vault)
+	counters.RecordWrite(eng.Confidence)
+	e.enqueueNovelty(p, counters)
 	e.enqueueAssociations(p.ws, eng)
 	if e.triggers != nil {
 		e.triggers.NotifyWrite(wsVaultID(p.ws), eng, true)
@@ -285,12 +312,12 @@ func (e *Engine) submitContradictions(ws [8]byte, eng *storage.Engram) {
 	})
 }
 
-func (e *Engine) enqueueNovelty(p *preparedWrite) {
+func (e *Engine) enqueueNovelty(p *preparedWrite, counters *coherence.VaultCounters) {
 	if e.noveltyDet == nil {
 		return
 	}
 	job := noveltyJob{
-		wsPrefix: p.ws, id: p.eng.ID, vaultID: wsVaultID(p.ws),
+		wsPrefix: p.ws, id: p.eng.ID, counters: counters,
 		concept: p.eng.Concept, content: p.eng.Content, vaultName: p.vault,
 	}
 	e.noveltyPending.Add(1)

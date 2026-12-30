@@ -3,6 +3,7 @@ package upgrade
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -373,4 +374,115 @@ func TestProductionTrialAfterWrite(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatal(results)
 	}
+}
+
+func TestImportedContentValidity(t *testing.T) {
+	dir := t.TempDir()
+	until := stamp.Add(time.Hour)
+	omitted, explicit, edited := memoryID{40}, memoryID{41}, memoryID{42}
+	toEdit := memoryID{43}
+	ids := []memoryID{omitted, explicit, edited, toEdit}
+	seed(t, dir, Version{2, 7}, func(b *pebble.Batch) {
+		must(t, b.Delete([]byte("\x2f\x02repl_halt"), nil))
+		must(t, b.Delete(keys.VaultMetaKey(ws), nil))
+		must(t, b.Set(append([]byte{v1.VaultConfig}, "alpha"...), encoded(t, auth.VaultConfig{Name: "alpha"}), nil))
+		for _, key := range ids {
+			e := erf.Engram{
+				ID: key, State: uint8(codec.StateActive), Concept: "fruit",
+				Content: fmt.Sprint(key[0]), CreatedAt: stamp, ValidUntil: until,
+			}
+			if key == explicit {
+				e.ValidFrom = stamp
+			}
+			raw, err := erf.EncodeV2(&e)
+			must(t, err)
+			must(t, b.Set(keys.EngramKey(ws, key), raw, nil))
+			must(t, b.Set(keys.ContentHashKey(ws, sha256.Sum256([]byte(e.Content))), key[:], nil))
+		}
+	})
+	target := &productionTarget{}
+	session, err := EnsureV2(dir, Options{Target: target, AppliedAt: stamp})
+	must(t, err)
+	scope := target.vaults[ws].scope
+	for _, key := range ids {
+		k := prefix.HeaderV2Key(scope, key)
+		raw, err := get(session.DB, k)
+		must(t, err)
+		h, err := codec.DecodeHeaderV2(raw)
+		must(t, err)
+		start, ok := h.EffectiveValidFromNs()
+		if !ok || start != stamp.UnixNano() || h.HasValidFrom() != (key == explicit) || !h.HasValidUntil() || h.ValidUntilNs != until.UnixNano() {
+			t.Errorf("fresh import %d: start %d, explicit %t, end %d", key[0], start, h.HasValidFrom(), h.ValidUntilNs)
+		}
+		h.SetValidFrom(h.CreatedAtNs)
+		raw, err = codec.EncodeHeaderV2(h)
+		must(t, err)
+		must(t, session.DB.Set(k, raw, nil))
+	}
+	body, err := codec.EncodeBodyV2([]byte("changed"), true)
+	must(t, err)
+	must(t, session.DB.Set(prefix.BodyV2Key(scope, edited), body, nil))
+	must(t, session.Close())
+
+	clock := policy.NewManualClock(stamp.UnixNano())
+	session, err = EnsureV2(dir, Options{Target: NewTarget(), AppliedAt: stamp})
+	must(t, err)
+	opts, err := session.StorageOptions(clock)
+	must(t, err)
+	db, err := storage.Open(opts)
+	must(t, err)
+	grant, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeAdmin, DatasetID: db.DatasetID(), VaultID: scope.VaultID, Incarnation: scope.IncarnationID, OpClass: policy.OpAdmin})
+	must(t, err)
+	rename, err := storage.PrepareRenameVault("alpha", "renamed")
+	must(t, err)
+	_, err = db.Submit(t.Context(), grant, rename)
+	must(t, err)
+	mutate, err := policy.IssueGrant(policy.GrantSpec{Mode: policy.ModeFull, Principal: "writer", DatasetID: db.DatasetID(), VaultID: scope.VaultID, Incarnation: scope.IncarnationID, OpClass: policy.OpMutate})
+	must(t, err)
+	edit, err := storage.PrepareEditInput(toEdit, 1, "fruit", "pear")
+	must(t, err)
+	_, err = db.Submit(t.Context(), mutate, edit)
+	must(t, err)
+	check := func(view storage.View, retained bool) {
+		t.Helper()
+		defer view.Close()
+		for _, key := range ids {
+			h, content, found, err := view.Memories().Get(key)
+			must(t, err)
+			if !found || !h.HasValidUntil() || h.ValidUntilNs != until.UnixNano() {
+				t.Fatal("historical header changed", h)
+			}
+			if key == toEdit {
+				if content != "pear" || h.HasValidFrom() {
+					t.Fatal("edit lost the omitted start", h)
+				}
+			} else if !h.HasValidFrom() || h.ValidFromNs != stamp.UnixNano() {
+				t.Fatal("historical start changed", h)
+			}
+			from, present, err := view.Memories().ContentValidFrom(h, content)
+			must(t, err)
+			wantExplicit := key != toEdit && (key != omitted || !retained)
+			if present != wantExplicit || present && from != stamp.UnixNano() {
+				t.Errorf("historical import %d, retained %t: start %d, explicit %t", key[0], retained, from, present)
+			}
+		}
+	}
+	view, err := db.Pin(t.Context(), grant)
+	must(t, err)
+	check(view, true)
+	must(t, db.Close())
+	must(t, session.Close())
+	readOnly, err := OpenReadOnly(dir, clock)
+	must(t, err)
+	view, err = readOnly.Pin(t.Context(), grant)
+	must(t, err)
+	must(t, readOnly.Close())
+	check(view, true)
+	must(t, os.Rename(filepath.Join(dir, legacy), filepath.Join(dir, "detached")))
+	readOnly, err = OpenReadOnly(dir, clock)
+	must(t, err)
+	defer readOnly.Close()
+	view, err = readOnly.Pin(t.Context(), grant)
+	must(t, err)
+	check(view, false)
 }

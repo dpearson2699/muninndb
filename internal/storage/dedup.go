@@ -1,8 +1,8 @@
 package storage
 
 type DuplicateCluster struct {
-	Survivor   ULID
-	Duplicates []ULID
+	Survivor   *Engram
+	Duplicates []*Engram
 }
 
 type DuplicateMerge struct {

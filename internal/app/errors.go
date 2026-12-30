@@ -108,6 +108,17 @@ func Conflict(msg string, cause error) *Error {
 	return &Error{Code: CodeConflict, Message: msg, Cause: cause}
 }
 
+func ConsolidationConflict(err error) *Error {
+	switch {
+	case errors.Is(err, storage.ErrAssocRelTypeCollision):
+		return Conflict(err.Error(), err)
+	case errors.Is(err, storage.ErrConflict):
+		return Conflict("A source changed during consolidation. Reload the sources and retry.", err)
+	default:
+		return nil
+	}
+}
+
 func Overloaded(msg string, retryAfter time.Duration, cause error) *Error {
 	return &Error{Code: CodeOverloaded, Message: msg, RetryAfter: retryAfter, Cause: cause}
 }

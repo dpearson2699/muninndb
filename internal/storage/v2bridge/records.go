@@ -220,50 +220,194 @@ func (s *Store) GetUpsertKey(ctx context.Context, ws [8]byte, hash [32]byte) (id
 		return id{}, emptyVaultError(err)
 	}
 	defer v.Close()
-	return v2.LookupUpsertKey(v, hash)
+	return v.LookupUpsertKey(hash)
 }
 
-func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, content string, now time.Time) (*storage.Engram, error) {
-	if storage.ContentHash(content) != hash {
-		return nil, nil
+func (s *Store) IsCurrentHead(ctx context.Context, ws [8]byte, key id) (bool, error) {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return false, emptyVaultError(err)
 	}
-	rows, err := s.FindDuplicates(ctx, ws, []string{content}, now)
-	return rows[content], err
+	defer v.Close()
+	return v2.IsCurrentHead(v, key)
 }
-func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, contents []string, now time.Time) (map[string]*storage.Engram, error) {
-	pending := make(map[string]bool, len(contents))
-	for _, content := range contents {
-		pending[content] = true
+
+func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, match storage.ContentMatch, now time.Time) (*storage.Engram, error) {
+	rows, err := s.FindDuplicates(ctx, ws, []storage.ContentMatch{match}, now)
+	return rows[match], err
+}
+
+func matchKey(content string, from, until time.Time) [32]byte {
+	var start, end int64
+	if !from.IsZero() {
+		start = from.UnixNano()
 	}
-	found := make(map[string]*storage.Engram)
+	if !until.IsZero() {
+		end = until.UnixNano()
+	}
+	return v2.PublicContentKey(content, start, !from.IsZero(), end, !until.IsZero())
+}
+
+func contentKey(e *storage.Engram, implicitStart bool) [32]byte {
+	from := e.ValidFrom
+	if implicitStart {
+		from = time.Time{}
+	}
+	return matchKey(e.Content, from, e.ValidUntil)
+}
+
+func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storage.ContentMatch, now time.Time) (map[storage.ContentMatch]*storage.Engram, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
-	err = v.Memories().ScanBodies(func(k [16]byte, body string) (bool, error) {
+	keys := make(map[storage.ContentMatch][32]byte, len(matches))
+	wanted := make(map[[32]byte]string, len(matches))
+	for _, match := range matches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := matchKey(match.Content, match.ValidFrom, match.ValidUntil)
+		keys[match] = key
+		wanted[key] = match.Content
+	}
+	owners, err := contentOwners(ctx, v, now.UnixNano(), wanted, nil)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[storage.ContentMatch]*storage.Engram, len(owners.byKey))
+	for match, key := range keys {
+		if owner, ok := owners.byKey[key]; ok {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			found[match], err = readEngram(v, owner)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return found, nil
+}
+
+type contentSelection struct {
+	byKey     map[[32]byte]id
+	released  map[id][2][32]byte
+	unindexed map[[32]byte]id
+}
+
+type mergeDestination struct {
+	superseded map[id]bool
+	copied     map[id]uint64
+}
+
+func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string, dest *mergeDestination) (contentSelection, error) {
+	memories := v.Memories()
+	owners := contentSelection{byKey: make(map[[32]byte]id, len(wanted))}
+	var superseded map[id]bool
+	if dest != nil {
+		superseded = dest.superseded
+		owners.released = make(map[id][2][32]byte)
+		owners.unindexed = make(map[[32]byte]id)
+	}
+	bodies := make(map[string]bool)
+	for key, body := range wanted {
+		if err := ctx.Err(); err != nil {
+			return contentSelection{}, err
+		}
+		owner, err := memories.PublicContentOwner(key, nowNs)
+		if err != nil {
+			return contentSelection{}, err
+		}
+		if owner == (id{}) {
+			bodies[body] = true
+		} else {
+			owners.byKey[key] = owner
+		}
+	}
+	if wanted != nil && len(bodies) == 0 {
+		return owners, nil
+	}
+	fallback := make(map[[32]byte]id)
+	err := memories.ScanBodies(func(k [16]byte, body string) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if !pending[body] {
+		if wanted != nil && !bodies[body] {
 			return false, nil
 		}
-		h, ok, err := v.Memories().GetHeader(k)
+		h, ok, err := memories.GetHeader(k)
+		if err != nil || !ok || !v2.EligibleContentOwner(h, nowNs) {
+			return false, err
+		}
+		from, hasFrom, err := memories.ContentValidFrom(h, body)
 		if err != nil {
 			return false, err
 		}
-		if !ok || h.Ownership != codec.OwnershipContent || h.State == codec.StateSoftDeleted || meta(h).IsExpired(now) {
-			return false, nil
+		key := v2.PublicContentKey(body, from, hasFrom, h.ValidUntilNs, h.HasValidUntil())
+		if wanted != nil {
+			if _, requested := wanted[key]; !requested || owners.byKey[key] != (id{}) {
+				return false, nil
+			}
 		}
-		e, err := readEngram(v, k)
+		current, err := v2.IsCurrentHead(v, k)
+		if err != nil || !current {
+			return false, err
+		}
+		if dest != nil {
+			if superseded[k] {
+				owners.released[k] = [2][32]byte{key, v2.NativeContentKey(h.Concept, key)}
+				return false, nil
+			}
+			if _, copied := dest.copied[k]; copied {
+				return false, nil
+			}
+		}
+		slot, err := memories.ContentWindowOwner(h, from, hasFrom, nowNs)
 		if err != nil {
 			return false, err
 		}
-		found[body] = e
-		delete(pending, body)
-		return len(pending) == 0, nil
+		available := slot == (id{}) || superseded[slot]
+		if wanted == nil {
+			nativeKey := v2.NativeContentKey(h.Concept, key)
+			if h.HasOwnerHash && h.OwnerHash == v2.NativeContentHash(h.Concept, body) {
+				if slot == k || available && owners.byKey[nativeKey] == (id{}) {
+					owners.byKey[nativeKey] = k
+					if dest != nil && slot == (id{}) {
+						owners.unindexed[nativeKey] = k
+					}
+				}
+			} else if dest == nil && slot == k {
+				fallback[nativeKey] = k
+			}
+			if _, selected := owners.byKey[key]; selected {
+				return false, nil
+			}
+			owner, err := memories.PublicContentOwner(key, nowNs)
+			if err != nil {
+				return false, err
+			}
+			if owner != (id{}) && !superseded[owner] {
+				owners.byKey[key] = owner
+				return false, nil
+			}
+		}
+		if slot == k || available {
+			owners.byKey[key] = k
+			return wanted != nil && len(owners.byKey) == len(wanted), nil
+		}
+		if _, found := fallback[key]; !found {
+			fallback[key] = k
+		}
+		return false, nil
 	})
-	return found, err
+	for key, k := range fallback {
+		if _, ok := owners.byKey[key]; !ok {
+			owners.byKey[key] = k
+		}
+	}
+	return owners, err
 }
 
 func (s *Store) CheckIdempotency(ctx context.Context, op string) (*storage.IdempotencyReceipt, error) {
@@ -277,7 +421,7 @@ func (s *Store) CheckIdempotency(ctx context.Context, op string) (*storage.Idemp
 		if err != nil {
 			return nil, err
 		}
-		rec, ok, err := v2.LookupReceipt(v, op)
+		rec, ok, err := v.LookupReceipt(op)
 		v.Close()
 		if err != nil {
 			return nil, err

@@ -139,7 +139,12 @@ func observeArchiveDimension(width *int, p byte, value []byte) error {
 	return nil
 }
 
-func EncodeArchiveEngram(e *Engram) ([]byte, error) { return encodeRecordV2(e) }
+func EncodeArchiveEngram(e *Engram, implicitStart bool) ([]byte, error) {
+	record := erfRecord(e)
+	record.ImplicitStart = implicitStart
+	return erf.EncodeV2(&record)
+}
+
 func EncodeArchiveAssociation(a Association) [30]byte {
 	base := encodeAssocValue(a.RelType, a.Confidence, a.CreatedAt, a.LastActivated, a.PeakWeight, a.CoActivationCount)
 	var raw [30]byte

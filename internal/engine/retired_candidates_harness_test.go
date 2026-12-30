@@ -32,6 +32,7 @@ const rcDim = 64
 type rcEnv struct {
 	t     testing.TB
 	eng   *Engine
+	db    *v2.Store
 	store *v2bridge.Store
 
 	reg  *hnswpkg.Registry
@@ -72,7 +73,7 @@ func openRCEnvCache(t testing.TB, fs vfs.FS, wrapHNSW func(activation.HNSWIndex)
 		Embedder: embedder, HNSWRegistry: reg,
 		ContradictWorker: (*cognitive.Worker[cognitive.ContradictItem])(nil),
 	})
-	env := &rcEnv{t: t, eng: eng, store: store, reg: reg, ctx: context.Background(), ws: store.ResolveVaultPrefix("default")}
+	env := &rcEnv{t: t, eng: eng, db: db, store: store, reg: reg, ctx: context.Background(), ws: store.ResolveVaultPrefix("default")}
 	stopped := false
 	env.stop = func() {
 		if stopped {

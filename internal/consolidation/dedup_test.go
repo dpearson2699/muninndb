@@ -2,7 +2,6 @@ package consolidation
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -102,12 +101,9 @@ func TestDedup_AccessCountAbsorbsArchivedDuplicates(t *testing.T) {
 		Concept: "rep", Content: "rep content", Confidence: 0.9, Relevance: 0.9,
 		Stability: 30, Embedding: embed, AccessCount: 5,
 	})
-	// True duplicates: identical content, number-free concepts. (Distinct numbers
-	// in the content would be treated as load-bearing by the pattern-separation
-	// guard and correctly refuse the merge — see dedup_separation.go.)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: fmt.Sprintf("dup-%c", 'a'+i), Content: "rep content",
+			Concept: "rep", Content: "rep content",
 			Confidence: 0.5, Relevance: 0.5,
 			Stability: 30, Embedding: embed, AccessCount: 0,
 		})
@@ -733,7 +729,7 @@ func TestDedup_Determinism(t *testing.T) {
 	ctx := context.Background()
 
 	// Run dedup on two independent stores seeded with the same data.
-	runDedup := func(label string) (clusters, merged int, archivedIDs []storage.ULID) {
+	runDedup := func(label string) (clusters, merged int) {
 		store, db, cleanup := testStoreWithDB(t)
 		defer cleanup()
 		vault := "dedup_det_" + label
@@ -746,25 +742,23 @@ func TestDedup_Determinism(t *testing.T) {
 		// pattern-separation guard doesn't treat them as distinct facts). The
 		// confidence gap drives deterministic survivor election.
 		a1 := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "alpha-hi", Content: "content alpha", Confidence: 0.9, Relevance: 0.9,
+			Concept: "alpha", Content: "content alpha", Confidence: 0.9, Relevance: 0.9,
 			Stability: 30, Embedding: embed1, Tags: []string{"alpha"},
 		})
 		a2 := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "alpha-lo", Content: "content alpha", Confidence: 0.4, Relevance: 0.4,
+			Concept: "alpha", Content: "content alpha", Confidence: 0.4, Relevance: 0.4,
 			Stability: 30, Embedding: embed1, Tags: []string{"beta"},
 		})
 
 		// Cluster B: 2 true duplicates
 		b1 := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "beta-hi", Content: "content beta", Confidence: 0.8, Relevance: 0.8,
+			Concept: "beta", Content: "content beta", Confidence: 0.8, Relevance: 0.8,
 			Stability: 30, Embedding: embed2, Tags: []string{"gamma"},
 		})
 		b2 := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "beta-lo", Content: "content beta", Confidence: 0.2, Relevance: 0.2,
+			Concept: "beta", Content: "content beta", Confidence: 0.2, Relevance: 0.2,
 			Stability: 30, Embedding: embed2, Tags: []string{"delta"},
 		})
-		_ = a1
-		_ = b1
 
 		mock := &mockEngineInterface{store: store}
 		w := &Worker{Engine: mock, MaxDedup: 100, MaxTransitive: 100}
@@ -773,21 +767,23 @@ func TestDedup_Determinism(t *testing.T) {
 			t.Fatalf("[%s] runPhase2Dedup: %v", label, err)
 		}
 
-		// Collect archived IDs
-		for _, id := range []storage.ULID{a2, b2} {
+		for id, want := range map[storage.ULID]storage.LifecycleState{
+			a1: storage.StateActive, a2: storage.StateArchived,
+			b1: storage.StateActive, b2: storage.StateArchived,
+		} {
 			eng, err := store.GetEngram(ctx, wsPrefix, id)
 			if err != nil {
 				t.Fatalf("[%s] GetEngram %v: %v", label, id, err)
 			}
-			if eng.State == storage.StateArchived {
-				archivedIDs = append(archivedIDs, id)
+			if eng.State != want {
+				t.Errorf("[%s] %s is %v, want %v", label, id, eng.State, want)
 			}
 		}
-		return report.DedupClusters, report.MergedEngrams, archivedIDs
+		return report.DedupClusters, report.MergedEngrams
 	}
 
-	clusters1, merged1, _ := runDedup("run1")
-	clusters2, merged2, _ := runDedup("run2")
+	clusters1, merged1 := runDedup("run1")
+	clusters2, merged2 := runDedup("run2")
 
 	if clusters1 != clusters2 {
 		t.Errorf("non-deterministic cluster count: run1=%d run2=%d", clusters1, clusters2)
