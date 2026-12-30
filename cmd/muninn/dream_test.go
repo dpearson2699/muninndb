@@ -114,6 +114,38 @@ func TestDreamScopedPreviewLeavesDatabaseUnchanged(t *testing.T) {
 	}
 }
 
+func TestDreamPreviewBackupAndReadOnlyLocks(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	db, err := muninn.Open(dir)
+	require.NoError(t, err)
+	_, err = db.Remember(t.Context(), "chosen", "orchard", "The orchard opens in May.")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	preview := func(t *testing.T, path string) {
+		t.Helper()
+		before := dreamFiles(t, path)
+		stdout, stderr, code := dreamCLI(t, "--data-dir", path, "--scope", "chosen", "--dry-run")
+		require.Equal(t, before, dreamFiles(t, path))
+		require.Zero(t, code, stderr)
+		require.Contains(t, stdout, "scanned 1 engrams")
+	}
+	t.Run("backup", func(t *testing.T) {
+		snapshot := filepath.Join(t.TempDir(), "snapshot")
+		oldExit := osExit
+		defer func() { osExit = oldExit }()
+		osExit = func(code int) { t.Fatalf("backup exited with %d", code) }
+		runBackup([]string{"--data-dir", dir, "--output", snapshot})
+		preview(t, snapshot)
+	})
+	t.Run("read-only locks", func(t *testing.T) {
+		require.NoError(t, os.Chmod(filepath.Join(dir, ".muninn-data.lock"), 0400))
+		require.NoError(t, os.Chmod(filepath.Join(dir, "pebble-v2", "LOCK"), 0400))
+		preview(t, dir)
+	})
+}
+
 func TestDreamReportsVaultFailureAndReleasesLock(t *testing.T) {
 	dir := t.TempDir()
 	db, err := muninn.Open(dir)
