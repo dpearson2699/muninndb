@@ -10,7 +10,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestContentWriteRequiresActiveHead(t *testing.T) {
+func TestContentWriteAndConsolidationAcceptLiveStates(t *testing.T) {
+	for _, state := range []storage.LifecycleState{
+		storage.StatePlanning, storage.StateActive, storage.StatePaused,
+		storage.StateBlocked, storage.StateCompleted, storage.StateCancelled,
+	} {
+		t.Run(state.String(), func(t *testing.T) {
+			h, cleanup := newVersionHeadHarness(t)
+			defer cleanup()
+			source := h.write("garden", "The tool shed is north of the orchard.")
+			other := h.write("garden", "The forester manages the tools.")
+			h.eng.WaitWriteTimeIdle()
+			b := h.eng.store.NewBatch()
+			defer b.Discard()
+			require.NoError(t, b.UpdateEngramState(h.ctx, h.ws, h.mustParse(source), state))
+			require.NoError(t, b.Commit())
+
+			require.Equal(t, source, h.write("garden", "The tool shed is north of the orchard."))
+			result, err := h.eng.Consolidate(h.ctx, "default", []string{source, other}, "The forester manages the northern tool shed.")
+			require.NoError(t, err)
+			require.Empty(t, result.Warnings)
+			require.ElementsMatch(t, []string{source, other}, result.Archived)
+		})
+	}
+}
+
+func TestContentWriteRequiresLiveHead(t *testing.T) {
 	for _, state := range []string{"archived", "restored predecessor"} {
 		t.Run(state, func(t *testing.T) {
 			h, cleanup := newVersionHeadHarness(t)
@@ -54,16 +79,18 @@ func TestContentWritePreservesValidityWindows(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			h, cleanup := newVersionHeadHarness(t)
 			defer cleanup()
+			write := func(req *mbp.WriteRequest) string {
+				t.Helper()
+				row, err := h.eng.Write(h.ctx, req)
+				require.NoError(t, err)
+				return row.ID
+			}
 			var ordinary, live, history string
 			switch mode {
 			case "plain first":
-				ordinary = h.write(plain.Concept, plain.Content)
-				live = writeValidityEngram(t, h.eng, plain.Vault, plain.Concept, plain.Content, &change, &end)
-				history = writeValidityEngram(t, h.eng, plain.Vault, plain.Concept, plain.Content, &start, &change)
+				ordinary, live, history = write(plain), write(&current), write(&past)
 			case "window first":
-				live = writeValidityEngram(t, h.eng, plain.Vault, plain.Concept, plain.Content, &change, &end)
-				ordinary = h.write(plain.Concept, plain.Content)
-				history = writeValidityEngram(t, h.eng, plain.Vault, plain.Concept, plain.Content, &start, &change)
+				live, ordinary, history = write(&current), write(plain), write(&past)
 			case "one batch":
 				rows, errs := h.eng.WriteBatch(h.ctx, []*mbp.WriteRequest{plain, &current, &past})
 				for _, err := range errs {
@@ -85,6 +112,43 @@ func TestContentWritePreservesValidityWindows(t *testing.T) {
 			require.Equal(t, live, rows[1].ID)
 		})
 	}
+}
+
+func TestContentWritePreservesDeclaredStartOnLinkedHead(t *testing.T) {
+	h, cleanup := newVersionHeadHarness(t)
+	defer cleanup()
+	old := h.write("garden", "Closed on Sundays.")
+	at := time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)
+	req := writeReq("default", "garden", "Open on Sundays.")
+	req.CreatedAt, req.ValidFrom = &at, &at
+	head, err := h.eng.Write(h.ctx, req)
+	require.NoError(t, err)
+	h.linkSupersedes(head.ID, old)
+	require.NotEqual(t, head.ID, h.write(req.Concept, req.Content))
+}
+
+func TestContentWriteBatchMatchesOnlyEquivalentLiveWindows(t *testing.T) {
+	h, cleanup := newVersionHeadHarness(t)
+	defer cleanup()
+	start := time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(60, 0, 0)
+	window := func(from, until time.Time) *mbp.WriteRequest {
+		req := writeReq("default", "garden", "The garden opens on Sunday.")
+		req.ValidFrom, req.ValidUntil = &from, &until
+		return req
+	}
+	expired := window(start, start.AddDate(1, 0, 0))
+	rows, errs := h.eng.WriteBatch(h.ctx, []*mbp.WriteRequest{
+		window(start, end), window(start.Add(time.Nanosecond), end), window(start, end.Add(time.Nanosecond)),
+		window(start.In(time.FixedZone("west", -3600)), end), expired, expired,
+	})
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.NotEqual(t, rows[0].ID, rows[1].ID)
+	require.NotEqual(t, rows[0].ID, rows[2].ID)
+	require.Equal(t, rows[0].ID, rows[3].ID)
+	require.NotEqual(t, rows[4].ID, rows[5].ID)
 }
 
 func TestContentWriteValidatesBeforeReinforcement(t *testing.T) {
