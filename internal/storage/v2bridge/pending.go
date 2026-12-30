@@ -47,23 +47,31 @@ func (s *Store) pending(ctx context.Context, ws [8]byte, k id, exclude uint16) (
 		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
-	e, err := readEngram(v, k)
+	read := readEngram
+	if exclude&embedFlag != 0 {
+		read = readRecord
+	}
+	e, err := read(v, k)
 	if err != nil || e == nil {
 		return nil, err
 	}
 	d, err := readDigest(v, k)
-	if err != nil || !s.isPending(e, d, exclude) {
+	if err != nil {
+		return nil, err
+	}
+	pending, err := s.isPending(v, e, d, exclude)
+	if err != nil || !pending {
 		return nil, err
 	}
 	return e, nil
 }
 
-func (s *Store) isPending(e *storage.Engram, d digest, exclude uint16) bool {
+func (s *Store) isPending(v v2.View, e *storage.Engram, d digest, exclude uint16) (bool, error) {
 	if e.State == storage.StateSoftDeleted || e.State == storage.StateArchived || exclude&(storage.DigestEnrichFlag|embedFlag) != 0 && !storage.EnrichmentTargetLive(e, s.now()) {
-		return false
+		return false, nil
 	}
 	if d.flags&exclude&^enrichFailedFlag != 0 || d.failed&exclude&embedFlag != 0 {
-		return false
+		return false, nil
 	}
 	if exclude&storage.DigestEnrichFlag != 0 && d.failed != 0 {
 		remaining := storage.MissingEnrichmentStagesForScan(e, d.flags)
@@ -71,10 +79,19 @@ func (s *Store) isPending(e *storage.Engram, d digest, exclude uint16) bool {
 			d.failed |= relationFlag
 		}
 		if remaining&^d.failed == 0 {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	if exclude&embedFlag != 0 {
+		vec, found, err := servingVector(v, e.ID)
+		if err != nil {
+			return false, err
+		}
+		if found && vec.Origin != codec.VectorOriginLegacyUnattributed {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (s *Store) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
@@ -113,7 +130,11 @@ func (s *Store) pendingIDs(ctx context.Context, ws [8]byte, exclude uint16) ([]i
 	defer v.Close()
 	pending := make(map[id]bool)
 	err = v.Memories().ScanDigests(nil, func(h *codec.HeaderV2, stages []v2.DigestStage) error {
-		if s.isPending(record(h, ""), stageDigest(stages), exclude) {
+		ok, err := s.isPending(v, record(h, ""), stageDigest(stages), exclude)
+		if err != nil {
+			return err
+		}
+		if ok {
 			pending[h.ID] = true
 		}
 		return ctx.Err()

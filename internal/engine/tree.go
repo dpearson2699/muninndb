@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
@@ -355,19 +354,6 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		mu.Unlock()
 		if commitErr != nil {
 			return nil, fmt.Errorf("add child: commit batch: %w", commitErr)
-		}
-	}
-
-	// When the caller provided an embedding, insert into HNSW inline first and
-	// only mark DigestEmbed on success — a refused insert (#582) leaves the
-	// engram for the retroactive processor to embed server-side.
-	if len(input.Embedding) > 0 {
-		if err := e.hnswRegistry.Insert(ctx, ws, [16]byte(child.ID), input.Embedding); err != nil {
-			slog.Warn("engine: add child: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", child.ID.String(), "err", err)
-		} else {
-			if err := e.store.SetDigestFlag(ctx, ws, child.ID, plugin.DigestEmbed); err != nil {
-				slog.Warn("engine: add child: failed to set DigestEmbed flag", "id", child.ID.String(), "err", err)
-			}
 		}
 	}
 

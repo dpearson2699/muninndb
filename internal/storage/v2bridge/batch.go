@@ -86,6 +86,7 @@ func (b *StoreBatch) WriteEngramOp(ctx context.Context, ws [8]byte, e *storage.E
 func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *storage.Engram, op string, details *provenance.Details) error {
 	var space [32]byte
 	var initial []v2.Prepared
+	var pendingSpace bool
 	var err error
 	if e != nil && e.InitialSpace != nil && e.InitialSpace.Native != nil {
 		m := e.InitialSpace.Native
@@ -97,6 +98,7 @@ func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *st
 			space, initial, err = prepareInitialSpace(spec)
 		} else if e.CallerVector && m.State.Active.Dim == 0 {
 			space = spec.SpaceID()
+			pendingSpace = true
 		} else {
 			return b.add(ctx, ws, nil, v2.ErrConflict)
 		}
@@ -128,7 +130,13 @@ func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *st
 		}
 		row.Detail = string(raw)
 	}
-	p, err := v2.PrepareRecord(in, recordMetadata(e, row), b.s.clock)
+	meta := recordMetadata(e, row)
+	if len(in.Embedding) > 0 && !pendingSpace {
+		meta.Stages = []codec.DigestState{{
+			Stage: embedFlag, Status: codec.DigestStatusApplied, StageRev: 1, UpdatedAtNs: meta.UpdatedAtNs,
+		}}
+	}
+	p, err := v2.PrepareRecord(in, meta, b.s.clock)
 	return b.add(ctx, ws, p, err)
 }
 
