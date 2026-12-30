@@ -383,6 +383,8 @@ func TestImportedContentValidity(t *testing.T) {
 	ids := []memoryID{omitted, explicit, edited}
 	seed(t, dir, Version{2, 7}, func(b *pebble.Batch) {
 		must(t, b.Delete([]byte("\x2f\x02repl_halt"), nil))
+		must(t, b.Delete(keys.VaultMetaKey(ws), nil))
+		must(t, b.Set(append([]byte{v1.VaultConfig}, "alpha"...), encoded(t, auth.VaultConfig{Name: "alpha"}), nil))
 		for _, key := range ids {
 			e := erf.Engram{
 				ID: key, State: uint8(codec.StateActive), Concept: "fruit",

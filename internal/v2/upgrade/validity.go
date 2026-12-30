@@ -27,15 +27,22 @@ func (g *guard) openImportedValidity(dataset [16]byte) (storage.ImportedValidity
 	if err != nil {
 		return nil, err
 	}
-	vaults := make(map[prefix.Scope][8]byte)
-	err = scan(db, []byte{v1.VaultMeta}, []byte{v1.VaultMeta + 1}, func(k, _ []byte) error {
-		if len(k) == 9 {
-			ws := [8]byte(k[1:])
-			vaults[importedScope(dataset, ws)] = ws
-		}
-		return nil
-	})
+	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte{v1.Engram}, UpperBound: []byte{v1.Engram + 1}})
 	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	vaults := make(map[prefix.Scope][8]byte)
+	for ok := it.First(); ok; {
+		key := it.Key()
+		if len(key) != 25 {
+			ok = it.Next()
+			continue
+		}
+		ws := [8]byte(key[1:9])
+		vaults[importedScope(dataset, ws)] = ws
+		ok = it.SeekGE(keys.PrefixUpperBound(key[:9]))
+	}
+	if err := it.Close(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	reader := &importedValidity{source: g.source, db: db, vaults: vaults}
