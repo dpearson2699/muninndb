@@ -98,6 +98,38 @@ func TestPruneVaultRetentionBeforeCapacity(t *testing.T) {
 	require.ErrorIs(t, err, storage.ErrNotFound)
 }
 
+func TestPruneVaultLongRetention(t *testing.T) {
+	e, a, s, done := testEnvWithAuth(t)
+	defer done()
+	ctx := t.Context()
+	const vault = "archive"
+	ws := s.VaultPrefix(vault)
+	require.NoError(t, s.WriteVaultName(ws, vault))
+	now := time.Date(2030, 1, 10, 0, 0, 0, 0, time.UTC)
+	cutoff := now.AddDate(0, 0, -120000).Add(-12 * time.Hour)
+	write := func(content string, at time.Time) storage.ULID {
+		t.Helper()
+		id, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "history", Content: content, CreatedAt: at})
+		require.NoError(t, err)
+		return id
+	}
+	older := write("Library founded", cutoff.Add(-time.Microsecond))
+	exact := write("Library opened", cutoff)
+	prune := func(days float32, want int64) {
+		t.Helper()
+		require.NoError(t, a.SetVaultConfig(auth.VaultConfig{Name: vault, Plasticity: &auth.PlasticityConfig{RetentionDays: &days}}))
+		n, err := e.pruneVaultAt(ctx, vault, now)
+		require.NoError(t, err)
+		require.Equal(t, want, n)
+		_, err = e.GetEngram(ctx, vault, exact)
+		require.NoError(t, err)
+	}
+	prune(150000, 0)
+	prune(120000.5, 1)
+	_, err := e.GetEngram(ctx, vault, older)
+	require.ErrorIs(t, err, storage.ErrNotFound)
+}
+
 func TestPruneVaultDefersCapacityUntilRetentionDrains(t *testing.T) {
 	e, a, s, done := testEnvWithAuth(t)
 	defer done()
