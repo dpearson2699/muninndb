@@ -2,7 +2,6 @@ package consolidation
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"testing"
 
@@ -30,9 +29,9 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 		Concept: "rep", Content: "hive scale reading logged", Confidence: 0.9, Relevance: 0.9,
 		Stability: 30, Embedding: embed, AccessCount: 5,
 	})
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		writeEngramWithEmbedding(t, ctx, store, nil, wsPrefix, &storage.Engram{
-			Concept: fmt.Sprintf("dup-%c", 'a'+i), Content: "hive scale reading logged",
+			Concept: "rep", Content: "hive scale reading logged",
 			Confidence: 0.5, Relevance: 0.5, Stability: 30, Embedding: embed,
 		})
 	}
@@ -50,9 +49,9 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	if err := w.deduplicate(ctx, wsPrefix, report, candidates); err != nil {
 		t.Fatal(err)
 	}
-	if report.MergedEngrams != 0 {
-		t.Errorf("merged %d, want 0", report.MergedEngrams)
-	}
+	require.Equal(t, 1, report.DedupClusters)
+	require.Zero(t, report.DedupSeparated)
+	require.Zero(t, report.MergedEngrams)
 	for _, candidate := range candidates {
 		if candidate.ID == repID {
 			continue

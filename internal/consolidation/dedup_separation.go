@@ -39,12 +39,16 @@ var monthMarkers = map[string]bool{
 }
 
 func divergesOnLoadBearingToken(a, b *storage.Engram) bool {
+	sameConcept := strings.EqualFold(strings.TrimSpace(a.Concept), strings.TrimSpace(b.Concept))
+	if !sameConcept && strings.EqualFold(strings.TrimSpace(a.Content), strings.TrimSpace(b.Content)) {
+		return true
+	}
 	ta := loadBearingText(a)
 	tb := loadBearingText(b)
 	return !slices.Equal(quantityTokens(ta), quantityTokens(tb)) ||
 		!slices.Equal(dateTokens(ta), dateTokens(tb)) ||
 		!maps.Equal(negationSet(ta), negationSet(tb)) ||
-		substitutedWords(a.Content, b.Content, strings.EqualFold(a.Concept, b.Concept)) ||
+		substitutedWords(a.Content, b.Content, sameConcept) ||
 		substitutedWords(a.Concept, b.Concept, false)
 }
 
