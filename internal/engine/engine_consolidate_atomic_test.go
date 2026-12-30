@@ -44,6 +44,30 @@ func TestConsolidateRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestConsolidateReportsEachRefusalOnceUnlessPartial(t *testing.T) {
+	h, done := newVersionHeadHarness(t)
+	defer done()
+	ids := make([]string, 50)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%026d", i+1)
+	}
+	res, err := h.eng.Consolidate(h.ctx, "default", ids, sweepSummary)
+	if res != nil || !errors.Is(err, ErrInvalidID) || strings.Count(err.Error(), ErrInvalidID.Error()) != 1 {
+		t.Fatalf("all missing: result %+v, error %v", res, err)
+	}
+	ids[0] = h.write("cadence", sweepCadence)
+	res, err = h.eng.Consolidate(h.ctx, "default", ids, sweepSummary)
+	if err != nil || len(res.Archived) != 1 || res.Archived[0] != ids[0] || len(res.Warnings) != len(ids)-1 {
+		t.Fatalf("partial: result %+v, error %v", res, err)
+	}
+	warnings := strings.Join(res.Warnings, "\n")
+	for _, id := range ids[1:] {
+		if !strings.Contains(warnings, id) {
+			t.Errorf("no warning for missing source %s", id)
+		}
+	}
+}
+
 func TestConsolidateIgnoresUnrelatedIdenticalBody(t *testing.T) {
 	h, done := newVersionHeadHarness(t)
 	defer done()
