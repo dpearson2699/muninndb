@@ -117,10 +117,7 @@ type EngineAPI interface {
 	// pass. Node-local: neither repair pass is leader-gated or replicated.
 	ResetRepairWatermark(ctx context.Context, vaultName string, which engine.RepairWatermarkKind) error
 	StartReembedVault(ctx context.Context, vaultName, modelName string) (*vaultjob.Job, error)
-	// CountEmbedded returns the number of engrams with the DigestEmbed flag set.
-	// vault == "" counts across the whole store; a non-empty vault scopes the
-	// count to that vault only (#802).
-	CountEmbedded(ctx context.Context, vault string) int64
+	EmbeddingCoverage(ctx context.Context, vault string) (embedded, total int64, err error)
 	// Observability returns the full system observability snapshot.
 	Observability(ctx context.Context, version string, uptimeSeconds int64) (*engine.ObservabilitySnapshot, error)
 	// GetProcessorStats returns stats for all retroactive processors.

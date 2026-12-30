@@ -625,19 +625,14 @@ type EmbedStatusResponse struct {
 func (s *Server) handleEmbedStatus(w http.ResponseWriter, r *http.Request) {
 	vault := r.URL.Query().Get("vault")
 
-	// Admin route. With no vault named the count is the instance's, which is
-	// the server-wide answer; with one named it is that vault's either way.
-	statResp, err := s.engine.Stat(r.Context(), &StatRequest{Vault: vault, ServerWide: true})
+	embeddedCount, totalCount, err := s.engine.EmbeddingCoverage(r.Context(), vault)
 	if isVaultConflict(err) {
 		s.sendVaultError(r, w, err)
 		return
 	}
-	totalCount := int64(-1)
-	if err == nil {
-		totalCount = int64(statResp.EngramCount)
+	if err != nil {
+		embeddedCount, totalCount = -1, -1
 	}
-
-	embeddedCount := s.engine.CountEmbedded(r.Context(), vault)
 	indexing := embeddedCount >= 0 && totalCount >= 0 && embeddedCount < totalCount
 
 	resp := EmbedStatusResponse{

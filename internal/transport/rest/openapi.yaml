@@ -2045,13 +2045,20 @@ components:
         embedded_count:
           type: integer
           format: int64
-          description: "Instance-wide by default; scoped to ?vault= when the request supplied one (#802)."
+          description: >-
+            Searchable memories with a vector for their current input in the
+            serving model. Includes restored and caller-supplied vectors with
+            known provenance. Returns -1 when coverage is unavailable.
         total_count:
           type: integer
           format: int64
-          description: "Same scope as embedded_count — the two always share scope, so their ratio is a true coverage measure."
+          description: >-
+            Searchable memories in the same vault or instance as embedded_count.
+            Includes superseded history and excludes ordinary soft deletions.
+            Returns -1 when coverage is unavailable.
         indexing:
           type: boolean
+          description: "True when both counts are known and embedded_count is below total_count."
 
     PluginStatusResponse:
       type: object

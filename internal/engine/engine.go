@@ -1093,34 +1093,28 @@ func (e *Engine) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, 
 	return result.Archived, nil
 }
 
-// CountEmbedded returns the count of engrams that have had embeddings generated
-// (i.e. the DigestEmbed flag is set). Returns -1 on error.
-//
-// vault == "" counts across the whole store (the historical, instance-wide
-// behavior). A non-empty vault scopes the count to that vault's own engrams
-// (#802) — the 0x11 DigestFlags keyspace itself is deliberately global (see
-// docs/internals/keyspace-registry.md), so the vault-scoped path is a
-// different, more expensive query: scan the vault's engram IDs and look up
-// each one's flags, rather than scanning DigestFlags directly.
-func (e *Engine) CountEmbedded(ctx context.Context, vault string) int64 {
-	const DigestEmbed uint16 = 0x02
+func (e *Engine) EmbeddingCoverage(ctx context.Context, vault string) (embedded, total int64, err error) {
+	names := []string{vault}
 	if vault == "" {
-		count, err := e.store.CountWithFlag(ctx, DigestEmbed)
+		names, err = e.store.ListVaultNames()
 		if err != nil {
-			return -1
+			return 0, 0, err
 		}
-		return count
 	}
-	wsPrefix, release, err := e.vaults.Begin(vault)
-	if err != nil {
-		return -1
+	for _, name := range names {
+		ws, release, err := e.vaults.Begin(name)
+		if err != nil {
+			return 0, 0, err
+		}
+		covered, searchable, err := e.store.EmbeddingCoverage(ctx, ws, spaceSearchable)
+		release()
+		if err != nil {
+			return 0, 0, err
+		}
+		embedded += covered
+		total += searchable
 	}
-	defer release()
-	count, err := e.store.CountEmbeddedInVault(ctx, wsPrefix, DigestEmbed)
-	if err != nil {
-		return -1
-	}
-	return count
+	return embedded, total, nil
 }
 
 // ActivityTracker returns the vault-level activity tracker.

@@ -754,10 +754,19 @@ func TestPendingAfterVectorRestore(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
+	checkCoverage := func(want int64) {
+		t.Helper()
+		embedded, total, err := f.EmbeddingCoverage(ctx, ws, func(*storage.Engram) bool { return true })
+		require.NoError(t, err)
+		assert.Equal(t, want, embedded)
+		assert.EqualValues(t, 3, total)
+	}
+	checkCoverage(0)
 	manifest.State.Active = manifest.State.Desired
 	require.NoError(t, f.SaveManifest(ctx, ws, manifest))
 	require.NoError(t, f.Close())
 	f = open(t, f.dir)
+	checkCoverage(2)
 	work, err := f.PendingEngrams(ctx, exclude, 10)
 	require.NoError(t, err)
 	require.Len(t, work.Ranges, 1)

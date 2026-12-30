@@ -147,6 +147,17 @@ func servingVector(v v2.View, key id) (codec.Vector, bool, error) {
 	return vectorFor(v, key, ptr.ServingSpaceID)
 }
 
+func (s *Store) EmbeddingCoverage(ctx context.Context, ws [8]byte, searchable func(*storage.Engram) bool) (embedded, total int64, err error) {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return 0, 0, emptyVaultError(err)
+	}
+	defer v.Close()
+	return v.Vectors().ServingCoverage(ctx, func(h *codec.HeaderV2) bool {
+		return searchable(record(h, ""))
+	})
+}
+
 func (s *Store) CallerEmbedding(ws [8]byte, k id) (bool, error) {
 	v, err := s.Pin(context.Background(), ws)
 	if err != nil {

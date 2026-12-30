@@ -2,6 +2,7 @@ package rest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/config"
+	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/stretchr/testify/require"
 )
 
 // --- handleEmbedStatus tests ---
@@ -48,68 +53,65 @@ func TestHandleEmbedStatus(t *testing.T) {
 	}
 }
 
-// TestHandleEmbedStatus_HonorsVaultParam is #802: GET /api/admin/embed/status
-// ignored the ?vault= query param entirely and always queried instance-wide
-// state, so two differently-sized vaults returned byte-identical payloads.
-// Asserts the handler forwards the requested vault to BOTH Stat (denominator)
-// and CountEmbedded (numerator) — sharing scope matters, because a
-// vault-scoped numerator over an instance-wide denominator is a coverage
-// ratio that looks plausible and is wrong.
 func TestHandleEmbedStatus_HonorsVaultParam(t *testing.T) {
-	store := newTestAuthStore(t)
-	eng := &MockEngine{
-		statEngramCountByVault: map[string]int64{"alpha": 5, "beta": 500},
-		countEmbeddedByVault:   map[string]int64{"alpha": 3, "beta": 17},
-	}
-	srv := NewServer("localhost:0", eng, store, nil, nil, EmbedInfo{
-		Provider: "openai",
-		Model:    "text-embedding-3-small",
-	}, EnrichInfo{}, nil, "", nil)
-
-	req := httptest.NewRequest("GET", "/api/admin/embed/status?vault=alpha", nil)
-	w := httptest.NewRecorder()
-	srv.mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-	var resp EmbedStatusResponse
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-
-	if eng.lastStatReq == nil || eng.lastStatReq.Vault != "alpha" {
-		got := "<nil>"
-		if eng.lastStatReq != nil {
-			got = eng.lastStatReq.Vault
+	eng := newRESTEngine(t)
+	srv := NewServer("localhost:0", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{Provider: "local"}, EnrichInfo{}, nil, "", nil)
+	check := func(ctx context.Context, vault string, embedded, total int64, indexing bool) {
+		t.Helper()
+		path := "/api/admin/embed/status"
+		if vault != "" {
+			path += "?vault=" + vault
 		}
-		t.Errorf("Stat was not called with vault=alpha, got %q", got)
-	}
-	if eng.lastCountEmbeddedVault == nil || *eng.lastCountEmbeddedVault != "alpha" {
-		got := "<nil>"
-		if eng.lastCountEmbeddedVault != nil {
-			got = *eng.lastCountEmbeddedVault
+		w := httptest.NewRecorder()
+		srv.mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var got EmbedStatusResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		if got.EmbeddedCount != embedded || got.TotalCount != total || got.Indexing != indexing {
+			t.Errorf("%s got %d/%d indexing=%t, want %d/%d indexing=%t", path, got.EmbeddedCount, got.TotalCount, got.Indexing, embedded, total, indexing)
 		}
-		t.Errorf("CountEmbedded was not called with vault=alpha, got %q", got)
-	}
-	if resp.TotalCount != 5 {
-		t.Errorf("expected total_count=5 (alpha's own count), got %d", resp.TotalCount)
-	}
-	if resp.EmbeddedCount != 3 {
-		t.Errorf("expected embedded_count=3 (alpha's own count), got %d", resp.EmbeddedCount)
 	}
 
-	// A second, differently-sized vault must NOT return the same payload.
-	req2 := httptest.NewRequest("GET", "/api/admin/embed/status?vault=beta", nil)
-	w2 := httptest.NewRecorder()
-	srv.mux.ServeHTTP(w2, req2)
-	var resp2 EmbedStatusResponse
-	if err := json.NewDecoder(w2.Body).Decode(&resp2); err != nil {
-		t.Fatalf("decode: %v", err)
+	ctx, store := t.Context(), eng.Store()
+	check(ctx, "unknown", 0, 0, false)
+	_, err := store.CreateEmptyVault("source")
+	require.NoError(t, err)
+	check(ctx, "source", 0, 0, false)
+	source := store.ResolveVaultPrefix("source")
+	for _, row := range []storage.Engram{
+		{Concept: "pear", Content: "green", Embedding: []float32{1, 0}, CallerVector: true},
+		{Concept: "plum", Content: "purple", Embedding: []float32{0, 1}},
+	} {
+		_, err := store.WriteEngram(ctx, source, &row)
+		require.NoError(t, err)
 	}
-	if resp2.TotalCount == resp.TotalCount || resp2.EmbeddedCount == resp.EmbeddedCount {
-		t.Errorf("vault=alpha and vault=beta returned identical counts: %+v vs %+v", resp, resp2)
+	var archive bytes.Buffer
+	_, err = store.ExportVaultData(ctx, source, "source", storage.ExportOpts{}, &archive)
+	require.NoError(t, err)
+	restored := store.ResolveVaultPrefix("restored")
+	_, err = store.ImportVaultData(ctx, restored, "restored", storage.ImportOpts{}, &archive)
+	require.NoError(t, err)
+	check(ctx, "restored", 2, 2, false)
+
+	for _, row := range []storage.Engram{
+		{Concept: "trash", Content: "deleted", State: storage.StateSoftDeleted, Embedding: []float32{1, 0}},
+		{Concept: "history", Content: "superseded", State: storage.StateSoftDeleted, ValidUntil: time.Unix(1700000000, 0), Embedding: []float32{0, 1}},
+	} {
+		_, err := store.WriteEngram(ctx, restored, &row)
+		require.NoError(t, err)
 	}
+	check(ctx, "restored", 3, 3, false)
+
+	fresh := store.ResolveVaultPrefix("fresh")
+	id, err := store.WriteEngram(ctx, fresh, &storage.Engram{Concept: "apple", Content: "red"})
+	require.NoError(t, err)
+	require.NoError(t, store.SetDigestFlag(ctx, fresh, id, plugin.DigestEmbed))
+	check(ctx, "fresh", 0, 1, true)
+	check(ctx, "", 5, 6, true)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	check(canceled, "", -1, -1, false)
 }
 
 func TestHandleEmbedStatus_NoneProvider(t *testing.T) {

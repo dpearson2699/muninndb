@@ -856,7 +856,6 @@ func TestEntityGraph_AllowedWithValidSession(t *testing.T) {
 	}
 }
 
-// mockEngineWithStats embeds MockEngine but allows controlling EmbedStats and CountEmbedded.
 type mockEngineWithStats struct {
 	MockEngine
 	embedStats    plugin.RetroactiveStats
@@ -868,16 +867,8 @@ func (m *mockEngineWithStats) EmbedStats() plugin.RetroactiveStats {
 	return m.embedStats
 }
 
-func (m *mockEngineWithStats) CountEmbedded(ctx context.Context, vault string) int64 {
-	return m.embeddedCount
-}
-
-func (m *mockEngineWithStats) Stat(ctx context.Context, req *StatRequest) (*StatResponse, error) {
-	return &StatResponse{
-		EngramCount:  m.totalCount,
-		VaultCount:   1,
-		StorageBytes: 1024,
-	}, nil
+func (m *mockEngineWithStats) EmbeddingCoverage(ctx context.Context, vault string) (embedded, total int64, err error) {
+	return m.embeddedCount, m.totalCount, nil
 }
 
 // TestHandleEmbedStatus_IncludesRateAndETA verifies that rate_per_sec and eta_seconds
