@@ -1555,7 +1555,11 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 				return
 			}
 			close(fallbackEntered)
-			<-releaseFallback
+			select {
+			case <-releaseFallback:
+			case <-r.Context().Done():
+				return
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"error":{"message":"fallback failed"}}`))
 			return
@@ -1615,12 +1619,12 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 	adapter := plugin.NewStoreAdapter(store, nil)
 	rp := plugin.NewRetroactiveProcessor(adapter, svc, plugin.DigestEnrich)
 	workerCtx, cancelWorker := context.WithCancel(ctx)
+	rp.Notify()
 	rp.Start(workerCtx)
 	defer func() {
 		cancelWorker()
 		rp.Stop()
 	}()
-	rp.Notify()
 
 	select {
 	case <-fallbackEntered:
@@ -2121,12 +2125,12 @@ func TestRetroactiveEnrich_SingleHeaderless429AdvancesBackoffOnce(t *testing.T) 
 
 	rp := plugin.NewRetroactiveProcessor(plugin.NewStoreAdapter(store, nil), svc, plugin.DigestEnrich)
 	workerCtx, cancelWorker := context.WithCancel(ctx)
+	rp.Notify()
 	rp.Start(workerCtx)
 	defer func() {
 		cancelWorker()
 		rp.Stop()
 	}()
-	rp.Notify()
 
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
