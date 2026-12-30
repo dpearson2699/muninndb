@@ -3980,14 +3980,15 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 		return opCtx.Err()
 	}
 
+	var cutoff time.Time
 	if resolved.RetentionDays > 0 {
 		const batchSize = 500
-		cutoff := now.Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
-		batch, err := e.store.RetentionCandidates(opCtx, ws, cutoff, batchSize+1)
+		cutoff = now.Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
+		batch, err := e.store.RetentionCandidates(opCtx, ws, cutoff, batchSize)
 		if err != nil {
 			return pruned, fmt.Errorf("prune vault %s (retention scan): %w", vaultName, err)
 		}
-		if err := prune(batch, batchSize); err != nil || len(batch.Candidates) > batchSize {
+		if err := prune(batch, batchSize); err != nil {
 			return pruned, err
 		}
 	}
@@ -3995,7 +3996,7 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	if resolved.MaxEngrams <= 0 {
 		return pruned, opCtx.Err()
 	}
-	batch, err := e.store.CapacityCandidates(opCtx, ws, resolved.MaxEngrams)
+	batch, err := e.store.CapacityCandidates(opCtx, ws, resolved.MaxEngrams, cutoff)
 	if err != nil {
 		slog.Warn("prune vault: metadata load failed; skipping MaxEngrams prune this cycle", "vault", vaultName, "err", err)
 		return pruned, fmt.Errorf("prune vault %s (max_engrams scan): %w", vaultName, err)

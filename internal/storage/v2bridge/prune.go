@@ -33,7 +33,7 @@ func (s *Store) RetentionCandidates(ctx context.Context, ws [8]byte, cutoff time
 	return batch, nil
 }
 
-func (s *Store) CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams int) (storage.PruneBatch, error) {
+func (s *Store) CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams int, cutoff time.Time) (storage.PruneBatch, error) {
 	var batch storage.PruneBatch
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
@@ -47,6 +47,12 @@ func (s *Store) CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams i
 	live := int(stats.Total) - int(stats.Retired)
 	if live <= maxEngrams {
 		return batch, nil
+	}
+	if !cutoff.IsZero() {
+		older, err := v2.CreatedBefore(ctx, v, cutoff.UnixNano(), 1)
+		if err != nil || len(older) > 0 {
+			return batch, err
+		}
 	}
 	batch.Excess = live - maxEngrams
 	err = v2.ScanCapacityHeaders(ctx, v, func(h *codec.HeaderV2) {
@@ -72,7 +78,7 @@ func (s *Store) CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams i
 	batch.Candidates = take(batch.Candidates, 2*batch.Excess)
 	stamp := v.Stamp()
 	batch.Delete = func(ctx context.Context, c storage.PruneCandidate) (bool, error) {
-		cmd, err := v2.PrepareCapacityPrune(c.ID, c.RecordRev, maxEngrams)
+		cmd, err := v2.PrepareCapacityPrune(c.ID, c.RecordRev, maxEngrams, cutoff)
 		return s.prune(ctx, stamp, cmd, err)
 	}
 	return batch, nil

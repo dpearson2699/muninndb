@@ -89,6 +89,13 @@ func TestPruneVaultRetentionBeforeCapacity(t *testing.T) {
 		_, err := e.GetEngram(ctx, vault, id)
 		require.NoError(t, err)
 	}
+
+	write(now.Add(-time.Hour), .9)
+	n, err = e.pruneVaultAt(ctx, vault, now)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	_, err = e.GetEngram(ctx, vault, fresh)
+	require.ErrorIs(t, err, storage.ErrNotFound)
 }
 
 func TestPruneVaultDefersCapacityUntilRetentionDrains(t *testing.T) {

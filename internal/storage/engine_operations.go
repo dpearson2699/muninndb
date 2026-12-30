@@ -92,7 +92,7 @@ type EngineOperations interface {
 	LiveEngramsCreatedSinceNewestFirst(ctx context.Context, wsPrefix [8]byte, since time.Time, before *ULID, offset, limit int) (page []*Engram, total int, err error)
 	LockDuplicateCluster(cluster DuplicateCluster) func()
 	LockEngram(id ULID) func()
-	CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams int) (PruneBatch, error)
+	CapacityCandidates(ctx context.Context, ws [8]byte, maxEngrams int, cutoff time.Time) (PruneBatch, error)
 	RetentionCandidates(ctx context.Context, ws [8]byte, cutoff time.Time, limit int) (PruneBatch, error)
 	MarkDigestStageFailed(ctx context.Context, ws [8]byte, id ULID, stageMask uint16, expectedInputHash [32]byte, expectedUpdatedAt time.Time) error
 	MarkIntentionFired(ctx context.Context, ws [8]byte, intentionID ULID, cues []string, oneShot bool) error

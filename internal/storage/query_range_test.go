@@ -406,6 +406,7 @@ func TestCapacityCandidatesRankOnlyNonRetiredMemories(t *testing.T) {
 	}
 	write(storage.StateArchived, 0)
 	write(storage.StateSoftDeleted, 0)
+	cutoff := at
 	first := write(storage.StateActive, .2)
 	write(storage.StateActive, .9)
 	second := write(storage.StateActive, .2)
@@ -413,7 +414,12 @@ func TestCapacityCandidatesRankOnlyNonRetiredMemories(t *testing.T) {
 	write(storage.StateActive, .8)
 	next := write(storage.StateActive, .3)
 
-	batch, err := store.CapacityCandidates(ctx, ws, 4)
+	deferred, err := store.CapacityCandidates(ctx, ws, 4, cutoff)
+	require.NoError(t, err)
+	require.Empty(t, deferred.Candidates)
+	require.Zero(t, deferred.Excess)
+
+	batch, err := store.CapacityCandidates(ctx, ws, 4, time.Time{})
 	require.NoError(t, err)
 	require.Equal(t, 2, batch.Excess)
 	var got []storage.ULID

@@ -1060,8 +1060,9 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 	if err != nil {
 		return HardDeleteResult{}, err
 	}
-	if !cmd.prune.allows(hdr, stats) {
-		return HardDeleteResult{}, nil
+	allowed, err := cmd.prune.allows(scratch, scope, hdr, stats)
+	if err != nil || !allowed {
+		return HardDeleteResult{}, err
 	}
 	if stats.Total > 0 {
 		stats.Total--
