@@ -407,6 +407,60 @@ func TestArchiveContentOwner(t *testing.T) {
 	}
 }
 
+func TestMergeSplitArchiveOwnersAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	f := open(t, dir)
+	ctx := t.Context()
+	at := time.Unix(0, f.clock.NowUnixNano()).UTC()
+	native, public := storage.ULID{1}, storage.ULID{2}
+	window := v2.PublicContentKey("pear", 0, false, 0, false)
+	var buf bytes.Buffer
+	_, err := storage.WriteVaultArchive("sample", storage.ExportOpts{}, at, &buf, func(visit func([]byte, []byte) error) error {
+		for _, key := range []storage.ULID{native, public} {
+			e := &storage.Engram{ID: key, Concept: "fruit", Content: "pear", CreatedAt: at, State: storage.StateActive, DedupMode: storage.DedupByContent}
+			raw, err := storage.EncodeArchiveEngram(e, false)
+			if err != nil {
+				return err
+			}
+			if err := visit(keys.EngramKey(f.ws, key), raw); err != nil {
+				return err
+			}
+		}
+		for hash, key := range map[[32]byte]storage.ULID{
+			storage.ContentHash("pear"):          native,
+			window:                               public,
+			v2.NativeContentKey("fruit", window): native,
+		} {
+			if err := visit(keys.ContentHashKey(f.ws, hash), key[:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	_, err = f.ImportVaultData(ctx, f.ws, "sample", storage.ImportOpts{}, &buf)
+	require.NoError(t, err)
+	dst := f.VaultPrefix("orchard")
+	partial, cancel := context.WithCancel(ctx)
+	copied, err := f.MergeVaultData(partial, f.ws, dst, func(int64) { cancel() })
+	cancel()
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, copied)
+	require.NoError(t, f.Close())
+	f = open(t, dir)
+	dst = f.VaultPrefix("orchard")
+	copied, err = f.MergeVaultData(ctx, f.ws, dst, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, copied)
+	got, err := f.FindDuplicate(ctx, dst, storage.ContentMatch{Content: "pear"}, at)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, public, got.ID)
+	key, err := f.WriteEngram(ctx, dst, &storage.Engram{Concept: "fruit", Content: "pear", DedupMode: storage.DedupByContent})
+	require.NoError(t, err)
+	require.Equal(t, native, key)
+}
+
 func TestTransferMinimalSpace(t *testing.T) {
 	f := open(t, t.TempDir())
 	ctx, ws := t.Context(), f.ws

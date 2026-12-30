@@ -216,6 +216,15 @@ func (s *Store) copyVault(ctx context.Context, source, target [8]byte, merge boo
 	return result.EngramCount, err
 }
 
+func (t *transfer) identity(reset bool) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s/%t/", t.source, reset)
+	for _, key := range t.ids {
+		h.Write(key[:])
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
 func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, reset bool, onCopy func(int64)) (*storage.ExportResult, error) {
 	result := &storage.ExportResult{}
 	grant, err := s.resolve(ctx, ws, policy.OpMutate, true)
@@ -268,21 +277,29 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 	position := make(map[id]int, len(t.ids))
 	parents := make(map[id][]id)
 	superseded := make(map[id]bool)
+	transferID := t.identity(reset)
+	var first id
+	start := stats.NextOrdinal
+	existing := make(map[id]uint64)
 	for _, key := range t.ids {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if _, found, err := target.Memories().GetHeader(key); err != nil {
+		if h, found, err := target.Memories().GetHeader(key); err != nil {
 			return result, err
 		} else if found {
-			marker, err := target.Memories().PendingImportLinks(key)
+			progress, err := target.Memories().PendingImport(key)
 			if err != nil {
 				return result, err
 			}
-			if marker != "" {
-				pending[key] = marker
+			if progress.Transfer == transferID {
+				first, start = key, h.DenseOrdinal
+			}
+			if progress.Links != "" {
+				pending[key] = progress.Links
 				resume = append(resume, key)
 			}
+			existing[key] = h.DenseOrdinal
 			position[key] = 0
 			continue
 		}
@@ -298,21 +315,30 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			}
 		}
 	}
+	for key, ordinal := range existing {
+		if ordinal < start {
+			delete(existing, key)
+		}
+	}
 	now := s.now()
-	owners, err := contentOwners(ctx, target, now.UnixNano(), nil, superseded)
+	dest := mergeDestination{superseded: superseded, copied: existing}
+	owners, err := contentOwners(ctx, target, now.UnixNano(), nil, &dest)
 	if err != nil {
 		return result, err
 	}
 	priority := make(map[id]bool)
 	for hash, owner := range t.owners {
-		if !planned[owner] || superseded[owner] {
+		_, copied := dest.copied[owner]
+		if !planned[owner] && !copied || superseded[owner] {
 			continue
 		}
 		if _, ok := owners.byKey[hash]; ok {
 			continue
 		}
 		owners.byKey[hash] = owner
-		priority[owner] = true
+		if planned[owner] {
+			priority[owner] = true
+		}
 	}
 	order, err := transferOrder(t.ids, planned, parents, priority)
 	if err != nil {
@@ -421,12 +447,20 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		meta := recordMetadata(e, codec.ProvenanceRecord{Event: event, Actor: e.CreatedBy})
 		meta.Stages = r.stages
 		meta.Superseded = superseded[key]
+		var progress v2.ImportProgress
+		if merge && first == (id{}) && position[key] < len(order) {
+			first = key
+			progress.Transfer = transferID
+			meta.Provenance.Detail = progress.Detail()
+		}
+		var native [32]byte
 		if in.DedupByContent {
 			window := contentKey(e, r.implicitStart)
 			meta.ContentOwner = owners.byKey[window]
-			if _, recorded := t.owners[window]; recorded {
-				meta.SkipNativeOwner = owners.byKey[v2.NativeContentKey(e.Concept, window)] != key
-			}
+			native = v2.NativeContentKey(e.Concept, window)
+			nativeOwner := owners.byKey[native]
+			_, recorded := t.owners[window]
+			meta.SkipNativeOwner = (recorded || nativeOwner != (id{})) && nativeOwner != key
 		}
 		p, err := v2.PrepareRecord(in, meta, s.clock)
 		if err != nil {
@@ -444,30 +478,44 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if err := t.reclaimContent(b, owners, parents[key]); err != nil {
 			return result, err
 		}
+		if owner, ok := owners.unindexed[native]; ok {
+			claim, err := v2.PrepareImportContentOwner(native, owner)
+			if err := b.add(ctx, ws, claim, err); err != nil {
+				return result, err
+			}
+			delete(owners.unindexed, native)
+		}
+		if first != (id{}) && position[key] == len(order) {
+			finish, err := v2.PrepareFinishTransfer(first, transferID)
+			if err := b.add(ctx, ws, finish, err); err != nil {
+				return result, err
+			}
+		}
 		core := len(b.commands)
 		if err := links.prepare(b); err != nil {
 			return result, err
 		}
 		err = b.Commit()
 		if errors.Is(err, v2.ErrTooLarge) && len(b.commands) > core {
-			meta.Provenance.Detail, err = links.sortAndMark(t.source, e)
+			progress.Links, err = links.sortAndMark(t.source, e)
 			if err != nil {
 				return result, err
 			}
-			first := batch()
-			first.commands = b.commands[:core]
-			first.commands[0], err = v2.PrepareRecord(in, meta, s.clock)
+			meta.Provenance.Detail = progress.Detail()
+			coreBatch := batch()
+			coreBatch.commands = b.commands[:core]
+			coreBatch.commands[0], err = v2.PrepareRecord(in, meta, s.clock)
 			if err != nil {
 				return result, err
 			}
-			err = first.Commit()
+			err = coreBatch.Commit()
 		}
 		if err != nil {
 			return result, err
 		}
 		result.EngramCount++
-		if meta.Provenance.Detail != "" {
-			if err := links.commit(batch, key, meta.Provenance.Detail, 0); err != nil {
+		if progress.Links != "" {
+			if err := links.commit(batch, key, progress.Links, 0); err != nil {
 				return result, err
 			}
 		}
@@ -930,19 +978,11 @@ func archiveContentOwners(ctx context.Context, records map[id]*transferRecord, h
 		}
 		window := contentKey(e, rec.implicitStart)
 		native := v2.NativeContentKey(e.Concept, window)
-		if legacyOwner || hints[native] == owner {
-			if _, ok := owners[native]; ok {
-				return nil, v2.ErrInvalidRequest
+		for _, key := range [2][32]byte{window, native} {
+			if hints[key] == owner || legacyOwner && owners[key] == (id{}) {
+				owners[key] = owner
 			}
-			owners[native] = owner
 		}
-		if !legacyOwner && hints[window] != owner {
-			continue
-		}
-		if _, ok := owners[window]; ok {
-			return nil, v2.ErrInvalidRequest
-		}
-		owners[window] = owner
 	}
 	return owners, nil
 }

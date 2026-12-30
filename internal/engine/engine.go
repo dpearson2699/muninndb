@@ -1325,6 +1325,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		return e.reinforceDuplicate(ctx, wsPrefix, req.Vault, existing, now), nil
 	}
 
+	eng.ContentChecked = true
 	p, err := e.prepareNewWrite(ctx, wsPrefix, req, eng, writeStart)
 	if err != nil {
 		return nil, err

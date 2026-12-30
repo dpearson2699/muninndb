@@ -222,9 +222,9 @@ func TestRestoredWindowKeepsPrimaryReplacement(t *testing.T) {
 	h, ok, err := m.GetHeader(old)
 	require.NoError(t, err)
 	require.True(t, ok)
-	owns, err := m.OwnsContentWindow(h, epoch, true, e.clock.NowUnixNano())
+	owner, err := m.ContentWindowOwner(h, epoch, true, e.clock.NowUnixNano())
 	require.NoError(t, err)
-	require.False(t, owns)
+	require.Equal(t, live, owner)
 	require.Equal(t, live, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
 }
 
@@ -359,12 +359,44 @@ func TestEvolveKeepsUnindexedContentOwner(t *testing.T) {
 	incumbent := submit(PrepareRecord(in, meta, e.clock)).Result.(RememberResult).ID
 	submit(PrepareSoftDelete(primary, nil))
 	old := submit(PrepareRemember(RememberInput{Concept: "boat", Content: "Dock", DedupByContent: true}, e.clock)).Result.(RememberResult).ID
-	in.Concept = "boat"
-	evolveContent(t, e, old, in)
+	other := in
+	other.Concept = "boat"
+	next := evolveContent(t, e, old, other)
 	m := domainPin(t, e.store, e.read).Memories()
 	owner, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
 	require.NoError(t, err)
 	require.Equal(t, incumbent, owner)
+	evolveContent(t, e, next, in)
+	require.Equal(t, incumbent, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+	successor := evolveContent(t, e, incumbent, in)
+	require.Equal(t, successor, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+}
+
+func TestRememberKeepsUnindexedContentOwner(t *testing.T) {
+	for _, title := range []string{"ferry", "boat"} {
+		t.Run(title, func(t *testing.T) {
+			e := newTestEnv(t)
+			submit := domainSubmit(t, e.store, e.full)
+			in := RememberInput{Concept: "ferry", Content: "Pier", DedupByContent: true}
+			first := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+			meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}}
+			survivor := submit(PrepareRecord(in, meta, e.clock)).Result.(RememberResult).ID
+			submit(PrepareSoftDelete(first, nil))
+			in.Concept = title
+			result := submit(PrepareRemember(in, e.clock)).Result.(RememberResult)
+			if title == "ferry" {
+				require.Equal(t, survivor, result.ID)
+				require.True(t, result.DuplicateContent)
+			} else {
+				require.NotEqual(t, survivor, result.ID)
+				require.False(t, result.DuplicateContent)
+			}
+			m := domainPin(t, e.store, e.read).Memories()
+			owner, err := m.PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), e.clock.NowUnixNano())
+			require.NoError(t, err)
+			require.Equal(t, survivor, owner)
+		})
+	}
 }
 
 func TestImportContentOwnerAfterSupersession(t *testing.T) {
@@ -414,6 +446,52 @@ func TestConsolidateIntoContentOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, survivor, owner)
 	require.Equal(t, survivor, submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID)
+}
+
+func TestSupersedeKeepsUnindexedContentOwner(t *testing.T) {
+	boat, dock, ferry := [16]byte{2}, [16]byte{3}, [16]byte{4}
+	for _, tc := range []struct {
+		name                    string
+		successor, retire, want [16]byte
+		link                    bool
+	}{
+		{"unrelated input", boat, dock, ferry, false},
+		{"retired incumbent", boat, ferry, boat, false},
+		{"preferred summary", ferry, boat, ferry, false},
+		{"unrelated link", boat, dock, ferry, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			submit := domainSubmit(t, e.store, e.full)
+			in := RememberInput{Concept: "pier", Content: "Harbor", DedupByContent: true}
+			first := submit(PrepareRemember(in, e.clock)).Result.(RememberResult).ID
+			meta := RecordMetadata{State: codec.StateActive, Provenance: codec.ProvenanceRecord{Event: CopyEvent}}
+			copyRecord := func(id [16]byte, title string) {
+				t.Helper()
+				in.ID, in.Concept = id, title
+				submit(PrepareRecord(in, meta, e.clock))
+			}
+			copyRecord(boat, "boat")
+			copyRecord(dock, "dock")
+			copyRecord(ferry, "ferry")
+			submit(PrepareSoftDelete(first, nil))
+			e.clock.Advance(time.Hour)
+			now := e.clock.NowUnixNano()
+			if tc.link {
+				link, err := PrepareAssociation(tc.successor, tc.retire, codec.AssocEdge{RelType: codec.RelSupersedes, Weight: 1}, e.clock)
+				require.NoError(t, err)
+				stamp, err := PrepareStampValidUntil(tc.retire, &now, true)
+				require.NoError(t, err)
+				submit(PrepareBatch(link, stamp))
+			} else {
+				inputs := [][16]byte{tc.successor, tc.retire}
+				submit(PrepareConsolidateInto(domainPin(t, e.store, e.read), inputs, tc.successor, now))
+			}
+			owner, err := domainPin(t, e.store, e.read).Memories().PublicContentOwner(PublicContentKey(in.Content, 0, false, 0, false), now)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, owner)
+		})
+	}
 }
 
 func TestCopyDefersOnlyNativeContentOwner(t *testing.T) {

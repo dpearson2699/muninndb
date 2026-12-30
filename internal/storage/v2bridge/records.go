@@ -292,15 +292,24 @@ func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, matches []storag
 }
 
 type contentSelection struct {
-	byKey    map[[32]byte]id
-	released map[id][2][32]byte
+	byKey     map[[32]byte]id
+	released  map[id][2][32]byte
+	unindexed map[[32]byte]id
 }
 
-func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string, superseded map[id]bool) (contentSelection, error) {
+type mergeDestination struct {
+	superseded map[id]bool
+	copied     map[id]uint64
+}
+
+func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]byte]string, dest *mergeDestination) (contentSelection, error) {
 	memories := v.Memories()
 	owners := contentSelection{byKey: make(map[[32]byte]id, len(wanted))}
-	if len(superseded) > 0 {
+	var superseded map[id]bool
+	if dest != nil {
+		superseded = dest.superseded
 		owners.released = make(map[id][2][32]byte)
+		owners.unindexed = make(map[[32]byte]id)
 	}
 	bodies := make(map[string]bool)
 	for key, body := range wanted {
@@ -346,20 +355,31 @@ func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]b
 		if err != nil || !current {
 			return false, err
 		}
-		if superseded[k] {
-			owners.released[k] = [2][32]byte{key, v2.NativeContentKey(h.Concept, key)}
-			return false, nil
+		if dest != nil {
+			if superseded[k] {
+				owners.released[k] = [2][32]byte{key, v2.NativeContentKey(h.Concept, key)}
+				return false, nil
+			}
+			if _, copied := dest.copied[k]; copied {
+				return false, nil
+			}
 		}
-		native, err := memories.OwnsContentWindow(h, from, hasFrom, nowNs)
+		slot, err := memories.ContentWindowOwner(h, from, hasFrom, nowNs)
 		if err != nil {
 			return false, err
 		}
+		available := slot == (id{}) || superseded[slot]
 		if wanted == nil {
-			if native {
-				nativeKey := v2.NativeContentKey(h.Concept, key)
-				if _, found := owners.byKey[nativeKey]; !found {
+			nativeKey := v2.NativeContentKey(h.Concept, key)
+			if h.HasOwnerHash && h.OwnerHash == v2.NativeContentHash(h.Concept, body) {
+				if slot == k || available && owners.byKey[nativeKey] == (id{}) {
 					owners.byKey[nativeKey] = k
+					if dest != nil && slot == (id{}) {
+						owners.unindexed[nativeKey] = k
+					}
 				}
+			} else if dest == nil && slot == k {
+				fallback[nativeKey] = k
 			}
 			if _, selected := owners.byKey[key]; selected {
 				return false, nil
@@ -373,7 +393,7 @@ func contentOwners(ctx context.Context, v v2.View, nowNs int64, wanted map[[32]b
 				return false, nil
 			}
 		}
-		if native {
+		if slot == k || available {
 			owners.byKey[key] = k
 			return wanted != nil && len(owners.byKey) == len(wanted), nil
 		}

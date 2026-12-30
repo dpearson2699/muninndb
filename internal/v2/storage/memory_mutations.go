@@ -270,6 +270,7 @@ func PrepareFlagContradiction(a, b [16]byte) (*PreparedFlagContradiction, error)
 
 type RecordMetadata struct {
 	ContentOwner              [16]byte
+	ContentChecked            bool
 	SkipNativeOwner           bool
 	Superseded                bool
 	ExpectedUpsertOwner       [16]byte

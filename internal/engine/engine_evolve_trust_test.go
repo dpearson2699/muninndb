@@ -578,15 +578,16 @@ var evolveFieldBuckets = map[string]map[string]string{
 	},
 	// Owned by the verb itself: identity, lifecycle, and the valid-time axis.
 	"structural": {
-		"InitialSpace": "only a first write to an empty space initializes its manifest",
-		"DedupMode":    "the write chooses the lookup to update, either ordinary content or an explicit upsert key",
-		"ID":           "a new ULID; the successor is a new record linked by a supersedes association",
-		"CreatedAt":    "when this revision was created",
-		"UpdatedAt":    "same instant",
-		"State":        "StateActive; the predecessor is soft-deleted in the same batch",
-		"Associations": "engram-engram edges are written as keyspace rows in the batch, never as a carried slice on the struct",
-		"ValidFrom":    "the effectiveAt boundary; old.ValidUntil = new.ValidFrom (half-open windows meet exactly)",
-		"ValidUntil":   "open on the successor by construction — it is the current version",
+		"ContentChecked": "only a write that already checked its body and validity interval may skip the duplicate search",
+		"InitialSpace":   "only a first write to an empty space initializes its manifest",
+		"DedupMode":      "the write chooses the lookup to update, either ordinary content or an explicit upsert key",
+		"ID":             "a new ULID; the successor is a new record linked by a supersedes association",
+		"CreatedAt":      "when this revision was created",
+		"UpdatedAt":      "same instant",
+		"State":          "StateActive; the predecessor is soft-deleted in the same batch",
+		"Associations":   "engram-engram edges are written as keyspace rows in the batch, never as a carried slice on the struct",
+		"ValidFrom":      "the effectiveAt boundary; old.ValidUntil = new.ValidFrom (half-open windows meet exactly)",
+		"ValidUntil":     "open on the successor by construction — it is the current version",
 	},
 }
 

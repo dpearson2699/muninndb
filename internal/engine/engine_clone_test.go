@@ -13,6 +13,7 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -630,6 +631,10 @@ func TestMergeReplacesContentOwner(t *testing.T) {
 	moved := write("harbor", "ferry", "Pier two", at)
 	earlier := write("harbor", "ferry", "Pier three", at)
 	alternative := write("river", "crossing", "Pier two", at)
+	interrupted := write("harbor", "ferry", "Pier six", at)
+	sameTitle := write("harbor", "ferry", "Pier seven", at)
+	survivor := write("river", "crossing", "Pier six", at.AddDate(1, 0, 0))
+	native := write("river", "ferry", "Pier seven", at.AddDate(1, 0, 0))
 	e.WaitWriteTimeIdle()
 	wait(e.StartClone(ctx, "harbor", "branch"))
 	wait(e.StartMerge(ctx, "river", "harbor", false))
@@ -643,24 +648,36 @@ func TestMergeReplacesContentOwner(t *testing.T) {
 	_, err = e.Evolve(ctx, "branch", earlier, "Pier five", "move", nil, "ferry")
 	require.NoError(t, err)
 	backdated := write("branch", "ferry", "Pier three", at.AddDate(-1, 0, 0))
+	_, err = e.Evolve(ctx, "branch", interrupted, "Pier eight", "move", nil, "ferry")
+	require.NoError(t, err)
+	incoming := write("branch", "gondola", "Pier six", at.AddDate(2, 0, 0))
+	_, err = e.Evolve(ctx, "branch", sameTitle, "Pier nine", "move", nil, "ferry")
+	require.NoError(t, err)
 	e.WaitWriteTimeIdle()
-	partial, cancel := context.WithCancel(ctx)
-	defer cancel()
 	dest := store.VaultPrefix("harbor")
-	copied, err := store.MergeVaultData(partial, store.VaultPrefix("branch"), dest, func(int64) { cancel() })
-	require.ErrorIs(t, err, context.Canceled)
-	require.EqualValues(t, 1, copied)
-	earlyID, err := storage.ParseULID(backdated)
-	require.NoError(t, err)
-	early, err := store.GetEngramUncached(ctx, dest, earlyID)
-	require.NoError(t, err)
-	require.NotNil(t, early)
+	for _, expected := range []string{backdated, incoming} {
+		partial, cancel := context.WithCancel(ctx)
+		copied, err := store.MergeVaultData(partial, store.VaultPrefix("branch"), dest, func(int64) { cancel() })
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.EqualValues(t, 1, copied)
+		id, err := storage.ParseULID(expected)
+		require.NoError(t, err)
+		landed, err := store.GetEngramUncached(ctx, dest, id)
+		require.NoError(t, err)
+		require.NotNil(t, landed)
+	}
 	wait(e.StartMerge(ctx, "branch", "harbor", false))
 	require.Equal(t, alternative, write("harbor", "crossing", "Pier two", at))
-	for _, tc := range []struct{ body, want string }{{"Pier one", next.String()}, {"Pier three", backdated}} {
+	assert.Equal(t, survivor, write("harbor", "crossing", "Pier six", at), "public write after retry")
+	for _, tc := range []struct{ body, want string }{
+		{"Pier one", next.String()},
+		{"Pier three", backdated},
+		{"Pier seven", native},
+	} {
 		id, err := store.WriteEngram(ctx, dest, &storage.Engram{Concept: "ferry", Content: tc.body, DedupMode: storage.DedupByContent})
 		require.NoError(t, err)
-		require.Equal(t, tc.want, id.String())
+		require.Equal(t, tc.want, id.String(), tc.body)
 	}
 }
 

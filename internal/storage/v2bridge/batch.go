@@ -140,6 +140,7 @@ func (b *StoreBatch) writeRecord(ctx context.Context, ws [8]byte, e *storage.Eng
 		row.Detail = string(raw)
 	}
 	meta := recordMetadata(e, row)
+	meta.ContentChecked = e.ContentChecked
 	meta.ExpectedUpsertOwner = expectedOwner
 	if len(in.Embedding) > 0 && !pendingSpace {
 		meta.Stages = []codec.DigestState{{

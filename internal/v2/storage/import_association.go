@@ -86,8 +86,42 @@ func PrepareImportOrdinal(o codec.Ordinal) (Prepared, error) {
 
 const PendingLinkPrefix = "pending links "
 
-type importLinkProgress struct {
+const transferPrefix = "pending transfer "
+
+type ImportProgress struct {
+	Transfer string
+	Links    string
+}
+
+func (p ImportProgress) Detail() string {
+	if p.Transfer == "" {
+		return p.Links
+	}
+	detail := transferPrefix + p.Transfer
+	if p.Links != "" {
+		detail += "\n" + p.Links
+	}
+	return detail
+}
+
+func importProgress(row codec.ProvenanceRecord) ImportProgress {
+	var p ImportProgress
+	if !isCopy(row.Event) {
+		return p
+	}
+	detail := row.Detail
+	if rest, found := strings.CutPrefix(detail, transferPrefix); found {
+		p.Transfer, detail, _ = strings.Cut(rest, "\n")
+	}
+	if strings.HasPrefix(detail, PendingLinkPrefix) {
+		p.Links = detail
+	}
+	return p
+}
+
+type importProgressChange struct {
 	id             [16]byte
+	transfer       string
 	expected, next string
 }
 
@@ -95,33 +129,47 @@ func PrepareAdvanceImportLinks(id [16]byte, marker string, completed, next int, 
 	if id == [16]byte{} || !strings.HasPrefix(marker, PendingLinkPrefix) || completed < 0 || next <= completed {
 		return nil, ErrInvalidRequest
 	}
-	p := importLinkProgress{id: id, expected: marker}
+	p := importProgressChange{id: id, expected: marker}
 	if completed > 0 {
 		p.expected += "/" + strconv.Itoa(completed)
 	}
 	if !done {
 		p.next = marker + "/" + strconv.Itoa(next)
 	}
-	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImportLinks), nil
+	return newMutation(cmdDomain, p, len(p.expected)+len(p.next), advanceImport), nil
 }
 
-func (m *viewMemories) PendingImportLinks(id [16]byte) (string, error) {
-	_, row, err := m.validity().origin(id)
-	if err != nil || !isCopy(row.Event) || !strings.HasPrefix(row.Detail, PendingLinkPrefix) {
-		return "", err
+func PrepareFinishTransfer(id [16]byte, transfer string) (Prepared, error) {
+	if id == [16]byte{} || transfer == "" {
+		return nil, ErrInvalidRequest
 	}
-	return row.Detail, nil
+	p := importProgressChange{id: id, transfer: transfer}
+	return newMutation(cmdDomain, p, len(transfer), advanceImport), nil
 }
 
-func advanceImportLinks(w *cmdScratch, s prefix.Scope, _ int64, p importLinkProgress) (any, error) {
+func (m *viewMemories) PendingImport(id [16]byte) (ImportProgress, error) {
+	_, row, err := m.validity().origin(id)
+	return importProgress(row), err
+}
+
+func advanceImport(w *cmdScratch, s prefix.Scope, _ int64, p importProgressChange) (any, error) {
 	key, record, err := w.validity(s).origin(p.id)
 	if err != nil {
 		return nil, err
 	}
-	if !isCopy(record.Event) || record.Detail != p.expected {
-		return nil, ErrConflict
+	progress := importProgress(record)
+	if p.transfer != "" {
+		if progress.Transfer != p.transfer {
+			return nil, ErrConflict
+		}
+		progress.Transfer = ""
+	} else {
+		if progress.Links != p.expected {
+			return nil, ErrConflict
+		}
+		progress.Links = p.next
 	}
-	record.Detail = p.next
+	record.Detail = progress.Detail()
 	raw, err := codec.EncodeProvenance(record)
 	if err != nil {
 		return nil, err

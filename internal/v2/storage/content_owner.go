@@ -79,20 +79,37 @@ func matchesPublicContent(r contentReader, id [16]byte, key [32]byte, nowNs int6
 	if err != nil || h == nil {
 		return false, err
 	}
-	stored, found, err := storedPublicKey(r, h)
+	stored, _, found, err := storedPublicContent(r, h)
 	return found && stored == key, err
 }
 
-func storedPublicKey(r contentReader, h *codec.HeaderV2) ([32]byte, bool, error) {
+func storedPublicContent(r contentReader, h *codec.HeaderV2) ([32]byte, string, bool, error) {
 	body, found, err := r.getBodyWithRev(h.ID, h.BodyRev)
 	if err != nil || !found {
-		return [32]byte{}, false, err
+		return [32]byte{}, "", false, err
 	}
 	hasFrom, err := r.validity().explicitStart(h, body)
 	if err != nil {
-		return [32]byte{}, false, err
+		return [32]byte{}, "", false, err
 	}
-	return PublicContentKey(body, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()), true, nil
+	return PublicContentKey(body, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()), body, true, nil
+}
+
+func (r *scratchLineageReader) preservePublicContent(id, lineageID [16]byte, nowNs int64) error {
+	h, found, err := r.GetHeader(id)
+	if err != nil || !found || !EligibleContentOwner(h, nowNs) {
+		return err
+	}
+	h.LineageID = lineageID
+	key, body, found, err := storedPublicContent(r, h)
+	if err != nil || !found {
+		return err
+	}
+	ptr, found, err := r.ownerPointer(prefix.ContentOwnerKey(r.scope, key))
+	if err != nil || found && ptr.OwnerID == h.ID {
+		return err
+	}
+	return r.claimPublicWithLegacy(key, body, [16]byte{}, nowNs)
 }
 
 func publicContentOwner(r contentReader, key [32]byte, nowNs int64) ([16]byte, error) {
@@ -155,14 +172,17 @@ func ownerWindow(r contentReader, h *codec.HeaderV2) ([32]byte, error) {
 	return contentWindowHash(h.OwnerHash, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()), nil
 }
 
-func (m *viewMemories) OwnsContentWindow(h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) (bool, error) {
-	return ownsContentWindow(m, h, from, hasFrom, nowNs)
+func (m *viewMemories) ContentWindowOwner(h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) ([16]byte, error) {
+	return contentWindowOwner(m, h, from, hasFrom, nowNs)
 }
 
-func ownsContentWindow(r contentReader, h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) (bool, error) {
+func contentWindowOwner(r contentReader, h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) ([16]byte, error) {
 	window := contentWindowHash(h.OwnerHash, from, hasFrom, h.ValidUntilNs, h.HasValidUntil())
 	slot, err := resolveContentOwner(r, h.OwnerHash, window, nowNs)
-	return slot.match != nil && slot.match.ID == h.ID, err
+	if err != nil || slot.match == nil {
+		return [16]byte{}, err
+	}
+	return slot.match.ID, nil
 }
 
 type contentOwnerSlot struct {
@@ -249,7 +269,7 @@ func (r *scratchLineageReader) claimStoredContent(id [16]byte, key *[32]byte, no
 	if err != nil || h == nil {
 		return err
 	}
-	public, found, err := storedPublicKey(r, h)
+	public, body, found, err := storedPublicContent(r, h)
 	if err != nil || !found {
 		return err
 	}
@@ -258,7 +278,7 @@ func (r *scratchLineageReader) claimStoredContent(id [16]byte, key *[32]byte, no
 			return err
 		}
 	}
-	if key != nil && *key != NativeContentKey(h.Concept, public) {
+	if key != nil && (*key != NativeContentKey(h.Concept, public) || h.OwnerHash != NativeContentHash(h.Concept, body)) {
 		return nil
 	}
 	window, err := ownerWindow(r, h)
@@ -343,22 +363,52 @@ func (r *scratchLineageReader) claimPublicWithLegacy(key [32]byte, content strin
 	if err != nil || owner != [16]byte{} {
 		return err
 	}
-	owner, err = r.legacyContentOwner(key, content, id, nowNs)
+	matches, err := r.unindexedContent(key, content, id, nil, nowNs)
 	if err != nil {
 		return err
 	}
-	if owner == [16]byte{} {
-		owner = id
+	if matches.public != [16]byte{} {
+		id = matches.public
 	}
-	return writeContentOwnerScratch(r.scratch, prefix.ContentOwnerKey(r.scope, key), owner)
+	if id == [16]byte{} {
+		return nil
+	}
+	return writeContentOwnerScratch(r.scratch, prefix.ContentOwnerKey(r.scope, key), id)
 }
 
-func (r *scratchLineageReader) legacyContentOwner(key [32]byte, content string, except [16]byte, nowNs int64) ([16]byte, error) {
-	var native, fallback [16]byte
+type contentMatches struct {
+	public [16]byte
+	native *codec.HeaderV2
+}
+
+func (r *scratchLineageReader) recoverContent(slot contentOwnerSlot, key [32]byte, content string, nativeHash [32]byte, nowNs int64) (*codec.HeaderV2, error) {
+	matches, err := r.unindexedContent(key, content, [16]byte{}, &nativeHash, nowNs)
+	if err != nil {
+		return nil, err
+	}
+	if matches.public != [16]byte{} {
+		if err := r.claimPublic(key, matches.public, [16]byte{}, nowNs); err != nil {
+			return nil, err
+		}
+	}
+	if matches.native == nil {
+		return nil, nil
+	}
+	return matches.native, slot.claim(r.scratch, matches.native.ID)
+}
+
+func (r *scratchLineageReader) unindexedContent(key [32]byte, content string, except [16]byte, nativeHash *[32]byte, nowNs int64) (contentMatches, error) {
+	var matches contentMatches
+	var fallback [16]byte
 	visit := func(k, raw []byte) error {
 		_, id, err := prefix.ParseBodyV2Key(k)
-		if err != nil || id == except || bytes.Compare(id[:], native[:]) <= 0 {
+		if err != nil || id == except {
 			return err
+		}
+		wantPublic := bytes.Compare(id[:], matches.public[:]) > 0
+		wantNative := nativeHash != nil && (matches.native == nil || bytes.Compare(id[:], matches.native.ID[:]) > 0)
+		if !wantPublic && !wantNative {
+			return nil
 		}
 		body, err := codec.DecodeBodyV2(raw)
 		if err != nil || string(body.Content) != content {
@@ -372,12 +422,17 @@ func (r *scratchLineageReader) legacyContentOwner(key [32]byte, content string, 
 		if err != nil || PublicContentKey(content, h.ValidFromNs, hasFrom, h.ValidUntilNs, h.HasValidUntil()) != key {
 			return err
 		}
-		owns, err := ownsContentWindow(r, h, h.ValidFromNs, hasFrom, nowNs)
+		owner, err := contentWindowOwner(r, h, h.ValidFromNs, hasFrom, nowNs)
 		if err != nil {
 			return err
 		}
-		if owns {
-			native = id
+		if owner == id || owner == [16]byte{} {
+			if wantPublic {
+				matches.public = id
+			}
+			if wantNative && h.OwnerHash == *nativeHash {
+				matches.native = h
+			}
 		} else if bytes.Compare(id[:], fallback[:]) > 0 {
 			fallback = id
 		}
@@ -387,7 +442,7 @@ func (r *scratchLineageReader) legacyContentOwner(key [32]byte, content string, 
 	bounds := prefix.VaultKindRange(prefix.VaultAuthoritative, r.scope, prefix.KindAuthBodyV2)
 	it, err := w.base.NewIter(&pebble.IterOptions{LowerBound: bounds.Lower, UpperBound: bounds.Upper})
 	if err != nil {
-		return [16]byte{}, err
+		return contentMatches{}, err
 	}
 	for ok := it.Last(); ok; ok = it.Prev() {
 		k := it.Key()
@@ -398,24 +453,24 @@ func (r *scratchLineageReader) legacyContentOwner(key [32]byte, content string, 
 			continue
 		}
 		if err := visit(k, it.Value()); err != nil {
-			return [16]byte{}, errors.Join(err, it.Close())
+			return contentMatches{}, errors.Join(err, it.Close())
 		}
-		if native != [16]byte{} {
+		if matches.public != [16]byte{} && (nativeHash == nil || matches.native != nil) {
 			break
 		}
 	}
 	if err := errors.Join(it.Error(), it.Close()); err != nil {
-		return [16]byte{}, err
+		return contentMatches{}, err
 	}
 	for k, raw := range w.sets {
 		if strings.HasPrefix(k, string(bounds.Lower)) {
 			if err := visit([]byte(k), raw); err != nil {
-				return [16]byte{}, err
+				return contentMatches{}, err
 			}
 		}
 	}
-	if native != [16]byte{} {
-		return native, nil
+	if matches.public == [16]byte{} {
+		matches.public = fallback
 	}
-	return fallback, nil
+	return matches, nil
 }

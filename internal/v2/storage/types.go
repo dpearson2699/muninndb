@@ -239,7 +239,7 @@ type MemoryReader interface {
 	CreatedBefore(ctx context.Context, cutoffNs int64, limit int) ([][16]byte, error)
 	ContentValidFrom(h *codec.HeaderV2, content string) (int64, bool, error)
 	PublicContentOwner(key [32]byte, nowNs int64) ([16]byte, error)
-	OwnsContentWindow(h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) (bool, error)
+	ContentWindowOwner(h *codec.HeaderV2, from int64, hasFrom bool, nowNs int64) ([16]byte, error)
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)
@@ -247,7 +247,7 @@ type MemoryReader interface {
 	GetLease(id [16]byte) (codec.AdvisoryLease, bool, error)
 	GetDigestState(id [16]byte, stage uint8, spaceID [32]byte) (codec.DigestState, bool, error)
 	ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error)
-	PendingImportLinks(id [16]byte) (string, error)
+	PendingImport(id [16]byte) (ImportProgress, error)
 	EligibleForDedup(h *codec.HeaderV2, content string) (bool, error)
 	IsRetired(id [16]byte) (bool, error)
 	IsHardDeleted(id [16]byte) (bool, error)
@@ -620,7 +620,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 		frozen:         true,
 		id:             id,
 		dedupByContent: in.DedupByContent,
-		contentHash:    hashLengthDelimited(concept, content),
+		contentHash:    NativeContentHash(concept, content),
 		concept:        concept,
 		content:        content,
 		encodedBody:    encodedBody,
@@ -1040,7 +1040,7 @@ func PrepareEvolve(in EvolveInput, clock policy.Clock) (*PreparedEvolve, error) 
 		newConcept:      newConcept,
 		newContent:      newContent,
 		encodedBody:     encodedBody,
-		contentHash:     hashLengthDelimited(newConcept, newContent),
+		contentHash:     NativeContentHash(newConcept, newContent),
 		newTags:         tags,
 		replaceTags:     in.ReplaceTags,
 		newEntities:     entities,
@@ -1929,6 +1929,10 @@ type ClearVaultResult struct {
 	VaultID          [16]byte
 	OldIncarnationID [16]byte
 	NewIncarnationID [16]byte
+}
+
+func NativeContentHash(concept, content string) [32]byte {
+	return hashLengthDelimited(concept, content)
 }
 
 func hashLengthDelimited(parts ...string) [32]byte {

@@ -182,6 +182,7 @@ func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []pen
 			duplicates[i] = first
 			continue
 		}
+		item.eng.ContentChecked = true
 		p, err := e.prepareNewWrite(ctx, k.ws, b.requests[i], item.eng, now)
 		if err != nil {
 			b.errs[i] = err

@@ -368,7 +368,16 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		if err != nil {
 			return RememberResult{}, err
 		}
-		if existing := slot.match; existing != nil && !copying && !evolving {
+		reuse := !copying && !evolving
+		checked := cmd.initial != nil && cmd.initial.ContentChecked
+		if reuse && slot.match == nil && !checked && !historical {
+			key := PublicContentKey(cmd.content, cmd.validFromNs, explicit, cmd.validUntilNs, cmd.hasValidUntil)
+			slot.match, err = reader.recoverContent(slot, key, cmd.content, cmd.contentHash, nowNs)
+			if err != nil {
+				return RememberResult{}, err
+			}
+		}
+		if existing := slot.match; existing != nil && reuse {
 			if err := writeReceiptIfNeeded(scratch, scope, cmd, existing.ID, nowNs); err != nil {
 				return RememberResult{}, err
 			}
@@ -591,7 +600,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		if err != nil {
 			return RememberResult{}, err
 		}
-		if !skipNative && (slot.match == nil || evolving) {
+		if !skipNative && slot.match == nil {
 			if err := slot.claim(scratch, hdr.ID); err != nil {
 				return RememberResult{}, err
 			}
@@ -1379,6 +1388,11 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 		}
 		return ConsolidateResult{}, err
 	}
+	if cmd.create == nil {
+		if err := lr.preservePublicContent(cmd.mergedID, plan.LineageID, nowNs); err != nil {
+			return ConsolidateResult{}, err
+		}
+	}
 	if err := applyLineagePlanScratch(scratch, scope, &stats, plan, nowNs); err != nil {
 		return ConsolidateResult{}, err
 	}
@@ -1417,7 +1431,7 @@ func (s *Store) execConsolidate(scratch *cmdScratch, grant policy.Grant, scope p
 }
 
 func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedLink, nowNs int64) (LinkResult, error) {
-	source, found, err := readHeaderScratch(scratch, scope, cmd.sourceID)
+	_, found, err := readHeaderScratch(scratch, scope, cmd.sourceID)
 	if err != nil {
 		return LinkResult{}, err
 	}
@@ -1464,19 +1478,17 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		lineageID = plan.LineageID
 		noOp = plan.NoOp
 		if !plan.NoOp {
+			if cmd.effectiveAtNs != nil {
+				if err := lr.preservePublicContent(cmd.sourceID, plan.LineageID, nowNs); err != nil {
+					return LinkResult{}, err
+				}
+			}
 			if err := applyLineagePlanScratch(scratch, scope, &stats, plan, nowNs); err != nil {
 				return LinkResult{}, err
 			}
-			if cmd.effectiveAtNs != nil && EligibleContentOwner(source, nowNs) {
-				source.LineageID = plan.LineageID
-				key, ok, err := storedPublicKey(lr, source)
-				if err != nil {
+			if cmd.effectiveAtNs != nil {
+				if err := lr.claimStoredContent(cmd.sourceID, nil, nowNs); err != nil {
 					return LinkResult{}, err
-				}
-				if ok {
-					if err := lr.claimPublic(key, source.ID, [16]byte{}, nowNs); err != nil {
-						return LinkResult{}, err
-					}
 				}
 			}
 			if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
