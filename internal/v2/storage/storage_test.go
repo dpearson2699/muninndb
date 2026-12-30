@@ -510,7 +510,7 @@ func TestCOG24TransactionalFTSZeroDriftAcross100Retags(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer vAfter.Close()
-	live, shadows, err := vAfter.Keywords().SearchLive("xylophone interferometer", 10, 16)
+	live, shadows, err := vAfter.Keywords().SearchLive("xylophone interferometer", 10, 16, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -78,29 +78,13 @@ func PreparePutIdempotencyReceipt(op string, rec codec.IdempotencyReceipt) (*Pre
 	return putRow(cmdDomain, prefix.IdempotencyReceiptKey(prefix.Scope{}, sha256.Sum256([]byte(op))), rec, codec.EncodeIdempotencyReceipt)
 }
 
-func LookupReceipt(v View, op string) (codec.IdempotencyReceipt, bool, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return codec.IdempotencyReceipt{}, false, ErrInvalidRequest
-	}
+func (p *pinnedView) LookupReceipt(op string) (codec.IdempotencyReceipt, bool, error) {
 	return readSpaceRow(p, prefix.IdempotencyReceiptKey(p.scope, sha256.Sum256([]byte(op))), func(_, raw []byte) (codec.IdempotencyReceipt, error) { return codec.DecodeIdempotencyReceipt(raw) })
 }
 
-func LookupUpsertKey(v View, hash [32]byte) ([16]byte, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return [16]byte{}, ErrInvalidRequest
-	}
+func (p *pinnedView) LookupUpsertKey(hash [32]byte) ([16]byte, error) {
 	owner, _, err := readSpaceRow(p, prefix.UpsertOwnerKey(p.scope, hash), func(_, raw []byte) (codec.OwnerPointer, error) { return codec.DecodeOwnerPointer(raw) })
 	return owner.OwnerID, err
-}
-
-func DiskSize(v View) int64 {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return 0
-	}
-	return int64(p.store.db.Metrics().DiskSpaceUsage())
 }
 
 type upsertOwner struct {
@@ -283,11 +267,7 @@ func PrepareRecord(in RememberInput, meta RecordMetadata, clock policy.Clock) (*
 	return p, nil
 }
 
-func LookupRecallEvent(v View, key [16]byte) (codec.RecallEvent, bool, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return codec.RecallEvent{}, false, ErrInvalidRequest
-	}
+func (p *pinnedView) GetRecallEvent(key [16]byte) (codec.RecallEvent, bool, error) {
 	return readRow(p, prefix.RecallEventKey(p.scope, key), codec.DecodeRecallEvent)
 }
 

@@ -180,8 +180,8 @@ func (m *viewMemories) cacheKey(id [16]byte, bodyRev uint64) bodyCacheKey {
 		BodyRev:       bodyRev,
 	}
 }
-func CacheAccessTime(view View, h *codec.HeaderV2, stamp int64) int64 {
-	m := (*viewMemories)(view.(*pinnedView))
+
+func (m *viewMemories) CacheAccessTime(h *codec.HeaderV2, stamp int64) int64 {
 	cache := m.store.bodyCache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -195,6 +195,7 @@ func CacheAccessTime(view View, h *codec.HeaderV2, stamp int64) int64 {
 	}
 	return entry.lastAccessNs
 }
+
 func (m *viewMemories) getBodyWithRev(id [16]byte, bodyRev uint64) (string, bool, error) {
 	key := m.cacheKey(id, bodyRev)
 	readOnly := m.observe || m.grant.ReadOnly()
@@ -805,8 +806,13 @@ func (k *viewKeywords) SearchIncludingArchived(query string, topK int) ([]Scored
 	return live, err
 }
 
-func (k *viewKeywords) SearchLive(query string, topK int, shadowBudget int) ([]ScoredID, []ScoredID, error) {
-	return searchFTS(k.root.snap, k.scope, query, topK, (*pinnedView)(k).isRetiredByID, shadowBudget)
+func (k *viewKeywords) SearchLive(query string, topK, shadowBudget int, retired func([16]byte) bool) ([]ScoredID, []ScoredID, error) {
+	return searchFTS(k.root.snap, k.scope, query, topK, func(key [16]byte) (bool, error) {
+		if retired != nil && retired(key) {
+			return true, nil
+		}
+		return (*pinnedView)(k).isRetiredByID(key)
+	}, shadowBudget)
 }
 
 func (k *viewKeywords) Stats() (codec.FTSStats, error) {
@@ -1314,27 +1320,7 @@ func cosineWithNormalizedQuery(qNorm, v []float32) (float64, bool) {
 	return dot / math.Sqrt(normSq), true
 }
 
-func SearchKeywordsLive(v View, query string, topK, shadowBudget int, retired func([16]byte) bool) ([]ScoredID, []ScoredID, error) {
-	if retired == nil {
-		return v.Keywords().SearchLive(query, topK, shadowBudget)
-	}
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return nil, nil, ErrInvalidRequest
-	}
-	return searchFTS(p.root.snap, p.scope, query, topK, func(key [16]byte) (bool, error) {
-		if retired(key) {
-			return true, nil
-		}
-		return p.isRetiredByID(key)
-	}, shadowBudget)
-}
-
-func Retain(v View, observe bool) (View, error) {
-	p, ok := v.(*pinnedView)
-	if !ok {
-		return nil, ErrInvalidRequest
-	}
+func (p *pinnedView) Retain(observe bool) (View, error) {
 	p.store.pubMu.Lock()
 	defer p.store.pubMu.Unlock()
 	if p.closed.Load() {
@@ -1344,6 +1330,11 @@ func Retain(v View, observe bool) (View, error) {
 	return &pinnedView{store: p.store, root: p.root, grant: p.grant, scope: p.scope, observe: p.observe || observe}, nil
 }
 
-func Metrics(v View) *pebble.Metrics { return v.(*pinnedView).store.db.Metrics() }
+func (v *pinnedView) Metrics() *pebble.Metrics { return v.store.db.Metrics() }
 
-func Checkpoint(v View, path string) error { return v.(*pinnedView).store.db.Checkpoint(path) }
+func (v *pinnedView) Checkpoint(path string) error {
+	if !v.admin() {
+		return policy.ErrPermissionDenied
+	}
+	return v.store.db.Checkpoint(path)
+}

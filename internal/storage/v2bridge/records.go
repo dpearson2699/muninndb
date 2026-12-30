@@ -220,7 +220,7 @@ func (s *Store) GetUpsertKey(ctx context.Context, ws [8]byte, hash [32]byte) (id
 		return id{}, emptyVaultError(err)
 	}
 	defer v.Close()
-	return v2.LookupUpsertKey(v, hash)
+	return v.LookupUpsertKey(hash)
 }
 
 func (s *Store) IsCurrentHead(ctx context.Context, ws [8]byte, key id) (bool, error) {
@@ -302,7 +302,7 @@ func (s *Store) CheckIdempotency(ctx context.Context, op string) (*storage.Idemp
 		if err != nil {
 			return nil, err
 		}
-		rec, ok, err := v2.LookupReceipt(v, op)
+		rec, ok, err := v.LookupReceipt(op)
 		v.Close()
 		if err != nil {
 			return nil, err

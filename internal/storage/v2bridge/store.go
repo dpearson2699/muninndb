@@ -85,12 +85,7 @@ func (s *Store) catalog(ctx context.Context) (v2.View, error) {
 }
 
 func (s *Store) DiskSize() int64 {
-	v, err := s.catalog(context.Background())
-	if err != nil {
-		return 0
-	}
-	defer v.Close()
-	return v2.DiskSize(v)
+	return int64(s.Metrics().DiskSpaceUsage())
 }
 
 func (s *Store) VaultPrefix(name string) [8]byte {
@@ -241,7 +236,7 @@ func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 		if snap.view == nil {
 			return nil, v2.ErrVaultNotFound
 		}
-		return v2.Retain(snap.view, storage.NoAccessCacheStampFromContext(ctx))
+		return snap.view.Retain(storage.NoAccessCacheStampFromContext(ctx))
 	}
 	g, err := s.resolve(ctx, ws, policy.OpRead, false)
 	if err != nil {

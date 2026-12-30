@@ -182,6 +182,7 @@ type View interface {
 	ListPASTransitions(limit int) ([]codec.PASTransition, error)
 	ListEpisodes(limit int) ([]codec.Episode, error)
 	ListRecallEvents(limit int) ([]codec.RecallEvent, error)
+	GetRecallEvent(id [16]byte) (codec.RecallEvent, bool, error)
 	ListProspectiveIntents(limit int) ([]codec.ProspectiveIntent, error)
 	ListEntities(limit int) ([]codec.EntityRecord, error)
 	GetEpisode(id [16]byte) (codec.Episode, bool, error)
@@ -191,6 +192,10 @@ type View interface {
 	GetRecallReadOnlyHeader(id [16]byte) (codec.RecallReadOnlyHeader, bool, error)
 	GetRecallLabel(event, id [16]byte, cred [8]byte) (codec.RecallLabel, bool, error)
 	GetRecallDayMarker(day, id [16]byte, cred [8]byte) (codec.RecallDayMarker, bool, error)
+	ScanRecallMarkers(from, until [16]byte, fn func(codec.RecallDayMarker) error) error
+	ScanRecallLabels(fn func(codec.RecallLabel) error) error
+	LookupReceipt(op string) (codec.IdempotencyReceipt, bool, error)
+	LookupUpsertKey(hash [32]byte) ([16]byte, error)
 	ListEpisodeFrames(id [16]byte) ([]codec.EpisodeFrame, error)
 	ListOrdinals(parent [16]byte) ([]codec.Ordinal, error)
 	ListWorkJobs(dueBeforeNs int64, limit int) ([]codec.WorkJob, error)
@@ -219,8 +224,11 @@ type View interface {
 	Vectors() VectorReader
 	Entities() EntityReader
 	Stats() (codec.VaultStats, error)
+	Metrics() *pebble.Metrics
+	Checkpoint(path string) error
 	ExportAuthoritative(ctx context.Context) ([]KV, error)
 	Policy() policy.Resolved
+	Retain(observe bool) (View, error)
 	Close() error
 }
 
@@ -233,6 +241,7 @@ type MemoryReader interface {
 	GetHeader(id [16]byte) (*codec.HeaderV2, bool, error)
 	GetBody(id [16]byte) (string, bool, error)
 	Get(id [16]byte) (*codec.HeaderV2, string, bool, error)
+	CacheAccessTime(h *codec.HeaderV2, stamp int64) int64
 	GetLease(id [16]byte) (codec.AdvisoryLease, bool, error)
 	GetDigestState(id [16]byte, stage uint8, spaceID [32]byte) (codec.DigestState, bool, error)
 	ListProvenance(id [16]byte) ([]codec.ProvenanceRecord, error)
@@ -262,13 +271,14 @@ type RelationReader interface {
 	GetForward(src [16]byte, limit int) ([]AssocRecord, error)
 	GetReverse(dst [16]byte, limit int) ([]AssocRecord, error)
 	HasSuperseder(dst [16]byte) (bool, error)
+	HasArchivedEdges(src [16]byte) (bool, error)
 	GetRankingNeighbors(id [16]byte, limit int) ([]AssocRecord, error)
 }
 
 type KeywordReader interface {
 	SearchIncludingArchived(query string, topK int) ([]ScoredID, error)
 	Search(query string, topK int) ([]ScoredID, error)
-	SearchLive(query string, topK int, shadowBudget int) (live, shadows []ScoredID, err error)
+	SearchLive(query string, topK, shadowBudget int, retired func([16]byte) bool) (live, shadows []ScoredID, err error)
 	Stats() (codec.FTSStats, error)
 	TermDF(term string) (uint64, bool, error)
 	DocLedger(id [16]byte) (codec.FTSDocLedger, bool, error)

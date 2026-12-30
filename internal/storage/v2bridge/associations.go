@@ -395,7 +395,7 @@ func (s *Store) ArchiveBloomMayContain(src [16]byte) bool {
 		if err != nil {
 			return true
 		}
-		found, err := v2.HasArchivedEdges(v, src)
+		found, err := v.Relations().HasArchivedEdges(src)
 		v.Close()
 		if err != nil || found {
 			return true
@@ -410,7 +410,7 @@ func (s *Store) RestoreArchivedEdges(ctx context.Context, ws [8]byte, src [16]by
 		return nil, emptyVaultError(err)
 	}
 	stamp := v.Stamp()
-	found, err := v2.HasArchivedEdges(v, src)
+	found, err := v.Relations().HasArchivedEdges(src)
 	v.Close()
 	if err != nil || !found {
 		return nil, err

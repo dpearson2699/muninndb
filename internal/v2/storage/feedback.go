@@ -102,8 +102,7 @@ func applyMarker(w *cmdScratch, s prefix.Scope, _ int64, in markerInput) (any, e
 	return MarkerResult{r, granted}, nil
 }
 
-func ScanRecallMarkers(view View, from, until [16]byte, fn func(codec.RecallDayMarker) error) error {
-	v := view.(*pinnedView)
+func (v *pinnedView) ScanRecallMarkers(from, until [16]byte, fn func(codec.RecallDayMarker) error) error {
 	lo := prefix.RecallDayMarkerKey(v.scope, from, [16]byte{}, [8]byte{})
 	hi := prefix.RecallDayMarkerKey(v.scope, until, [16]byte{}, [8]byte{})
 	return scanView(v, lo, hi, false, func(key, raw []byte) (bool, error) {
@@ -115,8 +114,7 @@ func ScanRecallMarkers(view View, from, until [16]byte, fn func(codec.RecallDayM
 	})
 }
 
-func ScanRecallLabels(view View, fn func(codec.RecallLabel) error) error {
-	v := view.(*pinnedView)
+func (v *pinnedView) ScanRecallLabels(fn func(codec.RecallLabel) error) error {
 	bounds := prefix.VaultKindRange(prefix.VaultPrivateState, v.scope, prefix.KindPrivRecallLabel)
 	return scanView(v, bounds.Lower, bounds.Upper, false, func(key, raw []byte) (bool, error) {
 		r, err := codec.DecodeDomainRow(key, raw, codec.DecodeRecallLabel)

@@ -80,7 +80,7 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			}
 		}
 		if h.Ownership == codec.OwnershipUpsert && h.HasOwnerHash {
-			owner, err := v2.LookupUpsertKey(v, h.OwnerHash)
+			owner, err := v.LookupUpsertKey(h.OwnerHash)
 			if err != nil {
 				return nil, err
 			}
@@ -249,7 +249,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		b := batch()
 		b.commands = []v2.Prepared{p}
 		if r.upsert != nil {
-			owner, err := v2.LookupUpsertKey(target, *r.upsert)
+			owner, err := target.LookupUpsertKey(*r.upsert)
 			if err != nil {
 				return result, err
 			}
@@ -449,7 +449,7 @@ func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, op
 				return err
 			}
 			if ok && h.HasOwnerHash && h.Ownership == codec.OwnershipUpsert {
-				owner, err := v2.LookupUpsertKey(v, h.OwnerHash)
+				owner, err := v.LookupUpsertKey(h.OwnerHash)
 				if err != nil {
 					return err
 				}

@@ -2,13 +2,17 @@ package v2bridge_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -32,13 +36,15 @@ func (b wrappedPins) Pin(ctx context.Context, grant policy.Grant) (v2.View, erro
 func TestLifecycleReadsThroughWrappedView(t *testing.T) {
 	ctx := t.Context()
 	at := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
-	s := v2bridge.New(wrappedPins{v2test.New(t)}, policy.NewManualClock(at.UnixNano()))
+	clock := policy.NewManualClock(at.UnixNano())
+	db := v2test.Open(t, v2.Options{Path: t.TempDir(), Clock: clock, BodyCacheCapacity: 4})
+	s := v2bridge.New(wrappedPins{db}, clock)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	ws := s.ResolveVaultPrefix("default")
-	for _, text := range []string{"apricot", "plum"} {
-		_, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: text, DedupMode: storage.DedupByContent})
-		require.NoError(t, err)
-	}
+	id, err := s.WriteEngram(ctx, ws, &storage.Engram{Concept: "fruit", Content: "apricot", DedupMode: storage.DedupByContent})
+	require.NoError(t, err)
+	plum, err := s.Remember(ctx, ws, v2.RememberInput{Concept: "fruit", Content: "plum", UpsertKey: "second", OpID: "write-plum"})
+	require.NoError(t, err)
 	row, err := s.FindDuplicate(ctx, ws, storage.ContentMatch{Content: "apricot"}, at)
 	require.NoError(t, err)
 	require.NotNil(t, row)
@@ -49,6 +55,107 @@ func TestLifecycleReadsThroughWrappedView(t *testing.T) {
 	capacity, err := s.CapacityCandidates(ctx, ws, 1, time.Time{})
 	require.NoError(t, err)
 	require.Equal(t, 1, capacity.Excess)
+
+	t.Run("read", func(t *testing.T) {
+		got, err := s.GetEngram(ctx, ws, id)
+		require.NoError(t, err)
+		require.Equal(t, id, got.ID)
+		require.Equal(t, "apricot", got.Content)
+		require.Equal(t, at.UnixNano(), s.EngramLastAccessNs(ws, id))
+	})
+	t.Run("key", func(t *testing.T) {
+		owner, err := s.GetUpsertKey(ctx, ws, sha256.Sum256([]byte("second")))
+		require.NoError(t, err)
+		require.Equal(t, storage.ULID(plum.ID), owner)
+	})
+	t.Run("retry", func(t *testing.T) {
+		receipt, err := s.CheckIdempotency(ctx, "write-plum")
+		require.NoError(t, err)
+		require.NotNil(t, receipt)
+		require.Equal(t, storage.ULID(plum.ID).String(), receipt.EngramID)
+	})
+	t.Run("keywords", func(t *testing.T) {
+		live, shadows, err := fts.NewV2Index(s).SearchLive(ctx, ws, "fruit", 2, func(key [16]byte) bool { return key == plum.ID }, 2)
+		require.NoError(t, err)
+		require.Len(t, live, 1)
+		require.Equal(t, [16]byte(id), live[0].ID)
+		require.Len(t, shadows, 1)
+		require.Equal(t, plum.ID, shadows[0].ID)
+	})
+	t.Run("metrics", func(t *testing.T) {
+		assert.Positive(t, s.DiskSize())
+		require.Positive(t, s.Metrics().DiskSpaceUsage())
+	})
+	t.Run("checkpoint", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "pebble-v2")
+		vault, err := s.Pin(ctx, ws)
+		require.NoError(t, err)
+		defer vault.Close()
+		require.ErrorIs(t, vault.Checkpoint(path), policy.ErrPermissionDenied)
+		require.NoError(t, s.Checkpoint(path))
+		copyDB := v2test.Open(t, v2.Options{Path: path, Clock: clock})
+		restored := v2bridge.New(copyDB, clock)
+		defer restored.Close()
+		got, err := restored.GetEngram(ctx, restored.ResolveVaultPrefix("default"), id)
+		require.NoError(t, err)
+		require.Equal(t, "apricot", got.Content)
+	})
+
+	event, cred := storage.ULID{1}, [8]byte{2}
+	day := at.Unix() / 86400
+	require.NoError(t, s.PutRecallEvent(ctx, ws, v2.RecallEventInput{
+		Event:     &codec.RecallEvent{ID: event, Context: []string{"fruit"}},
+		Label:     &codec.RecallLabel{EventID: event, EngramID: id, CredHash: cred, Polarity: 1},
+		DayMarker: &codec.RecallDayMarker{DayID: keys.RecallDayEventID(day), EngramID: id, CredHash: cred, Posts: 2},
+	}))
+	t.Run("event", func(t *testing.T) {
+		got, err := s.GetRecallEvent(ctx, ws, event, storage.RecallPurposeLabel)
+		require.NoError(t, err)
+		require.Equal(t, []string{"fruit"}, got.Context)
+	})
+	stop := errors.New("stop scan")
+	t.Run("labels", func(t *testing.T) {
+		err := s.ScanRecallLabels(ctx, ws, storage.RecallPurposeLabel, func(r storage.RecallLabelRow) error {
+			require.Equal(t, event, r.EventID)
+			require.Equal(t, id, r.EngramID)
+			require.Equal(t, cred, r.LabelCred)
+			require.EqualValues(t, 1, r.Label.Polarity)
+			return stop
+		})
+		require.ErrorIs(t, err, stop)
+	})
+	t.Run("markers", func(t *testing.T) {
+		err := s.ScanRecallDayMarkers(ctx, ws, day, day, func(key storage.ULID, hash [8]byte, marker *storage.RecallDayMarker) error {
+			require.Equal(t, id, key)
+			require.Equal(t, cred, hash)
+			require.EqualValues(t, 2, marker.Posts)
+			return stop
+		})
+		require.ErrorIs(t, err, stop)
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		snap, closer, err := s.ReadSnapshot(ctx, ws)
+		require.NoError(t, err)
+		defer closer.Close()
+		require.NotEqual(t, storage.TrustUntrusted, row.Trust)
+		require.NoError(t, s.UpdateTrust(ctx, ws, id, storage.TrustUntrusted))
+		got, err := s.GetEngramUncached(snap, ws, id)
+		require.NoError(t, err)
+		require.Equal(t, row.Trust, got.Trust)
+		current, err := s.GetEngramUncached(ctx, ws, id)
+		require.NoError(t, err)
+		require.Equal(t, storage.TrustUntrusted, current.Trust)
+	})
+	t.Run("archived associations", func(t *testing.T) {
+		require.NoError(t, s.UpdateAssocWeight(ctx, ws, id, plum.ID, .8, 9))
+		clock.Advance(10 * time.Hour)
+		_, err := s.DecayAssocWeights(ctx, ws, time.Hour, .05, .1)
+		require.NoError(t, err)
+		restored, err := s.RestoreArchivedEdges(ctx, ws, id, 1)
+		require.NoError(t, err)
+		require.Equal(t, [][16]byte{plum.ID}, restored)
+		require.False(t, s.ArchiveBloomMayContain(id))
+	})
 }
 
 func TestBatchSupersessionEffectiveTime(t *testing.T) {

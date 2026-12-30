@@ -137,7 +137,7 @@ func TestDifferentialAgainstSerialReferenceModel(t *testing.T) {
 			}
 
 			if !want.state.IsRetired() {
-				hits, _, err := v.Keywords().SearchLive(want.concept, 50, 16)
+				hits, _, err := v.Keywords().SearchLive(want.concept, 50, 16, nil)
 				if err != nil {
 					t.Fatalf("step %d SearchLive(%q): %v", step, want.concept, err)
 				}
@@ -453,7 +453,7 @@ func TestConcurrentWritersAndPinnedReadersSnapshotInvariantsUnderRace(t *testing
 				if st1 != st2 {
 					t.Errorf("pinned view mutated while held: %+v vs %+v", st1, st2)
 				}
-				_, _, _ = v.Keywords().SearchLive("concurrent", 10, 4)
+				_, _, _ = v.Keywords().SearchLive("concurrent", 10, 4, nil)
 				v.Close()
 
 				checksMu.Lock()

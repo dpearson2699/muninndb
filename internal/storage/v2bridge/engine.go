@@ -79,7 +79,7 @@ func (s *Store) Metrics() *storage.Metrics {
 		return &storage.Metrics{}
 	}
 	defer v.Close()
-	return v2.Metrics(v)
+	return v.Metrics()
 }
 
 func (s *Store) Checkpoint(path string) error {
@@ -88,7 +88,7 @@ func (s *Store) Checkpoint(path string) error {
 		return err
 	}
 	defer v.Close()
-	return v2.Checkpoint(v, path)
+	return v.Checkpoint(path)
 }
 
 func (s *Store) InitializeVaults(knownNames func() ([]string, error)) error {

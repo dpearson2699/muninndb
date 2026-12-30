@@ -335,7 +335,7 @@ func TestManager_PersistsPauseAndThrottleAcrossRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer view.Close()
-		if err := v2.Checkpoint(view, dir+"/checkpoint"); err != nil {
+		if err := view.Checkpoint(dir + "/checkpoint"); err != nil {
 			t.Fatal(err)
 		}
 		snapshot, err := pebble.Open(dir+"/checkpoint", &pebble.Options{ReadOnly: true})

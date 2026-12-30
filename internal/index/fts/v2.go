@@ -35,7 +35,7 @@ func (idx *Index) searchV2(ctx context.Context, ws [8]byte, query string, k, sha
 		hits, err := v.Keywords().SearchIncludingArchived(query, k)
 		return keywordHits(hits), nil, err
 	}
-	live, shadows, err := v2.SearchKeywordsLive(v, query, k, shadowBudget, retired)
+	live, shadows, err := v.Keywords().SearchLive(query, k, shadowBudget, retired)
 	return keywordHits(live), keywordHits(shadows), err
 }
 

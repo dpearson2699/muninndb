@@ -1328,7 +1328,7 @@ func TestP2_5_StampOnlyInvalidationCOG19(t *testing.T) {
 		v.Close()
 		t.Fatalf("COG-19: stamp-only invalidation must NOT increment Retired count, got %d", st.Retired)
 	}
-	liveHits, _, err := v.Keywords().SearchLive("unique_quartz_fact", 5, 5)
+	liveHits, _, err := v.Keywords().SearchLive("unique_quartz_fact", 5, 5, nil)
 	if err != nil || len(liveHits) != 1 || liveHits[0].ID != id {
 		v.Close()
 		t.Fatalf("COG-19: future-cutoff record must remain in live FTS search at t=100, got %+v (%v)", liveHits, err)
