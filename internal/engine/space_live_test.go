@@ -494,6 +494,11 @@ func TestLiveSpaceHistory(t *testing.T) {
 	require.NoError(t, err)
 	_, err = e.Evolve(ctx, "library", added.ID, "maple", "planting", []float32{1, 0, 0}, "")
 	require.NoError(t, err)
+	from, until := clock.Now().Add(-time.Hour), clock.Now()
+	expired, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "garden", Content: "pine", ValidFrom: &from, ValidUntil: &until})
+	require.NoError(t, err)
+	pine, err := storage.ParseULID(expired.ID)
+	require.NoError(t, err)
 	e.WaitWriteTimeIdle()
 	spaceWait(t, e, func(s SpaceStatus) bool { return !e.semantic.vault(ws).running.Load() })
 	_, err = e.RollbackVaultSpace(ctx, "library")
@@ -505,6 +510,9 @@ func TestLiveSpaceHistory(t *testing.T) {
 		v, err := e.store.GetEmbedding(ctx, ws, later)
 		return err == nil && len(v) == 2 && !e.semantic.vault(ws).running.Load()
 	}, 5*time.Second, 5*time.Millisecond)
+	v, err := e.store.GetEmbedding(ctx, ws, pine)
+	require.NoError(t, err)
+	require.Len(t, v, 2)
 }
 
 func TestLiveSpaceLifecycle(t *testing.T) {

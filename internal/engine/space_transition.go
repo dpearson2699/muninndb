@@ -532,14 +532,9 @@ func (s *semanticEngine) repairRollback(ctx context.Context, b *spaceBatch) erro
 		}
 		s.vault(b.ws).revision.Add(1)
 		if e.hnswRegistry != nil {
-			if err := e.hnswRegistry.InsertMissing(ctx, b.ws, eng.ID, rows[0]); err != nil {
-				return err
-			}
+			return e.hnswRegistry.InsertMissing(ctx, b.ws, eng.ID, rows[0])
 		}
-		if eng.State == storage.StateArchived || eng.State == storage.StateSoftDeleted {
-			return nil
-		}
-		return e.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, hash)
+		return nil
 	})
 	if err != nil {
 		return err
